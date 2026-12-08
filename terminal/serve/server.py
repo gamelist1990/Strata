@@ -6521,9 +6521,10 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
+        _p_extra = {"prompt_tail": self.tok.decode(ids[-8:])} if (getattr(self.parser_cls, "accepts_prompt_tail", False) and ids and hasattr(self.tok, "decode")) else {}
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+                                 deferred=deferred or self.undeclared_tool_calls == "call", **_p_extra)   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)

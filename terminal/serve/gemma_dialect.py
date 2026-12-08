@@ -128,8 +128,10 @@ def parse_call(body,declared):
 
 
 class GemmaOutputParser:
-    def __init__(self,thinking=False,tools=None,**_kwargs):
-        self.state="content"
+    accepts_prompt_tail = True
+
+    def __init__(self,thinking=False,tools=None,prompt_tail="",**_kwargs):
+        self.state="reasoning" if (prompt_tail.endswith(OPEN_THOUGHT) or prompt_tail.endswith("<|channel>thought")) else "content"
         self.allow_thinking=thinking
         self.declared={t["name"]:t for t in (tools or []) if isinstance(t,dict) and _NAME.fullmatch(str(t.get("name","")))}
         self.buf=""
