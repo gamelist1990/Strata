@@ -854,6 +854,11 @@ class Assembler:
             item["content"].append(part)
             out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
                                   content_index=0, part=copy.deepcopy(part)))
+        elif item["type"] == "reasoning":
+            spart = {"type": "summary_text", "text": ""}
+            item["summary"].append(spart)
+            out.append(self.event("response.reasoning_summary_part.added", item_id=item["id"], output_index=self.index,
+                                  summary_index=0, part=copy.deepcopy(spart)))
         return out
 
     @property
@@ -876,6 +881,14 @@ class Assembler:
             text = item["content"][0]["text"]
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                   content_index=0, text=text))
+            if item.get("summary"):
+                spart = item["summary"][0]
+                out += [
+                    self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
+                               summary_index=0, text=text),
+                    self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
+                               summary_index=0, part=copy.deepcopy(spart)),
+                ]
             if self.encrypted:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
                     json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -899,8 +912,12 @@ class Assembler:
                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
                                    "content": [{"type": "reasoning_text", "text": ""}]})
             self.item["content"][0]["text"] += ev.text
+            if self.item.get("summary"):
+                self.item["summary"][0]["text"] += ev.text
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text))
+            out.append(self.event("response.reasoning_summary_text.delta", item_id=self.item["id"], output_index=self.index,
+                                  summary_index=0, delta=ev.text))
         elif kind == "content":
             if not ev.text:
                 return out
