@@ -412,3 +412,22 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .nslot-bar__gen { height: 100%; background: #10b981; transition: width .2s ease; }
 .nslot-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--st-ink-muted); }
 .nslot-meta strong { color: var(--st-ink); font-weight: 600; }
+
+/* --- Eval (50-question benchmark + Loop control) --- */
+.eval-wrap { display: flex; flex-direction: column; gap: 14px; max-width: 1180px; margin: 0 auto; padding: 16px; }
+.eval-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.eval-badge { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: var(--surface-2, rgba(128,128,128,.12)); }
+.eval-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.eval-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.eval-field select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface, var(--bg)); color: var(--fg); font-size: 13px; }
+.eval-progress { margin-top: 12px; }
+.eval-progress__top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px; }
+.eval-table-wrap { overflow-x: auto; }
+.eval-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.eval-table th, .eval-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+.eval-table th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.eval-score-pass { color: var(--green, #16a34a); font-weight: 700; }
+.eval-score-part { color: var(--amber, #d97706); font-weight: 700; }
+.eval-score-fail { color: var(--red, #dc2626); font-weight: 700; }
+.eval-mini-btn { padding: 3px 9px; font-size: 11.5px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--fg); cursor: pointer; }
+.eval-mini-btn:hover { background: var(--surface-2, rgba(128,128,128,.12)); }

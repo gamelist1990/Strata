@@ -5920,11 +5920,38 @@ class Service:
                     "ram_used_mib": _mib(hw.get("ram_used")),
                     "ram_total_mib": _mib(hw.get("ram_total")),
                 },
+                "loop": self.get_loop(),
                 "time": now,
             })
         except Exception:
             pass
         return base
+
+    def get_loop(self) -> dict | None:
+        fn = getattr(self.engine, "get_loop", None)
+        return fn() if callable(fn) else None
+
+    def set_loop(self, cfg: dict) -> dict:
+        fn = getattr(self.engine, "set_loop", None)
+        if not callable(fn):
+            raise ValueError("Current engine does not support runtime Loop Transformer control")
+        return fn(cfg)
+
+    def eval_manager(self):
+        mgr = getattr(self, "_eval_mgr", None)
+        if mgr is None:
+            from serve import eval_suite
+            host = getattr(self, "_bind_host", "127.0.0.1")
+            if host in ("0.0.0.0", "::", ""):
+                host = "127.0.0.1"
+            port = getattr(self, "_bind_port", 19093)
+            mgr = eval_suite.EvalManager(
+                lambda: f"http://{host}:{port}",
+                get_loop_fn=self.get_loop,
+                set_loop_fn=self.set_loop,
+            )
+            self._eval_mgr = mgr
+        return mgr
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -8380,6 +8407,13 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 self._json(200, svc.health())
+            elif path == "/api/loop":
+                self._json(200, {"supported": callable(getattr(svc.engine, "set_loop", None)), "loop": svc.get_loop()})
+            elif path == "/api/eval/questions":
+                from serve import eval_suite
+                self._json(200, {"categories": eval_suite.CATEGORIES, "questions": eval_suite.get_questions_summary()})
+            elif path == "/api/eval/status":
+                self._json(200, svc.eval_manager().status())
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -8511,6 +8545,35 @@ def make_handler(svc: Service):
                 return
             if path == "/settings":
                 self._settings()
+                return
+            if path == "/api/loop":
+                try:
+                    raw = self._body()
+                    cfg = json.loads(raw.decode("utf-8")) if raw else {}
+                    res = svc.set_loop(cfg)
+                    self._json(200, {"ok": True, "loop": res})
+                except Exception as e:
+                    self._json(400, {"ok": False, "error": str(e)})
+                return
+            if path == "/api/eval/run":
+                try:
+                    raw = self._body()
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                    ok, msg = svc.eval_manager().start(
+                        question_ids=body.get("question_ids"),
+                        categories=body.get("categories"),
+                        label=str(body.get("label") or ""),
+                        max_tokens=int(body.get("max_tokens") or 1024),
+                        temperature=float(body.get("temperature") or 0.0),
+                        loop_cfg=body.get("loop_cfg"),
+                    )
+                    self._json(200 if ok else 409, {"ok": ok, "message": msg})
+                except Exception as e:
+                    self._json(400, {"ok": False, "error": str(e)})
+                return
+            if path == "/api/eval/cancel":
+                svc.eval_manager().cancel()
+                self._json(200, {"ok": True})
                 return
             if path == "/config":
                 self._config_post()

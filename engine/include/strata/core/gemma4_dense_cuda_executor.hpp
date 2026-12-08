@@ -149,9 +149,12 @@ class DenseExecutor {
     float loop_power=2.0f;
     float loop_tol=0.0f;
     float loop_margin=0.0f;
-    int loop_mode=0; // 0:uniform, 1:ma, 2:cosnorm
+    int loop_mode=0; // 0:uniform, 1:ma, 2:cosnorm, 3:anchor_loopcd
+    float loop_alpha=0.35f;
+    float loop_omega=0.15f;
+    bool loop_decode_only=true;
     bool loop_kv_freeze=true;
-    std::unique_ptr<Buffer> loop_h0, loop_prev, loop_scalar;
+    std::unique_ptr<Buffer> loop_hin, loop_h0, loop_prev, loop_scalar;
 public:
     struct Input { unsigned slot; size_t token; const float* embedding = nullptr; };
     // Calls are serialized by the caller; the executor owns a single stream.
@@ -196,16 +199,21 @@ public:
             if(const char* pw=std::getenv("GEMMA_LOOP_POWER"); pw && *pw) loop_power=std::strtof(pw,nullptr);
             if(const char* tl=std::getenv("GEMMA_LOOP_TOL"); tl && *tl) loop_tol=std::strtof(tl,nullptr);
             if(const char* mg=std::getenv("GEMMA_LOOP_MARGIN"); mg && *mg) loop_margin=std::strtof(mg,nullptr);
+            if(const char* al=std::getenv("GEMMA_LOOP_ALPHA"); al && *al) loop_alpha=std::strtof(al,nullptr);
+            if(const char* om=std::getenv("GEMMA_LOOP_OMEGA"); om && *om) loop_omega=std::strtof(om,nullptr);
+            if(const char* ldo=std::getenv("GEMMA_LOOP_DECODE_ONLY"); ldo && *ldo) loop_decode_only=(std::string_view(ldo)!="0");
             if(const char* lm=std::getenv("GEMMA_LOOP_MODE"); lm) {
                 std::string_view sv(lm);
                 if(sv=="ma") loop_mode=1;
                 else if(sv=="cosnorm") loop_mode=2;
+                else if(sv=="anchor_loopcd") loop_mode=3;
             }
             if(const char* kf=std::getenv("GEMMA_LOOP_KV_FREEZE"); kf && std::string_view(kf)=="0") loop_kv_freeze=false;
             if(loop_start<0 || loop_end<=loop_start || loop_end>static_cast<int>(layout.layers.size()))
                 throw std::invalid_argument("Gemma4: invalid GEMMA_LOOP_START/END range");
             if(!std::isfinite(loop_eta) || loop_eta<0.f || loop_eta>1.f)
                 throw std::invalid_argument("Gemma4: invalid GEMMA_LOOP_ETA");
+            loop_hin=std::make_unique<Buffer>(size_t(maxcols)*d*sizeof(float));
             loop_h0=std::make_unique<Buffer>(size_t(maxcols)*d*sizeof(float));
             if(loop_tol>0.f) loop_prev=std::make_unique<Buffer>(size_t(maxcols)*d*sizeof(float));
             if(loop_tol>0.f || loop_margin>0.f) loop_scalar=std::make_unique<Buffer>(sizeof(float));
@@ -213,6 +221,23 @@ public:
     }
     bool has_dflash() const { return dflash!=nullptr; }
     void set_dflash_taps(bool on) { dflash_taps_enabled=on; }
+    void set_loop(int R,int start,int end,int mode,float eta,float alpha,float omega,float margin,bool decode_only) {
+        if(R<0 || R>8) throw std::invalid_argument("Gemma4: invalid loop R");
+        if(R>0) {
+            if(start<0 || end<=start || end>static_cast<int>(layout.layers.size()))
+                throw std::invalid_argument("Gemma4: invalid loop range");
+            if(!std::isfinite(eta) || eta<0.f || eta>1.f) throw std::invalid_argument("Gemma4: invalid loop eta");
+            if(!std::isfinite(alpha) || alpha<0.f || alpha>1.f) throw std::invalid_argument("Gemma4: invalid loop alpha");
+            if(!std::isfinite(omega) || omega<-0.5f || omega>1.f) throw std::invalid_argument("Gemma4: invalid loop omega");
+            if(mode<0 || mode>3) throw std::invalid_argument("Gemma4: invalid loop mode");
+            if(!loop_hin) loop_hin=std::make_unique<Buffer>(size_t(maxcols)*d*sizeof(float));
+            if(!loop_h0) loop_h0=std::make_unique<Buffer>(size_t(maxcols)*d*sizeof(float));
+            if(margin>0.f && !loop_scalar) loop_scalar=std::make_unique<Buffer>(sizeof(float));
+        }
+        loop_R=R; loop_start=start; loop_end=end; loop_mode=mode;
+        loop_eta=eta; loop_alpha=alpha; loop_omega=omega;
+        loop_margin=margin; loop_decode_only=decode_only;
+    }
     unsigned position(unsigned slot) const { return positions.at(slot); }
     void reset(unsigned slot) {
         if(!healthy) throw std::runtime_error("Gemma4: CUDA executor must be recreated after error");
@@ -1011,8 +1036,10 @@ private:
         };
         auto run_loop_iters = [&]() {
             for(int t=1;t<=loop_R;++t) {
-                if(loop_tol>0.f)
+                if(loop_tol>0.f && loop_prev)
                     detail::check(cudaMemcpyAsync(loop_prev->p,x.p,size_t(batch)*d*sizeof(float),cudaMemcpyDeviceToDevice,run.s));
+                if(loop_mode==3)
+                    gemma4_cuda::loop_rms_blend(x.f(),loop_hin->f(),batch,d,loop_alpha,run.s);
                 for(size_t i=static_cast<size_t>(loop_start);i<static_cast<size_t>(loop_end);++i)
                     run_layer(i,t==loop_R,!loop_kv_freeze);
                 if(loop_mode==0)
@@ -1021,7 +1048,7 @@ private:
                     gemma4_cuda::loop_ma_interp(x.f(),loop_h0->f(),batch*d,loop_eta,run.s);
                 else
                     gemma4_cuda::loop_cosnorm_interp(x.f(),loop_h0->f(),batch,d,loop_eta,loop_power,run.s);
-                if(loop_tol>0.f && t<loop_R) {
+                if(loop_tol>0.f && loop_prev && loop_scalar && t<loop_R) {
                     gemma4_cuda::loop_rel_diff(x.f(),loop_prev->f(),loop_h0->f(),batch*d,loop_scalar->f(),run.s);
                     float delta=0.f;
                     detail::check(cudaMemcpyAsync(&delta,loop_scalar->p,sizeof(float),cudaMemcpyDeviceToHost,run.s));
@@ -1029,12 +1056,18 @@ private:
                     if(delta<loop_tol) break;
                 }
             }
+            if(loop_mode==3 && loop_omega!=0.f)
+                gemma4_cuda::loop_cd_rms(x.f(),loop_h0->f(),batch,d,loop_omega,run.s);
         };
+        const bool skip_prefill_loop = loop_decode_only && !emit_logits && outputs.empty();
         const bool margin_decode = loop_R>0 && loop_margin>0.f && emit_logits && outputs.empty() && batch==1;
-        if(loop_R<=0 || (loop_margin>0.f && !margin_decode)) {
+        if(loop_R<=0 || skip_prefill_loop || (loop_margin>0.f && !margin_decode)) {
             for(size_t i=0;i<end;++i) run_layer(i,true,true);
         } else if(margin_decode) {
-            for(size_t i=0;i<static_cast<size_t>(loop_end);++i) run_layer(i,true,true);
+            for(size_t i=0;i<static_cast<size_t>(loop_start);++i) run_layer(i,true,true);
+            if(loop_mode==3)
+                detail::check(cudaMemcpyAsync(loop_hin->p,x.p,size_t(batch)*d*sizeof(float),cudaMemcpyDeviceToDevice,run.s));
+            for(size_t i=static_cast<size_t>(loop_start);i<static_cast<size_t>(loop_end);++i) run_layer(i,true,true);
             detail::check(cudaMemcpyAsync(loop_h0->p,x.p,size_t(batch)*d*sizeof(float),cudaMemcpyDeviceToDevice,run.s));
             for(size_t i=static_cast<size_t>(loop_end);i<end;++i) run_layer(i,true,true);
             normalize(x.f(),f32("output_norm.weight"),y.f(),d,batch,eps);
@@ -1063,6 +1096,8 @@ private:
             // KV cache policy: when loop_kv_freeze=1 (default), t=0 writes KV to cache and
             // t=1..R read the frozen t=0 KV without overwriting, preventing autoregressive drift.
             for(size_t i=0;i<static_cast<size_t>(loop_start);++i) run_layer(i,true,true);
+            if(loop_mode==3)
+                detail::check(cudaMemcpyAsync(loop_hin->p,x.p,size_t(batch)*d*sizeof(float),cudaMemcpyDeviceToDevice,run.s));
             for(size_t i=static_cast<size_t>(loop_start);i<static_cast<size_t>(loop_end);++i) run_layer(i,false,true);
             detail::check(cudaMemcpyAsync(loop_h0->p,x.p,size_t(batch)*d*sizeof(float),cudaMemcpyDeviceToDevice,run.s));
             run_loop_iters();

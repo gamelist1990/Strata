@@ -203,6 +203,18 @@ class GemmaTextEngine:
         self._worker = None
         self._dflash_taps_state = True
         self._prefill_rr = 0
+        self._loop_cfg = {
+            "R": int(_env_map.get("GEMMA_LOOP_R", "0") or 0),
+            "start": int(_env_map.get("GEMMA_LOOP_START", "12") or 12),
+            "end": int(_env_map.get("GEMMA_LOOP_END", "18") or 18),
+            "mode": str(_env_map.get("GEMMA_LOOP_MODE", "anchor_loopcd") or "anchor_loopcd"),
+            "eta": float(_env_map.get("GEMMA_LOOP_ETA", "0.65") or 0.65),
+            "alpha": float(_env_map.get("GEMMA_LOOP_ALPHA", "0.35") or 0.35),
+            "omega": float(_env_map.get("GEMMA_LOOP_OMEGA", "0.15") or 0.15),
+            "margin": float(_env_map.get("GEMMA_LOOP_MARGIN", "0.0") or 0.0),
+            "decode_only": str(_env_map.get("GEMMA_LOOP_DECODE_ONLY", "1") or "1") != "0",
+        }
+        self._pending_loop = None
         self._thread = None
         self._open()
 
@@ -339,6 +351,45 @@ class GemmaTextEngine:
     @property
     def progress(self):
         return getattr(self._local, "progress", None)
+
+    def get_loop(self) -> dict:
+        return dict(self._loop_cfg)
+
+    def set_loop(self, cfg: dict) -> dict:
+        mode_map = {"uniform": 0, "ma": 1, "cosnorm": 2, "anchor_loopcd": 3}
+        R = int(cfg.get("R", 0))
+        start = int(cfg.get("start", 12))
+        end = int(cfg.get("end", 18))
+        mode_raw = cfg.get("mode", "anchor_loopcd")
+        if isinstance(mode_raw, int):
+            mode_i = mode_raw
+            mode_name = {0: "uniform", 1: "ma", 2: "cosnorm", 3: "anchor_loopcd"}.get(mode_i, "anchor_loopcd")
+        else:
+            mode_name = str(mode_raw)
+            mode_i = mode_map.get(mode_name, 3)
+        eta = float(cfg.get("eta", 0.65))
+        alpha = float(cfg.get("alpha", 0.35))
+        omega = float(cfg.get("omega", 0.15))
+        margin = float(cfg.get("margin", 0.0))
+        decode_only = bool(cfg.get("decode_only", True))
+        norm_cfg = {
+            "R": R, "start": start, "end": end, "mode": mode_name,
+            "eta": eta, "alpha": alpha, "omega": omega, "margin": margin,
+            "decode_only": decode_only,
+        }
+        cmd = f"SET_LOOP {R} {start} {end} {mode_i} {eta:.4f} {alpha:.4f} {omega:.4f} {margin:.4f} {1 if decode_only else 0}"
+        ev = threading.Event()
+        err_box = []
+        with self._cv:
+            if not self.alive():
+                raise EngineDied("Gemma worker is unavailable")
+            self._pending_loop = (cmd, norm_cfg, ev, err_box)
+            self._cv.notify()
+        if not ev.wait(timeout=15.0):
+            raise TimeoutError("Timed out applying SET_LOOP")
+        if err_box:
+            raise err_box[0]
+        return dict(self._loop_cfg)
 
     def _rpc(self, cmd, expected="OK"):
         line = self._worker.command(cmd)
@@ -730,7 +781,7 @@ class GemmaTextEngine:
     def _loop(self):
         while not self._stopping.is_set():
             with self._cv:
-                while not (self._stopping.is_set() or self._pending or any(self._slots)):
+                while not (self._stopping.is_set() or self._pending or any(self._slots) or self._pending_loop is not None):
                     self._cv.wait(timeout=2 if self._prefix_index is not None else None)
                     if self._prefix_index is not None:
                         break  # retire expired GPU snapshots even while idle
@@ -745,6 +796,20 @@ class GemmaTextEngine:
                         if job is not None:
                             self._slots[i] = job
                             admissions.append((i, job))
+            pending_loop = None
+            with self._cv:
+                if self._pending_loop is not None:
+                    pending_loop = self._pending_loop
+                    self._pending_loop = None
+            if pending_loop is not None:
+                cmd_str, cfg_obj, ev, err_box = pending_loop
+                try:
+                    self._rpc(cmd_str)
+                    self._loop_cfg = cfg_obj
+                except Exception as exc:
+                    err_box.append(exc)
+                finally:
+                    ev.set()
             if self._prefix_index is not None:
                 self._prefix_index.collect()
                 self._prefix_index.take_retired(self._prefix_drop)

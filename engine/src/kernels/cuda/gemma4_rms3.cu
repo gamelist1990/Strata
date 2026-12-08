@@ -197,6 +197,97 @@ __global__ void loop_rel_diff_kernel(const float* x,const float* prev,const floa
         if(tid==0) *d_out=sqrtf(a/(b+1e-12f));
     }
 }
+__global__ void loop_rms_blend_kernel(float* x,const float* anchor,int width,float alpha) {
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    float* xr=x+size_t(row)*width;
+    const float* ar=anchor+size_t(row)*width;
+    float na=0.f, nz=0.f;
+    const float one_m=1.f-alpha;
+    for(int i=tid;i<width;i+=blockDim.x) {
+        const float a=ar[i];
+        const float z=fmaf(alpha,xr[i],one_m*a);
+        na=fmaf(a,a,na);
+        nz=fmaf(z,z,nz);
+    }
+    for(int off=16;off;off>>=1) {
+        na+=__shfl_down_sync(0xffffffff,na,off);
+        nz+=__shfl_down_sync(0xffffffff,nz,off);
+    }
+    __shared__ float s_na[8], s_nz[8];
+    if((tid&31)==0) { s_na[tid>>5]=na; s_nz[tid>>5]=nz; }
+    __syncthreads();
+    if(tid<8) {
+        float a=s_na[tid], z=s_nz[tid];
+        for(int off=4;off;off>>=1) {
+            a+=__shfl_down_sync(0xff,a,off);
+            z+=__shfl_down_sync(0xff,z,off);
+        }
+        if(tid==0) s_na[0]=sqrtf((a+1e-12f)/(z+1e-12f));
+    }
+    __syncthreads();
+    const float scale=s_na[0];
+    for(int i=tid;i<width;i+=blockDim.x) {
+        const float z=fmaf(alpha,xr[i],one_m*ar[i]);
+        xr[i]=z*scale;
+    }
+}
+__global__ void loop_cd_rms_kernel(float* x,const float* ref,int width,float omega) {
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    float* xr=x+size_t(row)*width;
+    const float* rr=ref+size_t(row)*width;
+    float dot=0.f, nr=0.f, nx=0.f;
+    for(int i=tid;i<width;i+=blockDim.x) {
+        const float r=rr[i], v=xr[i];
+        dot=fmaf(r,v,dot);
+        nr=fmaf(r,r,nr);
+        nx=fmaf(v,v,nx);
+    }
+    for(int off=16;off;off>>=1) {
+        dot+=__shfl_down_sync(0xffffffff,dot,off);
+        nr+=__shfl_down_sync(0xffffffff,nr,off);
+        nx+=__shfl_down_sync(0xffffffff,nx,off);
+    }
+    __shared__ float s_dot[8], s_nr[8], s_nx[8];
+    if((tid&31)==0) { s_dot[tid>>5]=dot; s_nr[tid>>5]=nr; s_nx[tid>>5]=nx; }
+    __syncthreads();
+    if(tid<8) {
+        float d=s_dot[tid], a=s_nr[tid], b=s_nx[tid];
+        for(int off=4;off;off>>=1) {
+            d+=__shfl_down_sync(0xff,d,off);
+            a+=__shfl_down_sync(0xff,a,off);
+            b+=__shfl_down_sync(0xff,b,off);
+        }
+        if(tid==0) {
+            const float cos_sim=d*rsqrtf(a*b+1e-12f);
+            s_dot[0]=cos_sim>0.f ? omega*cos_sim : 0.f;
+            s_nr[0]=a;
+        }
+    }
+    __syncthreads();
+    const float w_eff=s_dot[0];
+    const float nr_tot=s_nr[0];
+    float ncd=0.f;
+    for(int i=tid;i<width;i+=blockDim.x) {
+        const float cd=fmaf(w_eff,xr[i]-rr[i],xr[i]);
+        ncd=fmaf(cd,cd,ncd);
+    }
+    for(int off=16;off;off>>=1) ncd+=__shfl_down_sync(0xffffffff,ncd,off);
+    if((tid&31)==0) s_nx[tid>>5]=ncd;
+    __syncthreads();
+    if(tid<8) {
+        float z=s_nx[tid];
+        for(int off=4;off;off>>=1) z+=__shfl_down_sync(0xff,z,off);
+        if(tid==0) s_nx[0]=sqrtf((nr_tot+1e-12f)/(z+1e-12f));
+    }
+    __syncthreads();
+    const float scale=s_nx[0];
+    for(int i=tid;i<width;i+=blockDim.x) {
+        const float cd=fmaf(w_eff,xr[i]-rr[i],xr[i]);
+        xr[i]=cd*scale;
+    }
+}
 __global__ void logit_top2_margin_kernel(const float* logits,int vocab,float* d_margin) {
     const int tid=threadIdx.x;
     float m1=-INFINITY, m2=-INFINITY;
@@ -415,6 +506,18 @@ void loop_uniform_step(float* x,float* acc,int n,float inv_count,void* stream) {
 void loop_cosnorm_interp(float* x,const float* h0,int rows,int width,float eta,float power,void* stream) {
     if(!x || !h0 || !stream || rows<1 || width<1) throw std::invalid_argument("Gemma4: invalid loop_cosnorm_interp");
     loop_cosnorm_interp_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,h0,width,eta,power);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void loop_rms_blend(float* x,const float* anchor,int rows,int width,float alpha,void* stream) {
+    if(!x || !anchor || !stream || rows<1 || width<1) throw std::invalid_argument("Gemma4: invalid loop_rms_blend");
+    loop_rms_blend_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,anchor,width,alpha);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void loop_cd_rms(float* x,const float* ref,int rows,int width,float omega,void* stream) {
+    if(!x || !ref || !stream || rows<1 || width<1) throw std::invalid_argument("Gemma4: invalid loop_cd_rms");
+    loop_cd_rms_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,ref,width,omega);
     const auto rc=cudaGetLastError();
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }

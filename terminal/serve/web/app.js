@@ -75,16 +75,17 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 let tab = "chat";
 const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "experts", "about"].includes(name) ? name : "chat";
+  tab = ["chat", "images", "monitor", "eval", "experts", "about"].includes(name) ? name : "chat";
   if (tab === "experts" && $("tab-btn-experts").hidden) tab = "chat";          // only when the model saves its expert profile (#5723)
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
+  for (const v of ["chat", "images", "monitor", "eval", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
   if (tab === "chat") $("input").focus();
   if (tab === "monitor") loadMcp();
   if (tab === "about") loadConfig();
+  if (tab === "eval") initEvalTab();
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
@@ -2032,3 +2033,140 @@ $("img-form").onsubmit = async (ev) => {
     paintLive();
   }
 };
+
+// --- Eval (50-question benchmark + Loop Transformer live control) ---
+const LOOP_PRESETS = {
+  baseline:   { R: 0, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 0.0, decode_only: true },
+  opt_r2:     { R: 2, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 0.0, decode_only: true },
+  opt_r3:     { R: 3, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 0.0, decode_only: true },
+  opt_margin: { R: 2, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 2.0, decode_only: true },
+  rough_r2:   { R: 2, start: 12, end: 18, mode: "uniform",       eta: 0.50, alpha: 0.35, omega: 0.00, margin: 0.0, decode_only: false },
+};
+let evalQuestions = [];
+let evalPollTimer = null;
+let evalInited = false;
+
+async function initEvalTab() {
+  if (!evalInited) {
+    evalInited = true;
+    $("eval-apply-loop").onclick = async () => {
+      const preset = $("eval-loop-preset").value;
+      const cfg = LOOP_PRESETS[preset] || LOOP_PRESETS.baseline;
+      const r = await api("/api/loop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });
+      if (r.ok) pollEvalStatus();
+    };
+    $("eval-run-btn").onclick = async () => {
+      const preset = $("eval-loop-preset").value;
+      const cat = $("eval-cat-select").value;
+      const body = { label: preset + (cat ? `-${cat}` : "-50q"), loop_cfg: LOOP_PRESETS[preset], categories: cat ? [cat] : null };
+      await api("/api/eval/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      pollEvalStatus();
+    };
+    $("eval-stop-btn").onclick = async () => {
+      await api("/api/eval/cancel", { method: "POST" });
+      pollEvalStatus();
+    };
+    $("eval-cat-select").onchange = () => renderEvalQuestions(lastEvalStatus);
+    const qd = await api("/api/eval/questions");
+    if (qd.ok) {
+      const j = await qd.json();
+      evalQuestions = j.questions || [];
+    }
+  }
+  await pollEvalStatus();
+  if (!evalPollTimer) evalPollTimer = setInterval(() => { if (tab === "eval") pollEvalStatus(); }, 2000);
+}
+
+let lastEvalStatus = null;
+async function pollEvalStatus() {
+  try {
+    const r = await api("/api/eval/status");
+    if (!r.ok) return;
+    const st = await r.json();
+    lastEvalStatus = st;
+    const lc = st.loop_cfg;
+    $("eval-loop-badge").textContent = lc
+      ? (lc.R > 0 ? `Loop ON: R=${lc.R} L${lc.start}-${lc.end} (${lc.mode}, ω=${lc.omega})` : "Loop OFF (Baseline R=0)")
+      : "Loop: N/A";
+    $("eval-run-btn").disabled = !!st.running;
+    $("eval-stop-btn").hidden = !st.running;
+    const prog = st.progress || {};
+    const showProg = st.running || (prog.total > 0 && (st.current_results || []).length > 0);
+    $("eval-progress").hidden = !showProg;
+    if (showProg) {
+      const done = prog.done || 0, tot = prog.total || 1;
+      const curScore = (st.current_results || []).reduce((a, x) => a + (x.score || 0), 0);
+      const curMax = (st.current_results || []).reduce((a, x) => a + (x.max_score || 2), 0);
+      $("eval-prog-text").textContent = st.running
+        ? `実行中 [${prog.label}]: ${done}/${tot} (現在: ${prog.current_id || "…"})`
+        : `完了 [${prog.label}]: ${done}/${tot}`;
+      $("eval-prog-score").textContent = `${curScore} / ${curMax} 点`;
+      $("eval-prog-fill").style.width = `${Math.round(100 * done / tot)}%`;
+    }
+    renderEvalHistory(st.history || []);
+    renderEvalQuestions(st);
+  } catch (e) { /* ignore */ }
+}
+
+function renderEvalHistory(hist) {
+  $("eval-history-card").hidden = !hist.length;
+  const tb = $("eval-history-table").querySelector("tbody");
+  tb.replaceChildren(...hist.slice().reverse().map(h => {
+    const tr = document.createElement("tr");
+    const catMap = Object.fromEntries((h.categories || []).map(c => [c.id, `${c.score}/${c.max_score}`]));
+    const lc = h.loop_cfg;
+    const lcTxt = lc ? (lc.R > 0 ? `R=${lc.R} ${lc.mode}` : "Baseline") : "–";
+    const cells = [
+      h.label, lcTxt, `${h.total_score}/${h.max_score} (${h.pct}%)`,
+      catMap.math || "–", catMap.knowledge || "–", catMap.agent || "–",
+      catMap.long_context || "–", catMap.code || "–",
+      `${h.avg_tok_s} tok/s`, `${h.total_elapsed_s}s`
+    ];
+    for (const c of cells) { const td = document.createElement("td"); td.textContent = c; tr.append(td); }
+    return tr;
+  }));
+}
+
+function renderEvalQuestions(st) {
+  const cat = $("eval-cat-select").value;
+  const filtered = cat ? evalQuestions.filter(q => q.category === cat) : evalQuestions;
+  $("eval-q-count").textContent = `${filtered.length}問`;
+  const resMap = {};
+  for (const r of (st && st.current_results) || []) resMap[r.id] = r;
+  const tb = $("eval-q-table").querySelector("tbody");
+  tb.replaceChildren(...filtered.map(q => {
+    const tr = document.createElement("tr");
+    const r = resMap[q.id];
+    const tdId = document.createElement("td"); tdId.textContent = q.id;
+    const tdCat = document.createElement("td"); tdCat.textContent = q.category;
+    const tdTitle = document.createElement("td"); tdTitle.textContent = q.title;
+    const tdDiff = document.createElement("td"); tdDiff.textContent = q.difficulty;
+    const tdRes = document.createElement("td");
+    if (r) {
+      const cls = r.score === r.max_score ? "eval-score-pass" : r.score > 0 ? "eval-score-part" : "eval-score-fail";
+      tdRes.className = cls;
+      tdRes.textContent = `${r.score}/${r.max_score} (${r.reason})`;
+      tdRes.title = r.output_preview || "";
+    } else {
+      tdRes.textContent = "–";
+    }
+    const tdTime = document.createElement("td"); tdTime.textContent = r ? `${r.elapsed_s}s` : "–";
+    const tdAct = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.className = "eval-mini-btn";
+    btn.textContent = "1問テスト";
+    btn.disabled = !!(st && st.running);
+    btn.onclick = async () => {
+      const preset = $("eval-loop-preset").value;
+      await api("/api/eval/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question_ids: [q.id], label: `${preset}-${q.id}`, loop_cfg: LOOP_PRESETS[preset] }),
+      });
+      pollEvalStatus();
+    };
+    tdAct.append(btn);
+    tr.append(tdId, tdCat, tdTitle, tdDiff, tdRes, tdTime, tdAct);
+    return tr;
+  }));
+}
