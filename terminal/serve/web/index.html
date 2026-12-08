@@ -2,7 +2,7 @@
 <html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Strata</title>
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/tokens.css">
@@ -413,6 +413,28 @@
   </div>
 </aside>
 <div class="scrim" id="scrim" hidden></div>
+
+<!-- ============================ Eval detail modal ============================ -->
+<div class="eval-modal-backdrop" id="eval-modal" hidden role="dialog" aria-modal="true" aria-labelledby="eval-modal-title">
+  <div class="eval-modal">
+    <div class="eval-modal__head">
+      <div class="eval-modal__title-wrap">
+        <div class="eval-modal__tags" id="eval-modal-tags"></div>
+        <h2 class="eval-modal__title" id="eval-modal-title"></h2>
+      </div>
+      <button class="st-btn st-btn--icon eval-modal__close" id="eval-modal-close" type="button" aria-label="閉じる" title="閉じる">
+        <span aria-hidden="true">&times;</span>
+      </button>
+    </div>
+    <div class="eval-modal__summary" id="eval-modal-summary"></div>
+    <div class="eval-modal__body" id="eval-modal-body"></div>
+    <div class="eval-modal__foot">
+      <button class="st-btn st-btn--secondary" id="eval-modal-rerun" type="button">この1問を再テスト</button>
+      <button class="st-btn st-btn--primary" id="eval-modal-done" type="button">閉じる</button>
+    </div>
+  </div>
+</div>
+
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
 <script src="web/i18n.js"></script>
 <script src="web/preview.js"></script>

@@ -984,9 +984,7 @@ def _post_chat(base_url: str, messages: list[dict[str, Any]], *,
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _run_code_tests(code: str, test_code: str) -> tuple[int, str]:
-    # Split assertions so we can award partial credit
-    test_lines = [ln for ln in test_code.strip().splitlines() if ln.strip()]
+def _run_code_tests(code: str, test_code: str) -> tuple[int, str, str, str]:
     script = (
         code
         + "\n\n# --- TESTS ---\n"
@@ -1003,15 +1001,17 @@ def _run_code_tests(code: str, test_code: str) -> tuple[int, str]:
             text=True,
             timeout=5.0,
         )
-        if proc.returncode == 0 and "ALL_TESTS_PASSED" in proc.stdout:
-            return 2, "All unit tests passed"
-        err = (proc.stderr or proc.stdout).strip().splitlines()
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 0 and "ALL_TESTS_PASSED" in stdout:
+            return 2, "All unit tests passed", stdout, stderr
+        err = (stderr or stdout).splitlines()
         tail = err[-1] if err else f"exit={proc.returncode}"
-        return 0, f"Test failed: {tail[:180]}"
+        return 0, f"Test failed: {tail[:180]}", stdout, stderr
     except subprocess.TimeoutExpired:
-        return 0, "Execution timeout (>5s)"
+        return 0, "Execution timeout (>5s)", "", "Execution timeout (>5s)"
     except Exception as e:
-        return 0, f"Exec error: {e}"
+        return 0, f"Exec error: {e}", "", str(e)
     finally:
         try:
             os.unlink(path)
@@ -1030,6 +1030,9 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
     turns = 1
     tool_trace: list[dict[str, Any]] = []
     output_text = ""
+    extracted_code = ""
+    test_stdout = ""
+    test_stderr = ""
     error = None
 
     try:
@@ -1134,8 +1137,8 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
                 score = 2 if ok else 0
                 reason = f"got={ans[:60]!r}, expected={exp!r}"
             elif grader == "code_exec":
-                code = _extract_python_code(output_text)
-                score, reason = _run_code_tests(code, q["test_code"])
+                extracted_code = _extract_python_code(output_text)
+                score, reason, test_stdout, test_stderr = _run_code_tests(extracted_code, q["test_code"])
             else:
                 score, reason = 0, "unknown grader"
     except Exception as e:
@@ -1149,6 +1152,7 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
         "category": q["category"],
         "title": q["title"],
         "difficulty": q["difficulty"],
+        "grader": grader,
         "score": score,
         "max_score": 2,
         "reason": reason,
@@ -1157,7 +1161,14 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
         "completion_tokens": completion_tokens,
         "turns": turns,
         "tool_calls": tool_trace,
+        "prompt": q["prompt"],
+        "expected": q.get("expected"),
         "output_preview": output_text[:600],
+        "output_text": output_text,
+        "extracted_code": extracted_code,
+        "test_code": q.get("test_code") or "",
+        "test_stdout": test_stdout,
+        "test_stderr": test_stderr,
         "error": error,
     }
 

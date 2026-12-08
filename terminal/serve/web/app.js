@@ -2109,6 +2109,7 @@ async function pollEvalStatus() {
 function renderEvalHistory(hist) {
   $("eval-history-card").hidden = !hist.length;
   const tb = $("eval-history-table").querySelector("tbody");
+  const labels = ["ラベル", "Loop設定", "総合点", "数学", "知識", "Agent", "長文", "コード", "速度", "時間"];
   tb.replaceChildren(...hist.slice().reverse().map(h => {
     const tr = document.createElement("tr");
     const catMap = Object.fromEntries((h.categories || []).map(c => [c.id, `${c.score}/${c.max_score}`]));
@@ -2120,38 +2121,257 @@ function renderEvalHistory(hist) {
       catMap.long_context || "–", catMap.code || "–",
       `${h.avg_tok_s} tok/s`, `${h.total_elapsed_s}s`
     ];
-    for (const c of cells) { const td = document.createElement("td"); td.textContent = c; tr.append(td); }
+    cells.forEach((c, idx) => {
+      const td = document.createElement("td");
+      td.textContent = c;
+      td.dataset.label = labels[idx];
+      if (idx === 2) td.className = "eval-hist-total";
+      tr.append(td);
+    });
     return tr;
   }));
 }
+
+let evalModalQuestion = null;
+
+function _makeCopyCodeBlock(label, text, tone) {
+  const wrap = document.createElement("div");
+  wrap.className = "st-code" + (tone ? ` eval-code--${tone}` : "");
+  const head = document.createElement("div");
+  head.className = "st-code__head";
+  const span = document.createElement("span");
+  span.textContent = label;
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "eval-copy-btn";
+  copyBtn.textContent = "コピー";
+  copyBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      copyBtn.textContent = "コピー済み";
+      setTimeout(() => { copyBtn.textContent = "コピー"; }, 1400);
+    } catch (e) {
+      copyBtn.textContent = "失敗";
+      setTimeout(() => { copyBtn.textContent = "コピー"; }, 1400);
+    }
+  };
+  head.append(span, copyBtn);
+  const pre = document.createElement("pre");
+  pre.textContent = text;
+  wrap.append(head, pre);
+  return wrap;
+}
+
+function _makeCollapsible(summaryText, contentNode, openByDefault = false) {
+  const det = document.createElement("details");
+  det.className = "st-collapse eval-modal__collapse";
+  if (openByDefault) det.open = true;
+  const sum = document.createElement("summary");
+  sum.textContent = summaryText;
+  const body = document.createElement("div");
+  body.className = "st-collapse__body";
+  body.append(contentNode);
+  det.append(sum, body);
+  return det;
+}
+
+function openEvalModal(q, r) {
+  evalModalQuestion = q;
+  const modal = $("eval-modal");
+  const tags = $("eval-modal-tags");
+  const title = $("eval-modal-title");
+  const summary = $("eval-modal-summary");
+  const body = $("eval-modal-body");
+
+  tags.replaceChildren();
+  for (const [txt, cls] of [
+    [q.id, "eval-tag eval-tag--id"],
+    [q.category, "eval-tag"],
+    [q.difficulty, "eval-tag"],
+  ]) {
+    const sp = document.createElement("span");
+    sp.className = cls;
+    sp.textContent = txt;
+    tags.append(sp);
+  }
+  title.textContent = q.title;
+
+  const tone = r.score === r.max_score ? "pass" : r.score > 0 ? "part" : "fail";
+  const tokS = r.elapsed_s > 0 && r.completion_tokens ? `${(r.completion_tokens / r.elapsed_s).toFixed(1)} tok/s` : "";
+  summary.replaceChildren();
+  const pill = document.createElement("span");
+  pill.className = `eval-modal__score eval-modal__score--${tone}`;
+  pill.textContent = `${r.score} / ${r.max_score}`;
+  const reasonEl = document.createElement("span");
+  reasonEl.className = "eval-modal__reason";
+  reasonEl.textContent = r.reason || "";
+  const metaEl = document.createElement("div");
+  metaEl.className = "eval-modal__meta";
+  const metaParts = [`${r.elapsed_s}s`];
+  if (r.prompt_tokens || r.completion_tokens) metaParts.push(`${r.prompt_tokens || 0} → ${r.completion_tokens || 0} tok`);
+  if (tokS) metaParts.push(tokS);
+  metaEl.textContent = metaParts.join(" · ");
+  summary.append(pill, reasonEl, metaEl);
+
+  body.replaceChildren();
+
+  // 1. Test error / traceback / stdout / expected / tool calls
+  if (r.test_stderr || r.error) {
+    const sec = document.createElement("div");
+    sec.className = "eval-modal__sec";
+    const h = document.createElement("div");
+    h.className = "eval-modal__sec-title";
+    h.textContent = "エラー / テスト失敗詳細";
+    sec.append(h, _makeCopyCodeBlock("stderr / traceback", r.test_stderr || r.error, "error"));
+    body.append(sec);
+  }
+  if (r.test_stdout) {
+    const sec = document.createElement("div");
+    sec.className = "eval-modal__sec";
+    const h = document.createElement("div");
+    h.className = "eval-modal__sec-title";
+    h.textContent = "テスト標準出力 (stdout)";
+    sec.append(h, _makeCopyCodeBlock("stdout", r.test_stdout));
+    body.append(sec);
+  }
+  if (r.expected !== undefined && r.expected !== null && r.expected !== "") {
+    const sec = document.createElement("div");
+    sec.className = "eval-modal__sec";
+    const box = document.createElement("div");
+    box.className = "eval-expected-box";
+    box.textContent = `期待値: ${r.expected}`;
+    sec.append(box);
+    body.append(sec);
+  }
+  if (Array.isArray(r.tool_calls) && r.tool_calls.length) {
+    const sec = document.createElement("div");
+    sec.className = "eval-modal__sec";
+    const h = document.createElement("div");
+    h.className = "eval-modal__sec-title";
+    h.textContent = `ツール呼び出し履歴 (${r.tool_calls.length}回)`;
+    const list = document.createElement("div");
+    list.className = "eval-tools-list";
+    for (const tc of r.tool_calls) {
+      const item = document.createElement("div");
+      item.className = "eval-tool-item";
+      const nm = document.createElement("div");
+      nm.className = "eval-tool-item__name";
+      nm.textContent = `${tc.tool}(${JSON.stringify(tc.args || {})})`;
+      const rs = document.createElement("pre");
+      rs.className = "eval-tool-item__res";
+      rs.textContent = String(tc.result || "");
+      item.append(nm, rs);
+      list.append(item);
+    }
+    sec.append(h, list);
+    body.append(sec);
+  }
+
+  // 2. Extracted Python code (for code_exec)
+  if (r.extracted_code) {
+    const sec = document.createElement("div");
+    sec.className = "eval-modal__sec";
+    const h = document.createElement("div");
+    h.className = "eval-modal__sec-title";
+    h.textContent = "生成されたコード (抽出済み Python)";
+    sec.append(h, _makeCopyCodeBlock("python", r.extracted_code));
+    body.append(sec);
+  }
+
+  // 3. Full model output
+  const fullOut = r.output_text || r.output_preview || "(出力なし)";
+  if (r.extracted_code) {
+    body.append(_makeCollapsible("モデル生出力 (全文を表示)", _makeCopyCodeBlock("raw output", fullOut), false));
+  } else {
+    const sec = document.createElement("div");
+    sec.className = "eval-modal__sec";
+    const h = document.createElement("div");
+    h.className = "eval-modal__sec-title";
+    h.textContent = "モデル出力";
+    sec.append(h, _makeCopyCodeBlock("output", fullOut));
+    body.append(sec);
+  }
+
+  // 4. Test assertions (collapsible)
+  if (r.test_code) {
+    body.append(_makeCollapsible("実行されたテストコード (assert一覧)", _makeCopyCodeBlock("tests.py", r.test_code), false));
+  }
+
+  // 5. Prompt (collapsible)
+  if (r.prompt) {
+    const pPre = document.createElement("pre");
+    pPre.className = "eval-prompt-pre";
+    pPre.textContent = r.prompt;
+    body.append(_makeCollapsible("問題文 (Prompt)", pPre, false));
+  }
+
+  $("eval-modal-rerun").disabled = !!(lastEvalStatus && lastEvalStatus.running);
+  modal.hidden = false;
+  $("eval-modal-close").focus();
+}
+
+function closeEvalModal() {
+  $("eval-modal").hidden = true;
+  evalModalQuestion = null;
+}
+
+$("eval-modal-close").onclick = closeEvalModal;
+$("eval-modal-done").onclick = closeEvalModal;
+$("eval-modal").onclick = (e) => { if (e.target === $("eval-modal")) closeEvalModal(); };
+$("eval-modal-rerun").onclick = async () => {
+  if (!evalModalQuestion) return;
+  const q = evalModalQuestion;
+  const preset = $("eval-loop-preset").value;
+  closeEvalModal();
+  await fetch("api/eval/run", {
+    method: "POST",
+    headers: headers(true),
+    body: JSON.stringify({ question_ids: [q.id], label: `${preset}-${q.id}`, loop_cfg: LOOP_PRESETS[preset] }),
+  });
+  pollEvalStatus();
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("eval-modal").hidden) closeEvalModal();
+});
 
 function renderEvalQuestions(st) {
   const cat = $("eval-cat-select").value;
   const filtered = cat ? evalQuestions.filter(q => q.category === cat) : evalQuestions;
   $("eval-q-count").textContent = `${filtered.length}問`;
   const resMap = {};
+  for (const h of (st && st.history) || []) {
+    for (const r of h.results || []) resMap[r.id] = r;
+  }
   for (const r of (st && st.current_results) || []) resMap[r.id] = r;
   const tb = $("eval-q-table").querySelector("tbody");
   tb.replaceChildren(...filtered.map(q => {
     const tr = document.createElement("tr");
     const r = resMap[q.id];
-    const tdId = document.createElement("td"); tdId.textContent = q.id;
-    const tdCat = document.createElement("td"); tdCat.textContent = q.category;
-    const tdTitle = document.createElement("td"); tdTitle.textContent = q.title;
-    const tdDiff = document.createElement("td"); tdDiff.textContent = q.difficulty;
-    const tdRes = document.createElement("td");
+    const tdId = document.createElement("td"); tdId.className = "eval-td-id"; tdId.textContent = q.id;
+    const tdCat = document.createElement("td"); tdCat.className = "eval-td-cat"; tdCat.textContent = q.category;
+    const tdTitle = document.createElement("td"); tdTitle.className = "eval-td-title"; tdTitle.textContent = q.title;
+    const tdDiff = document.createElement("td"); tdDiff.className = "eval-td-diff"; tdDiff.textContent = q.difficulty;
+    const tdRes = document.createElement("td"); tdRes.className = "eval-td-res";
     if (r) {
-      const cls = r.score === r.max_score ? "eval-score-pass" : r.score > 0 ? "eval-score-part" : "eval-score-fail";
-      tdRes.className = cls;
-      tdRes.textContent = `${r.score}/${r.max_score} (${r.reason})`;
-      tdRes.title = r.output_preview || "";
+      const tone = r.score === r.max_score ? "pass" : r.score > 0 ? "part" : "fail";
+      const rbtn = document.createElement("button");
+      rbtn.type = "button";
+      rbtn.className = `eval-res-btn eval-res-btn--${tone}`;
+      rbtn.textContent = `${r.score}/${r.max_score} (${r.reason})`;
+      rbtn.title = "クリックしてコード・出力・エラー詳細を表示";
+      rbtn.onclick = () => openEvalModal(q, r);
+      tdRes.append(rbtn);
     } else {
-      tdRes.textContent = "–";
+      const sp = document.createElement("span");
+      sp.className = "muted";
+      sp.textContent = "–";
+      tdRes.append(sp);
     }
-    const tdTime = document.createElement("td"); tdTime.textContent = r ? `${r.elapsed_s}s` : "–";
-    const tdAct = document.createElement("td");
+    const tdTime = document.createElement("td"); tdTime.className = "eval-td-time"; tdTime.textContent = r ? `${r.elapsed_s}s` : "–";
+    const tdAct = document.createElement("td"); tdAct.className = "eval-td-act";
     const btn = document.createElement("button");
     btn.className = "eval-mini-btn";
+    btn.type = "button";
     btn.textContent = "1問テスト";
     btn.disabled = !!(st && st.running);
     btn.onclick = async () => {
