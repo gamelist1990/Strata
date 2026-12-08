@@ -2052,22 +2052,22 @@ async function initEvalTab() {
     $("eval-apply-loop").onclick = async () => {
       const preset = $("eval-loop-preset").value;
       const cfg = LOOP_PRESETS[preset] || LOOP_PRESETS.baseline;
-      const r = await api("/api/loop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });
+      const r = await fetch("api/loop", { method: "POST", headers: headers(true), body: JSON.stringify(cfg) });
       if (r.ok) pollEvalStatus();
     };
     $("eval-run-btn").onclick = async () => {
       const preset = $("eval-loop-preset").value;
       const cat = $("eval-cat-select").value;
       const body = { label: preset + (cat ? `-${cat}` : "-50q"), loop_cfg: LOOP_PRESETS[preset], categories: cat ? [cat] : null };
-      await api("/api/eval/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      await fetch("api/eval/run", { method: "POST", headers: headers(true), body: JSON.stringify(body) });
       pollEvalStatus();
     };
     $("eval-stop-btn").onclick = async () => {
-      await api("/api/eval/cancel", { method: "POST" });
+      await fetch("api/eval/cancel", { method: "POST", headers: headers(true), body: "{}" });
       pollEvalStatus();
     };
     $("eval-cat-select").onchange = () => renderEvalQuestions(lastEvalStatus);
-    const qd = await api("/api/eval/questions");
+    const qd = await fetch("api/eval/questions", { headers: headers() });
     if (qd.ok) {
       const j = await qd.json();
       evalQuestions = j.questions || [];
@@ -2080,7 +2080,7 @@ async function initEvalTab() {
 let lastEvalStatus = null;
 async function pollEvalStatus() {
   try {
-    const r = await api("/api/eval/status");
+    const r = await fetch("api/eval/status", { headers: headers() });
     if (!r.ok) return;
     const st = await r.json();
     lastEvalStatus = st;
@@ -2158,9 +2158,9 @@ function renderEvalQuestions(st) {
     btn.disabled = !!(st && st.running);
     btn.onclick = async () => {
       const preset = $("eval-loop-preset").value;
-      await api("/api/eval/run", {
+      await fetch("api/eval/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: headers(true),
         body: JSON.stringify({ question_ids: [q.id], label: `${preset}-${q.id}`, loop_cfg: LOOP_PRESETS[preset] }),
       });
       pollEvalStatus();
