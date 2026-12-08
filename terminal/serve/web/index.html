@@ -7,7 +7,7 @@
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
-<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/app.css?v=gloop2">
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
@@ -237,13 +237,14 @@
         </div>
         <div class="eval-controls">
           <label class="eval-field">Loop プリセット
-            <select id="eval-loop-preset">
-              <option value="baseline">Baseline (OFF / T=1)</option>
-              <option value="loop_t2">Looped T=2 + LoopCD (L12-18)</option>
-              <option value="loop_t3">Looped T=3 + LoopCD (L12-18)</option>
+            <select id="eval-loop-preset" aria-controls="eval-adapter-panel">
+              <option value="baseline">Baseline · Loop OFF (T=1)</option>
+              <option value="loop_t2">Loop ON · T=2 / L12–18 (ω=0.15)</option>
+              <option value="loop_t3">Loop ON · T=3 / L12–18 (ω=0.15)</option>
+              <option value="gloop_t2">カスタム .gloop · T=2 (ω=0.15)</option>
+              <option value="gloop_t2_zero">カスタム .gloop · T=2 (ω=0.0 / R4)</option>
             </select>
           </label>
-          <button class="st-btn" id="eval-apply-loop" type="button">Loop設定を即時適用</button>
           <label class="eval-field">対象カテゴリ
             <select id="eval-cat-select">
               <option value="">全50問 (100点満点)</option>
@@ -254,9 +255,25 @@
               <option value="code">コード生成・実行検証 (10問)</option>
             </select>
           </label>
+          <div class="eval-adapter-panel" id="eval-adapter-panel" hidden>
+            <label class="eval-field">テスト用アダプター
+              <select id="eval-adapter" aria-describedby="eval-file-hint"></select>
+            </label>
+            <button class="st-btn" id="eval-adapter-delete" type="button" title="選択中のテスト用アダプターを削除">削除</button>
+            <label class="eval-file">
+              <input id="eval-adapter-file" type="file" accept=".gloop,application/octet-stream" aria-label=".gloop ファイルをアップロード" aria-describedby="eval-file-hint">
+              <span aria-hidden="true" class="eval-file__icon">↑</span>
+              <span>ファイルを選ぶ</span>
+            </label>
+            <p class="eval-help" id="eval-file-hint">.gloop / 最大8 MiB。ファイルを選ぶとアップロードします。通常の推論設定は変わりません。</p>
+          </div>
+        </div>
+        <div class="eval-run-actions">
+          <button class="st-btn" id="eval-apply-loop" type="button">通常推論に適用</button>
           <button class="st-btn st-btn--primary" id="eval-run-btn" type="button">評価を実行</button>
           <button class="st-btn" id="eval-stop-btn" type="button" hidden>停止</button>
         </div>
+        <p class="eval-help eval-notice" id="eval-adapter-note" role="status" aria-live="polite" hidden></p>
         <div class="eval-progress" id="eval-progress" hidden>
           <div class="eval-progress__top">
             <span id="eval-prog-text">準備中…</span>
@@ -267,11 +284,14 @@
       </div>
 
       <div class="st-card" id="eval-history-card" hidden>
-        <span class="card-title">実行比較 (Baseline vs Loop Transformer)</span>
+        <div class="eval-head">
+          <span class="card-title">テストレポート</span>
+          <button class="st-btn" id="eval-download-latest" type="button">最新のJSONをダウンロード</button>
+        </div>
         <div class="eval-table-wrap">
           <table class="eval-table" id="eval-history-table">
             <thead>
-              <tr><th>ラベル</th><th>Loop設定</th><th>総合点</th><th>数学</th><th>知識</th><th>Agent</th><th>長文</th><th>コード</th><th>速度</th><th>時間</th></tr>
+              <tr><th>ラベル</th><th>Loop設定</th><th>総合点</th><th>数学</th><th>知識</th><th>Agent</th><th>長文</th><th>コード</th><th>速度</th><th>時間</th><th>レポート</th></tr>
             </thead>
             <tbody></tbody>
           </table>
@@ -445,6 +465,6 @@
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
-<script src="web/app.js"></script>
+<script src="web/app.js?v=gloop2"></script>
 </body>
 </html>

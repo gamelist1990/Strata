@@ -2040,6 +2040,69 @@ const LOOP_PRESETS = {
   loop_t2:  { R: 1, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
   loop_t3:  { R: 2, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
 };
+const EVAL_UPLOAD_MAX = 8 * 1024 * 1024;
+let evalMutation = false;
+let evalUploadBusy = false;
+let evalUploadSupported = false;
+let evalHistoryStamp = null;
+
+async function evalRequest(path, body) {
+  const r = await fetch(path, body === undefined ? {headers: headers()} : {
+    method: "POST", headers: headers(true), body: JSON.stringify(body)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.ok === false) throw new Error(j.error?.message || j.error || j.message || "HTTP " + r.status);
+  return j;
+}
+function selectedEvalPreset() {
+  const preset = $("eval-loop-preset").value;
+  if (preset.startsWith("gloop_")) {
+    const id = $("eval-adapter").value;
+    if (!id) throw new Error("先に .gloop をアップロードして選択してください。");
+    return { preset, cfg: {...LOOP_PRESETS.loop_t2, omega: preset.endsWith("_zero") ? 0 : .15, adapter_id: id} };
+  }
+  return {preset, cfg: LOOP_PRESETS[preset] || LOOP_PRESETS.baseline};
+}
+async function refreshEvalAdapters(id) {
+  const {adapters, supported} = await evalRequest("api/eval/adapters");
+  const sel = $("eval-adapter");
+  const previous = id || sel.value || (adapters || []).at(-1)?.id;
+  sel.replaceChildren(new Option("未選択", ""), ...(adapters || []).map(x =>
+    new Option(x.name + " · " + x.id.slice(0,8), x.id)));
+  sel.value = Array.from(sel.options).some(x => x.value === previous) ? previous : "";
+  evalUploadSupported = !!supported;
+  syncEvalControls();
+}
+function evalNotice(message = "", error = false) {
+  const note = $("eval-adapter-note");
+  note.textContent = message;
+  note.hidden = !message;
+  note.dataset.error = String(error);
+}
+function showEvalError(e) { evalNotice(String(e.message || e), true); }
+function syncEvalControls() {
+  const custom = $("eval-loop-preset").value.startsWith("gloop_");
+  const busy = !!lastEvalStatus?.running;
+  $("eval-adapter-panel").hidden = !custom;
+  $("eval-apply-loop").hidden = custom;
+  $("eval-apply-loop").disabled = busy;
+  $("eval-run-btn").disabled = busy || (custom && (evalUploadBusy || !$("eval-adapter").value));
+  $("eval-adapter-file").disabled = evalUploadBusy || !evalUploadSupported;
+  $("eval-adapter").disabled = evalUploadBusy;
+  if ($("eval-adapter-delete")) $("eval-adapter-delete").disabled = busy || evalUploadBusy || !$("eval-adapter").value;
+  $("eval-stop-btn").hidden = !busy;
+}
+async function startEval(extra, suffix) {
+  if (evalMutation) return;
+  evalMutation = true;
+  try {
+    const {preset, cfg} = selectedEvalPreset();
+    await evalRequest("api/eval/run", {...extra, label: preset + suffix, loop_cfg: cfg});
+    evalNotice();
+    await pollEvalStatus();
+  } catch (e) { showEvalError(e); }
+  finally { evalMutation = false; }
+}
 let evalQuestions = [];
 let evalPollTimer = null;
 let evalInited = false;
@@ -2048,22 +2111,63 @@ async function initEvalTab() {
   if (!evalInited) {
     evalInited = true;
     $("eval-apply-loop").onclick = async () => {
-      const preset = $("eval-loop-preset").value;
-      const cfg = LOOP_PRESETS[preset] || LOOP_PRESETS.baseline;
-      const r = await fetch("api/loop", { method: "POST", headers: headers(true), body: JSON.stringify(cfg) });
-      if (r.ok) pollEvalStatus();
+      try {
+        const { cfg } = selectedEvalPreset();
+        if (cfg.adapter_id) throw new Error("アップロードしたアダプターは評価でのみ使用できます。");
+        await evalRequest("api/loop", cfg);
+        await pollEvalStatus();
+      } catch(e) { showEvalError(e); }
     };
-    $("eval-run-btn").onclick = async () => {
+    $("eval-loop-preset").onchange = () => { evalNotice(); syncEvalControls(); };
+    $("eval-adapter").onchange = () => { evalNotice(); syncEvalControls(); };
+    if ($("eval-adapter-delete")) $("eval-adapter-delete").onclick = async () => {
+      const id = $("eval-adapter").value;
+      if (!id) return;
+      const label = $("eval-adapter").selectedOptions[0]?.textContent || id.slice(0, 8);
+      evalUploadBusy = true;
+      syncEvalControls();
+      try {
+        await evalRequest("api/eval/adapters/delete", {id});
+        await refreshEvalAdapters("");
+        evalNotice(label + " を削除しました。");
+      } catch (e) { showEvalError(e); }
+      finally { evalUploadBusy = false; syncEvalControls(); }
+    };
+    $("eval-adapter-file").onchange = async (e) => {
+      const input = e.currentTarget;
       const preset = $("eval-loop-preset").value;
+      const file = input.files[0];
+      input.value = "";
+      if (!file) return;
+      if (!/\.gloop$/i.test(file.name) || file.size === 0 || file.size > EVAL_UPLOAD_MAX) {
+        showEvalError(new Error("8 MiB以下の .gloop を選んでください。"));
+        return;
+      }
+      evalUploadBusy = true;
+      syncEvalControls();
+      evalNotice(file.name + " をアップロード中…");
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error("ファイルを読み取れませんでした。"));
+          reader.readAsDataURL(file);
+        });
+        const {adapter} = await evalRequest("api/eval/adapters", {name: file.name, data: dataUrl.split(",",2)[1]});
+        await refreshEvalAdapters(adapter.id);
+        if ($("eval-loop-preset").value === preset) evalNotice(adapter.name + " を選択しました。");
+      } catch(e) { showEvalError(e); }
+      finally { evalUploadBusy = false; syncEvalControls(); }
+    };
+    $("eval-run-btn").onclick = () => {
       const cat = $("eval-cat-select").value;
-      const body = { label: preset + (cat ? `-${cat}` : "-50q"), loop_cfg: LOOP_PRESETS[preset], categories: cat ? [cat] : null };
-      await fetch("api/eval/run", { method: "POST", headers: headers(true), body: JSON.stringify(body) });
-      pollEvalStatus();
+      return startEval({categories: cat ? [cat] : null}, cat ? "-" + cat : "-50q");
     };
     $("eval-stop-btn").onclick = async () => {
-      await fetch("api/eval/cancel", { method: "POST", headers: headers(true), body: "{}" });
-      pollEvalStatus();
+      try { await evalRequest("api/eval/cancel", {}); await pollEvalStatus(); }
+      catch(e) { showEvalError(e); }
     };
+    await refreshEvalAdapters().catch(showEvalError);
     $("eval-cat-select").onchange = () => renderEvalQuestions(lastEvalStatus);
     const qd = await fetch("api/eval/questions", { headers: headers() });
     if (qd.ok) {
@@ -2086,8 +2190,8 @@ async function pollEvalStatus() {
     $("eval-loop-badge").textContent = lc
       ? (lc.R > 0 ? `Loop ON: T=${lc.R + 1} L${lc.start}-${lc.end} (ω=${lc.omega}${lc.adapter ? ", .gloop" : ""})` : "Loop OFF (Baseline T=1)")
       : "Loop: N/A";
-    $("eval-run-btn").disabled = !!st.running;
-    $("eval-stop-btn").hidden = !st.running;
+    syncEvalControls();
+    if (st.error) showEvalError(new Error(st.error));
     const prog = st.progress || {};
     const showProg = st.running || (prog.total > 0 && (st.current_results || []).length > 0);
     $("eval-progress").hidden = !showProg;
@@ -2097,7 +2201,7 @@ async function pollEvalStatus() {
       const curMax = (st.current_results || []).reduce((a, x) => a + (x.max_score || 2), 0);
       $("eval-prog-text").textContent = st.running
         ? `実行中 [${prog.label}]: ${done}/${tot} (現在: ${prog.current_id || "…"})`
-        : `完了 [${prog.label}]: ${done}/${tot}`;
+        : `${st.error ? "失敗" : done < tot ? "停止" : "完了"} [${prog.label}]: ${done}/${tot}`;
       $("eval-prog-score").textContent = `${curScore} / ${curMax} 点`;
       $("eval-prog-fill").style.width = `${Math.round(100 * done / tot)}%`;
     }
@@ -2106,15 +2210,38 @@ async function pollEvalStatus() {
   } catch (e) { /* ignore */ }
 }
 
+function downloadEvalReport(report) {
+  if (!Array.isArray(report?.results) || !report.results.length) return;
+  const label = String(report.label || "benchmark").replace(/[^A-Za-z0-9_-]+/g, "-").slice(0,50);
+  const date = new Date(Number(report.timestamp) * 1000);
+  const stamp = (Number.isFinite(date.getTime()) ? date : new Date()).toISOString().replace(/[:.]/g, "-");
+  const blob = new Blob([JSON.stringify(report, null, 2) + "\n"], {type: "application/json;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "strata-eval-" + label + "-" + stamp + ".json";
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 function renderEvalHistory(hist) {
+  const stamp = JSON.stringify(hist.map(h => [h.timestamp, h.label, h.results?.length]));
+  if (stamp === evalHistoryStamp) return;
+  evalHistoryStamp = stamp;
   $("eval-history-card").hidden = !hist.length;
+  const latest = hist.findLast(h => Array.isArray(h.results) && h.results.length);
+  const latestBtn = $("eval-download-latest");
+  latestBtn.disabled = !latest;
+  latestBtn.onclick = () => downloadEvalReport(latest);
   const tb = $("eval-history-table").querySelector("tbody");
   const labels = ["ラベル", "Loop設定", "総合点", "数学", "知識", "Agent", "長文", "コード", "速度", "時間"];
   tb.replaceChildren(...hist.slice().reverse().map(h => {
     const tr = document.createElement("tr");
     const catMap = Object.fromEntries((h.categories || []).map(c => [c.id, `${c.score}/${c.max_score}`]));
     const lc = h.loop_cfg;
-    const lcTxt = lc ? (lc.R > 0 ? `T=${lc.R + 1} L${lc.start}-${lc.end}` : "Baseline") : "–";
+    const lcTxt = lc ? (lc.R > 0 ? `T=${lc.R + 1} L${lc.start}-${lc.end} (ω=${lc.omega})${lc.adapter_label ? " · " + lc.adapter_label : ""}` : "Baseline") : "–";
     const cells = [
       h.label, lcTxt, `${h.total_score}/${h.max_score} (${h.pct}%)`,
       catMap.math || "–", catMap.knowledge || "–", catMap.agent || "–",
@@ -2125,9 +2252,21 @@ function renderEvalHistory(hist) {
       const td = document.createElement("td");
       td.textContent = c;
       td.dataset.label = labels[idx];
+      if (idx === 1) td.className = "eval-report-settings";
       if (idx === 2) td.className = "eval-hist-total";
       tr.append(td);
     });
+    const td = document.createElement("td");
+    td.dataset.label = "レポート";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "eval-mini-btn eval-report-download";
+    button.textContent = "JSON";
+    button.setAttribute("aria-label", (h.label || "ベンチマーク") + " のJSONをダウンロード");
+    button.disabled = !Array.isArray(h.results) || !h.results.length;
+    button.onclick = () => downloadEvalReport(h);
+    td.append(button);
+    tr.append(td);
     return tr;
   }));
 }
@@ -2321,14 +2460,8 @@ $("eval-modal").onclick = (e) => { if (e.target === $("eval-modal")) closeEvalMo
 $("eval-modal-rerun").onclick = async () => {
   if (!evalModalQuestion) return;
   const q = evalModalQuestion;
-  const preset = $("eval-loop-preset").value;
   closeEvalModal();
-  await fetch("api/eval/run", {
-    method: "POST",
-    headers: headers(true),
-    body: JSON.stringify({ question_ids: [q.id], label: `${preset}-${q.id}`, loop_cfg: LOOP_PRESETS[preset] }),
-  });
-  pollEvalStatus();
+  await startEval({question_ids: [q.id]}, "-" + q.id);
 };
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("eval-modal").hidden) closeEvalModal();
@@ -2374,15 +2507,7 @@ function renderEvalQuestions(st) {
     btn.type = "button";
     btn.textContent = "1問テスト";
     btn.disabled = !!(st && st.running);
-    btn.onclick = async () => {
-      const preset = $("eval-loop-preset").value;
-      await fetch("api/eval/run", {
-        method: "POST",
-        headers: headers(true),
-        body: JSON.stringify({ question_ids: [q.id], label: `${preset}-${q.id}`, loop_cfg: LOOP_PRESETS[preset] }),
-      });
-      pollEvalStatus();
-    };
+    btn.onclick = () => startEval({question_ids: [q.id]}, "-" + q.id);
     tdAct.append(btn);
     tr.append(tdId, tdCat, tdTitle, tdDiff, tdRes, tdTime, tdAct);
     return tr;

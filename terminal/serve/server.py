@@ -8409,6 +8409,11 @@ def make_handler(svc: Service):
                 self._json(200, svc.health())
             elif path == "/api/loop":
                 self._json(200, {"supported": callable(getattr(svc.engine, "set_loop", None)), "loop": svc.get_loop()})
+            elif path == "/api/eval/adapters":
+                if not self._authorized(): return
+                from serve.gloop_lab import LAB
+                self._json(200, {"adapters": LAB.list(),
+                                 "supported": callable(getattr(svc.engine, "set_loop", None))})
             elif path == "/api/eval/questions":
                 from serve import eval_suite
                 self._json(200, {"categories": eval_suite.CATEGORIES, "questions": eval_suite.get_questions_summary()})
@@ -8546,19 +8551,53 @@ def make_handler(svc: Service):
             if path == "/settings":
                 self._settings()
                 return
+            if path == "/api/eval/adapters":
+                if not self._own_page("Loop adapter uploads"): return
+                if not callable(getattr(svc.engine, "set_loop", None)):
+                    self._json(409, {"error": "This worker does not support .gloop."}); return
+                from serve.gloop_lab import LAB
+                try:
+                    body = json.loads(self._body())
+                    if not isinstance(body,dict): raise ValueError("Expected an upload object.")
+                    self._json(200, {"adapter": LAB.upload(body.get("name"),body.get("data"))})
+                except (ValueError, TypeError) as exc:
+                    self._json(400, {"error": str(exc)})
+                return
+            if path == "/api/eval/adapters/delete":
+                if not self._own_page("Loop adapter deletion"): return
+                if svc.eval_manager().status().get("running"):
+                    self._json(409, {"error": "Cannot delete an adapter while evaluation is running."}); return
+                from serve.gloop_lab import LAB
+                try:
+                    body = json.loads(self._body())
+                    if not isinstance(body, dict): raise ValueError("Expected a JSON object.")
+                    deleted = LAB.delete(body.get("id"))
+                    if deleted is None:
+                        self._json(404, {"error": "Adapter not found."}); return
+                    self._json(200, {"ok": True, "deleted": deleted, "adapters": LAB.list()})
+                except (ValueError, TypeError) as exc:
+                    self._json(400, {"error": str(exc)})
+                return
             if path == "/api/loop":
+                if not self._own_page("Loop configuration"): return
                 try:
                     raw = self._body()
                     cfg = json.loads(raw.decode("utf-8")) if raw else {}
-                    res = svc.set_loop(cfg)
+                    from serve.gloop_lab import LAB
+                    if not isinstance(cfg,dict) or cfg.get("adapter_id") is not None:
+                        raise ValueError("Uploaded adapters are benchmark-only.")
+                    res = svc.set_loop(LAB.config(cfg))
                     self._json(200, {"ok": True, "loop": res})
                 except Exception as e:
                     self._json(400, {"ok": False, "error": str(e)})
                 return
             if path == "/api/eval/run":
+                if not self._own_page("Evaluation"): return
                 try:
                     raw = self._body()
                     body = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not callable(getattr(svc.engine, "set_loop", None)):
+                        self._json(409, {"error": "This worker does not support scoped Loop evaluation."}); return
                     ok, msg = svc.eval_manager().start(
                         question_ids=body.get("question_ids"),
                         categories=body.get("categories"),
@@ -8566,12 +8605,16 @@ def make_handler(svc: Service):
                         max_tokens=int(body.get("max_tokens") or 1024),
                         temperature=float(body.get("temperature") or 0.0),
                         loop_cfg=body.get("loop_cfg"),
+                        compare=body.get("compare") is True,
+                        authorization=(self.headers.get("Authorization","") or
+                                       ("Bearer "+self.headers.get("x-api-key") if self.headers.get("x-api-key") else "")),
                     )
                     self._json(200 if ok else 409, {"ok": ok, "message": msg})
                 except Exception as e:
                     self._json(400, {"ok": False, "error": str(e)})
                 return
             if path == "/api/eval/cancel":
+                if not self._own_page("Evaluation"): return
                 svc.eval_manager().cancel()
                 self._json(200, {"ok": True})
                 return
@@ -9140,6 +9183,12 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
+            stamps = self.headers.get_all("X-Strata-Eval-Scope") or []
+            if stamps:
+                from serve.gloop_lab import LAB
+                scoped = LAB.resolve(stamps, self.client_address[0] == "127.0.0.1")
+                if scoped is None: raise ValueError("Invalid private evaluation scope.")
+                cancel._strata_eval_loop = scoped
             if getattr(self, "_trusted_gemma_scope", None) is not None and not tools and not use_mcp:
                 cancel._verified_gemma_prefix_scope = self._trusted_gemma_scope
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
