@@ -8618,6 +8618,11 @@ def make_handler(svc: Service):
                 svc.eval_manager().cancel()
                 self._json(200, {"ok": True})
                 return
+            if path == "/api/eval/clear":
+                if not self._own_page("Evaluation"): return
+                ok, msg = svc.eval_manager().clear()
+                self._json(200 if ok else 409, {"ok": ok, "message": msg})
+                return
             if path == "/config":
                 self._config_post()
                 return

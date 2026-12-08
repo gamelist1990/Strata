@@ -18,8 +18,10 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -28,6 +30,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from serve.gloop_lab import EVAL_HEADERS, LAB
 
 CATEGORIES = [
     {"id": "math", "name": "数学・論理推論", "count": 10, "max_score": 20},
@@ -979,44 +983,49 @@ def _post_chat(base_url: str, messages: list[dict[str, Any]], *,
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **EVAL_HEADERS.get()}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def _run_code_tests(code: str, test_code: str) -> tuple[int, str, str, str]:
-    script = (
-        code
-        + "\n\n# --- TESTS ---\n"
-        + test_code
-        + "\nprint('ALL_TESTS_PASSED')\n"
-    )
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(script)
-        path = tf.name
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", path],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-        )
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
-        if proc.returncode == 0 and "ALL_TESTS_PASSED" in stdout:
-            return 2, "All unit tests passed", stdout, stderr
-        err = (stderr or stdout).splitlines()
-        tail = err[-1] if err else f"exit={proc.returncode}"
-        return 0, f"Test failed: {tail[:180]}", stdout, stderr
-    except subprocess.TimeoutExpired:
-        return 0, "Execution timeout (>5s)", "", "Execution timeout (>5s)"
-    except Exception as e:
-        return 0, f"Exec error: {e}", "", str(e)
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    # Model-generated Python must never run with the server's files, network, or credentials.
+    bwrap, prlimit = shutil.which("bwrap"), shutil.which("prlimit")
+    py = Path("/usr/bin/python3").resolve()
+    lib = Path("/usr/lib")/py.name
+    shared = Path("/usr/lib")/str(sysconfig.get_config_var("MULTIARCH") or "")
+    if not (bwrap and prlimit and py.is_file() and lib.is_dir() and shared.is_dir()):
+        return 0, "Isolated Python execution unavailable", "", ""
+    with tempfile.TemporaryDirectory(prefix="strata-eval-") as tmp:
+        root = Path(tmp)
+        marker = "PASS_" + os.urandom(16).hex()
+        src = root/"suite.py"
+        src.write_text(code+"\n\n"+test_code+"\nprint("+repr(marker)+")\n",encoding="utf-8")
+        cmd=[prlimit,"--cpu=4","--as=268435456","--fsize=65536","--nofile=32","--core=0",
+             bwrap,"--unshare-all","--unshare-user","--disable-userns","--new-session","--die-with-parent","--clearenv",
+             "--ro-bind",str(py),str(py),"--ro-bind",str(lib),str(lib),
+             "--ro-bind",str(shared),str(shared),"--proc","/proc","--dev","/dev","--tmpfs","/tmp",
+             "--ro-bind",str(src),"/tmp/suite.py","--chdir","/tmp"]
+        if Path("/usr/lib64").is_dir(): cmd += ["--ro-bind","/usr/lib64","/usr/lib64"]
+        for path in ("/lib","/lib64"):
+            if Path(path).is_symlink():
+                cmd += ["--symlink",os.readlink(path),path]
+            elif Path(path).is_dir():
+                cmd += ["--ro-bind",path,path]
+        with (root/"stdout").open("w+b") as out, (root/"stderr").open("w+b") as err:
+            try:
+                proc=subprocess.run(cmd+[str(py),"-I","-S","/tmp/suite.py"], stdin=subprocess.DEVNULL,
+                                    stdout=out,stderr=err,timeout=6)
+            except (subprocess.TimeoutExpired,OSError) as exc:
+                return 0,"Isolated code test failed or timed out","",str(exc)
+            out.seek(0); err.seek(0)
+            stdout=out.read(8192).decode("utf-8","replace")
+            stderr=err.read(8192).decode("utf-8","replace")
+        lines=stdout.splitlines()
+        if proc.returncode==0 and lines and lines[-1]==marker:
+            return 2,"All unit tests passed","\n".join(lines[:-1]),stderr
+        detail=(stderr or stdout).splitlines()[-1:] or [f"exit={proc.returncode}"]
+        return 0,"Test failed: "+detail[0][:180],stdout,stderr
 
 
 def run_single_question(base_url: str, q: dict[str, Any], *,
@@ -1215,6 +1224,7 @@ class EvalManager:
         self._set_loop_fn = set_loop_fn
         self._lock = threading.Lock()
         self._running = False
+        self._error = None
         self._cancel = threading.Event()
         self._progress = {"done": 0, "total": 0, "current_id": None, "label": ""}
         self._current_results: list[dict[str, Any]] = []
@@ -1224,6 +1234,7 @@ class EvalManager:
         with self._lock:
             return {
                 "running": self._running,
+                "error": self._error,
                 "progress": dict(self._progress),
                 "current_results": list(self._current_results),
                 "history": list(self._history[-6:]),
@@ -1233,9 +1244,20 @@ class EvalManager:
     def cancel(self) -> None:
         self._cancel.set()
 
+    def clear(self) -> tuple[bool, str]:
+        with self._lock:
+            if self._running:
+                return False, "Evaluation is running"
+            self._history.clear()
+            self._current_results.clear()
+            self._error = None
+            self._progress = {"done": 0, "total": 0, "current_id": None, "label": ""}
+            return True, "Cleared"
+
     def start(self, *, question_ids: list[str] | None = None, categories: list[str] | None = None,
               label: str = "", max_tokens: int = 1024, temperature: float = 0.0,
-              loop_cfg: dict[str, Any] | None = None) -> tuple[bool, str]:
+              loop_cfg: dict[str, Any] | None = None, compare: bool = False,
+              authorization: str = "") -> tuple[bool, str]:
         with self._lock:
             if self._running:
                 return False, "Evaluation already running"
@@ -1250,38 +1272,51 @@ class EvalManager:
                 selected = all_q
             if not selected:
                 return False, "No questions selected"
+            active = LAB.config(loop_cfg or {})
+            if compare and active["R"] == 0:
+                raise ValueError("Choose a Loop ON preset for A/B.")
+            phases = [(label or "eval", active)]
+            if compare:
+                phases.insert(0, ("Baseline OFF (A/B)", LAB.config({})))
             self._running = True
+            self._error = None
             self._cancel.clear()
             self._current_results = []
-            self._progress = {"done": 0, "total": len(selected), "current_id": selected[0]["id"], "label": label or "eval"}
+            self._progress = {"done": 0, "total": len(selected)*len(phases), "current_id": selected[0]["id"], "label": label or "eval"}
 
         def _worker():
             try:
-                if loop_cfg is not None and self._set_loop_fn is not None:
-                    self._set_loop_fn(loop_cfg)
-                active_loop = self._get_loop_fn() if self._get_loop_fn else loop_cfg
                 base_url = self._base_url_fn()
-                res_list = []
-                for idx, q in enumerate(selected):
-                    if self._cancel.is_set():
-                        break
+                for phase, (name, cfg) in enumerate(phases):
+                    if self._cancel.is_set(): break
+                    results = []
                     with self._lock:
-                        self._progress["current_id"] = q["id"]
-                    r = run_single_question(base_url, q, max_tokens=max_tokens, temperature=temperature)
-                    res_list.append(r)
-                    with self._lock:
-                        self._current_results = list(res_list)
-                        self._progress["done"] = idx + 1
-                summary = summarize_results(res_list, label=label or ("loop" if (active_loop or {}).get("R", 0) > 0 else "baseline"), loop_cfg=active_loop)
-                with self._lock:
-                    self._history.append(summary)
+                        self._progress["label"] = name
+                        self._current_results = []
+                    with LAB.scope(cfg, authorization):
+                        for idx, q in enumerate(selected):
+                            if self._cancel.is_set(): break
+                            with self._lock: self._progress["current_id"] = q["id"]
+                            result = run_single_question(base_url, q, max_tokens=max_tokens, temperature=temperature)
+                            if result.get("error"):
+                                raise RuntimeError("ベンチマークの推論に失敗しました: "+q["id"])
+                            results.append(result)
+                            with self._lock:
+                                self._current_results = list(results)
+                                self._progress["done"] = phase*len(selected)+idx+1
+                    if len(results)==len(selected):
+                        public = {k:v for k,v in cfg.items() if k != "adapter"}
+                        summary = summarize_results(results,label=name,loop_cfg=public)
+                        with self._lock: self._history.append(summary)
+            except Exception as exc:
+                with self._lock: self._error = str(exc)
             finally:
                 with self._lock:
                     self._running = False
                     self._progress["current_id"] = None
 
         threading.Thread(target=_worker, daemon=True, name="strata-eval").start()
-        return True, f"Started {len(selected)} questions"
+        return True, f"Started {len(selected)*len(phases)} questions"
 
 
 def main():

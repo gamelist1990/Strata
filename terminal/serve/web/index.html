@@ -286,7 +286,10 @@
       <div class="st-card" id="eval-history-card" hidden>
         <div class="eval-head">
           <span class="card-title">テストレポート</span>
-          <button class="st-btn" id="eval-download-latest" type="button">最新のJSONをダウンロード</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="st-btn" id="eval-download-latest" type="button">最新のJSONをダウンロード</button>
+            <button class="st-btn" id="eval-history-clear" type="button">クリア</button>
+          </div>
         </div>
         <div class="eval-table-wrap">
           <table class="eval-table" id="eval-history-table">

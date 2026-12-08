@@ -2090,6 +2090,7 @@ function syncEvalControls() {
   $("eval-adapter-file").disabled = evalUploadBusy || !evalUploadSupported;
   $("eval-adapter").disabled = evalUploadBusy;
   if ($("eval-adapter-delete")) $("eval-adapter-delete").disabled = busy || evalUploadBusy || !$("eval-adapter").value;
+  if ($("eval-history-clear")) $("eval-history-clear").disabled = busy;
   $("eval-stop-btn").hidden = !busy;
 }
 async function startEval(extra, suffix) {
@@ -2097,6 +2098,10 @@ async function startEval(extra, suffix) {
   evalMutation = true;
   try {
     const {preset, cfg} = selectedEvalPreset();
+    if (lastEvalStatus) {
+      lastEvalStatus = { ...lastEvalStatus, running: true, current_results: [] };
+      renderEvalQuestions(lastEvalStatus);
+    }
     await evalRequest("api/eval/run", {...extra, label: preset + suffix, loop_cfg: cfg});
     evalNotice();
     await pollEvalStatus();
@@ -2166,6 +2171,14 @@ async function initEvalTab() {
     $("eval-stop-btn").onclick = async () => {
       try { await evalRequest("api/eval/cancel", {}); await pollEvalStatus(); }
       catch(e) { showEvalError(e); }
+    };
+    if ($("eval-history-clear")) $("eval-history-clear").onclick = async () => {
+      try {
+        await evalRequest("api/eval/clear", {});
+        evalHistoryStamp = null;
+        evalNotice("テストレポートをクリアしました。");
+        await pollEvalStatus();
+      } catch(e) { showEvalError(e); }
     };
     await refreshEvalAdapters().catch(showEvalError);
     $("eval-cat-select").onchange = () => renderEvalQuestions(lastEvalStatus);
@@ -2472,10 +2485,18 @@ function renderEvalQuestions(st) {
   const filtered = cat ? evalQuestions.filter(q => q.category === cat) : evalQuestions;
   $("eval-q-count").textContent = `${filtered.length}問`;
   const resMap = {};
-  for (const h of (st && st.history) || []) {
-    for (const r of h.results || []) resMap[r.id] = r;
+  if (st && st.running) {
+    for (const r of st.current_results || []) resMap[r.id] = r;
+  } else {
+    const cur = (st && st.current_results) || [];
+    if (cur.length) {
+      for (const r of cur) resMap[r.id] = r;
+    } else {
+      const hist = (st && st.history) || [];
+      const latest = hist.length ? hist[hist.length - 1] : null;
+      for (const r of (latest && latest.results) || []) resMap[r.id] = r;
+    }
   }
-  for (const r of (st && st.current_results) || []) resMap[r.id] = r;
   const tb = $("eval-q-table").querySelector("tbody");
   tb.replaceChildren(...filtered.map(q => {
     const tr = document.createElement("tr");
