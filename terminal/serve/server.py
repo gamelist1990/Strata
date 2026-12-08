@@ -8316,6 +8316,13 @@ def make_handler(svc: Service):
                 if svc.key_limits is not None:      # #5004: what each api_keys entry holds right now (names, never keys)
                     s["api_keys"] = svc.key_limits.snapshot()
                 self._json(200, s)
+            elif path.startswith("/v1/responses/"):
+                rid = path[len("/v1/responses/"):].strip("/")
+                stored = responses_api.STORE.get_response(rid) if rid else None
+                if stored is None:
+                    self._json(404, responses_error_body(f"Response {rid!r} not found.", "invalid_request_error"))
+                else:
+                    self._json(200, stored)
             elif path in ("/v1/models", "/models") or path.startswith(("/v1/models/", "/models/")):
                 if self._authorized():
                     loaded = svc.loaded()
@@ -8384,6 +8391,17 @@ def make_handler(svc: Service):
                     self._json(200, svc.v1_status())
             else:
                 self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            path = urllib.parse.urlparse(self.path).path
+            if path.startswith("/v1/responses/"):
+                rid = path[len("/v1/responses/"):].strip("/")
+                if rid and responses_api.STORE.delete(rid):
+                    self._json(200, {"id": rid, "object": "response.deleted", "deleted": True})
+                else:
+                    self._json(404, responses_error_body(f"Response {rid!r} not found.", "invalid_request_error"))
+                return
+            self._json(404, {"error": {"type": "invalid_request_error", "message": f"unknown route {path}"}})
 
         def do_POST(self):
             try:
@@ -9108,7 +9126,13 @@ def make_handler(svc: Service):
                     elif kind == "done":
                         done = x
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                    yield from asm.finish(done, check)
+                    fin_evs = asm.finish(done, check)
+                    if getattr(asm, "_do_store", False) and fin_evs:
+                        final_resp = fin_evs[-1].get("response")
+                        if isinstance(final_resp, dict):
+                            responses_api.STORE.save(final_resp, getattr(asm, "_store_items", []),
+                                                     getattr(asm, "_store_instructions", None))
+                    yield from fin_evs
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
                     # no final event exists: collect() must not read the last delta as the answer, a stream must not
                     # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
@@ -9189,6 +9213,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            req, store_items = responses_api.STORE.resolve(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -9257,6 +9282,9 @@ def make_handler(svc: Service):
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
+            asm._store_items = store_items
+            asm._store_instructions = req.get("instructions")
+            asm._do_store = req.get("store", True) is not False
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 

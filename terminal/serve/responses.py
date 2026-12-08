@@ -26,8 +26,13 @@ from __future__ import annotations
 
 import base64
 import copy
+from collections import OrderedDict
+import copy
 import json
+import os
+from pathlib import Path
 import re
+import threading
 import time
 import uuid
 
@@ -307,8 +312,11 @@ def input_messages(req: dict) -> list[dict]:
                     messages.append({"role": "user", "content": text})
             continue
         elif kind == "item_reference":
-            raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
-                                 "themselves", param, "unsupported_parameter")
+            ref_id = item.get("id")
+            found = STORE.get_item(ref_id) if isinstance(ref_id, str) else None
+            if found is None:
+                raise ResponsesError(f"referenced item {ref_id!r} not found", param, "invalid_request_error")
+            continue
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
@@ -618,11 +626,150 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
+def _normalize_input_items(inp) -> list:
+    if inp is None:
+        return []
+    if isinstance(inp, str):
+        return [{"type": "message", "role": "user", "content": inp}]
+    if isinstance(inp, list):
+        return [copy.deepcopy(x) for x in inp]
+    raise ResponsesError("input must be a string or a list of items", "input")
+
+
+class ResponseStore:
+    """Thread-safe LRU store for stateful Responses API (previous_response_id, GET/DELETE /v1/responses/{id})."""
+
+    def __init__(self, max_entries: int = 256):
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, dict] = OrderedDict()
+        self._items: dict[str, dict] = {}
+        self._dir: Path | None = None
+        p = os.environ.get("STRATA_RESPONSES_STORE_DIR", "").strip()
+        if p:
+            self._dir = Path(p)
+            self._load_disk()
+
+    def _load_disk(self):
+        if not self._dir or not self._dir.exists():
+            return
+        files = sorted(self._dir.glob("resp_*.json"), key=lambda f: f.stat().st_mtime)
+        for f in files[-self._max:]:
+            try:
+                rec = json.loads(f.read_text(encoding="utf-8"))
+                rid = rec["response"]["id"]
+                self._entries[rid] = rec
+                for it in rec.get("items") or []:
+                    if isinstance(it, dict) and isinstance(it.get("id"), str):
+                        self._items[it["id"]] = it
+            except Exception:
+                continue
+
+    def get(self, resp_id: str) -> dict | None:
+        with self._lock:
+            rec = self._entries.get(resp_id)
+            if rec is not None:
+                self._entries.move_to_end(resp_id)
+                return copy.deepcopy(rec)
+            return None
+
+    def get_response(self, resp_id: str) -> dict | None:
+        rec = self.get(resp_id)
+        return rec["response"] if rec else None
+
+    def get_item(self, item_id: str) -> dict | None:
+        with self._lock:
+            it = self._items.get(item_id)
+            return copy.deepcopy(it) if it is not None else None
+
+    def delete(self, resp_id: str) -> bool:
+        with self._lock:
+            rec = self._entries.pop(resp_id, None)
+            if rec is None:
+                return False
+            if self._dir:
+                try:
+                    (self._dir / f"{resp_id}.json").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return True
+
+    def save(self, response: dict, input_items: list, instructions) -> None:
+        rid = response.get("id")
+        if not isinstance(rid, str) or not rid:
+            return
+        out_items = [copy.deepcopy(x) for x in (response.get("output") or [])]
+        all_items = [copy.deepcopy(x) for x in input_items] + out_items
+        rec = {"response": copy.deepcopy(response), "items": all_items, "instructions": instructions}
+        with self._lock:
+            self._entries[rid] = rec
+            self._entries.move_to_end(rid)
+            for it in all_items:
+                if isinstance(it, dict) and isinstance(it.get("id"), str):
+                    self._items[it["id"]] = it
+            while len(self._entries) > self._max:
+                old_id, _ = self._entries.popitem(last=False)
+                if self._dir:
+                    try:
+                        (self._dir / f"{old_id}.json").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if self._dir:
+            try:
+                self._dir.mkdir(parents=True, exist_ok=True)
+                tmp = self._dir / f"{rid}.json.tmp"
+                tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self._dir / f"{rid}.json")
+            except OSError:
+                pass
+
+    def resolve(self, req: dict) -> tuple[dict, list]:
+        prev_id = req.get("previous_response_id")
+        cur_items = _normalize_input_items(req.get("input"))
+        merged_items = []
+        seen_ids = set()
+        inherited_instructions = req.get("instructions")
+        if prev_id is not None:
+            if not isinstance(prev_id, str) or not prev_id.strip():
+                raise ResponsesError("previous_response_id must be a non-empty string", "previous_response_id")
+            prev = self.get(prev_id)
+            if prev is None:
+                raise ResponsesError(f"Previous response with id {prev_id!r} not found.",
+                                     "previous_response_id", "invalid_request_error", status=400)
+            for it in prev["items"]:
+                merged_items.append(it)
+                if isinstance(it, dict) and isinstance(it.get("id"), str):
+                    seen_ids.add(it["id"])
+            if inherited_instructions is None and prev.get("instructions") is not None:
+                inherited_instructions = prev["instructions"]
+        for it in cur_items:
+            if isinstance(it, dict) and it.get("type") == "item_reference":
+                ref_id = it.get("id")
+                if isinstance(ref_id, str) and ref_id in seen_ids:
+                    continue
+                found = self.get_item(ref_id) if isinstance(ref_id, str) else None
+                if found is None:
+                    raise ResponsesError(f"Referenced item {ref_id!r} not found.", "input", "invalid_request_error")
+                merged_items.append(found)
+                seen_ids.add(ref_id)
+            else:
+                merged_items.append(it)
+                if isinstance(it, dict) and isinstance(it.get("id"), str):
+                    seen_ids.add(it["id"])
+        merged_req = {**req, "input": merged_items}
+        if inherited_instructions is not None:
+            merged_req["instructions"] = inherited_instructions
+        return merged_req, merged_items
+
+
+STORE = ResponseStore()
+
+
 def check_request(req: dict) -> None:
-    """What this stateless server cannot do, refused before anything runs."""
-    if req.get("previous_response_id"):
-        raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
-                             "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
+    """Validate Responses request parameters before anything runs."""
+    prev_id = req.get("previous_response_id")
+    if prev_id is not None and (not isinstance(prev_id, str) or not prev_id.strip()):
+        raise ResponsesError("previous_response_id must be a non-empty string", "previous_response_id")
     if req.get("conversation"):
         raise ResponsesError("this server keeps no conversations (stateless): send the whole conversation in input",
                              "conversation", "unsupported_parameter")
@@ -673,9 +820,9 @@ class Assembler:
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
-            "previous_response_id": None,
+            "previous_response_id": req.get("previous_response_id"),
             "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
-            "store": False, "temperature": req.get("temperature"),
+            "store": req.get("store", True) is not False, "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
