@@ -167,6 +167,7 @@ class GemmaTextEngine:
             _pmib = 2048
         self._persist_limit = max(256, _pmib) * 1024**2
         self._model_tag = Path(gguf).name
+        self._disk_index = {}  # key -> (tokens_tuple, pos, kv_path)
         self._prefill_chunk = prefill_chunk
         self._page_groups = full_kv_budget_mib * 1024**2 // _PAGE_GROUP_BYTES
         if full_kv_budget_mib and self._page_groups < (context + _PAGE_TOKENS-1) // _PAGE_TOKENS:
@@ -372,7 +373,7 @@ class GemmaTextEngine:
                 job.prefix_scope = effective_scope
                 if isinstance(effective_scope, VerifiedPrefixScope) and effective_scope.tiered:
                     job.prefix_checkpoints.extend(
-                        mark for mark in (256,768,2048,4096,8192,12288,16384,24576,32768) if mark < stop
+                        mark for mark in (512,1024,2048,3072,4096,5120,6144,7168,8192,10240,12288,16384,20480,24576,28672) if mark < stop
                     )
                     job.prefix_ttl = self._prefix_ttl
                 job.prefix_checkpoints.append(stop)
@@ -477,6 +478,21 @@ class GemmaTextEngine:
         index.collect()
         index.take_retired(self._prefix_drop)
         lease = index.acquire(job.prefix_scope,job.prompt)
+        vram_tokens = lease.prefix_tokens if lease is not None else 0
+        if (self._persist_dir is not None and job.prefix_scope is self._default_prefix_scope and
+                self._disk_index):
+            best = None
+            for key, (dtoks, dpos, dkv) in list(self._disk_index.items()):
+                if dpos > vram_tokens and dpos < len(job.prompt) and job.prompt[:dpos] == dtoks:
+                    if best is None or dpos > best[1]:
+                        best = (key, dpos, dtoks, dkv)
+            if best is not None:
+                if lease is not None:
+                    lease.__exit__(None, None, None)
+                    lease = None
+                _, dpos, dtoks, dkv = best
+                if self._persist_import_one(dtoks, dpos, dkv, evict_others=True):
+                    lease = index.acquire(job.prefix_scope, job.prompt)
         if lease is None:
             return
         with lease:
@@ -548,11 +564,49 @@ class GemmaTextEngine:
         while files and total + reserve_bytes > self._persist_limit:
             _, sz, kv = files.pop(0)
             total -= sz
+            self._disk_index.pop(kv.stem, None)
             for p in (kv, kv.with_suffix(".json")):
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _persist_import_one(self, tokens, pos, kv_path, *, evict_others=False):
+        try:
+            if not kv_path.exists():
+                self._disk_index.pop(kv_path.stem, None)
+                return False
+            index = self._prefix_index
+            scope = self._default_prefix_scope
+            ring = min(self.max_context, 512 + max(16, self._prefill_chunk) - 1)
+            def local_cost(p):
+                return 20 * min(ring, p) * 256 * 2 * 2 * 4
+            cost = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES
+            index.collect()
+            index.take_retired(self._prefix_drop)
+            if not index.prepare_capture(scope, tokens, pos, cost, self._prefix_local_limit, local_cost, evict_others=evict_others):
+                return False
+            index.take_retired(self._prefix_drop)
+            reply = self._worker.command(f"IMPORT_PREFIX {self._prefix_profile} {kv_path}")
+            parts = reply.split()
+            if len(parts) != 3 or parts[0] != "SNAP":
+                return False
+            handle, rpos = int(parts[1]), int(parts[2])
+            if not handle or rpos != pos:
+                if handle:
+                    self._prefix_drop(handle)
+                return False
+            ok = index.publish(scope, tokens, pos, handle, cost, ttl_seconds=self._prefix_ttl)
+            if not ok:
+                index.take_retired(self._prefix_drop)
+                ok = index.publish(scope, tokens, pos, handle, cost, ttl_seconds=self._prefix_ttl)
+            if not ok:
+                self._prefix_drop(handle)
+                return False
+            os.utime(kv_path, None)
+            return True
+        except Exception:
+            return False
 
     def _persist_export(self, handle, tokens, pos):
         try:
@@ -564,6 +618,7 @@ class GemmaTextEngine:
             if kv_path.exists() and meta_path.exists():
                 os.utime(kv_path, None)
                 os.utime(meta_path, None)
+                self._disk_index[key] = (tuple(tokens), pos, kv_path)
                 return
             est = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES + 85 * 1024 * 1024
             self._persist_prune(reserve_bytes=est)
@@ -578,6 +633,7 @@ class GemmaTextEngine:
                 "tokens": list(tokens),
             }), encoding="utf-8")
             os.replace(tmp, meta_path)
+            self._disk_index[key] = (tuple(tokens), pos, kv_path)
         except Exception:
             pass
 
@@ -585,11 +641,7 @@ class GemmaTextEngine:
         d = self._persist_dir
         if d is None or not d.exists():
             return
-        index = self._prefix_index
-        scope = self._default_prefix_scope
-        ring = min(self.max_context, 512 + max(16, self._prefill_chunk) - 1)
-        def local_cost(pos):
-            return 20 * min(ring, pos) * 256 * 2 * 2 * 4
+        self._disk_index.clear()
         metas = []
         for mp in d.glob("*.json"):
             try:
@@ -608,20 +660,8 @@ class GemmaTextEngine:
                 pos = int(meta["pos"])
                 if pos != len(tokens) or pos < _PAGE_TOKENS or pos % _PAGE_TOKENS != 0:
                     continue
-                cost = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES
-                if not index.prepare_capture(scope, tokens, pos, cost, self._prefix_local_limit, local_cost, evict_others=False):
-                    continue
-                reply = self._worker.command(f"IMPORT_PREFIX {self._prefix_profile} {kv}")
-                parts = reply.split()
-                if len(parts) != 3 or parts[0] != "SNAP":
-                    continue
-                handle, rpos = int(parts[1]), int(parts[2])
-                if not handle or rpos != pos:
-                    if handle:
-                        self._prefix_drop(handle)
-                    continue
-                if not index.publish(scope, tokens, pos, handle, cost, ttl_seconds=self._prefix_ttl):
-                    self._prefix_drop(handle)
+                self._disk_index[kv.stem] = (tokens, pos, kv)
+                self._persist_import_one(tokens, pos, kv, evict_others=False)
             except Exception:
                 continue
 
