@@ -83,7 +83,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .chip .st-btn--icon .st-icon { width: 14px; height: 14px; }
 
 /* ---------------------------------------------------------------- monitor */
-.view--monitor, .view--about, .view--experts { overflow-y: auto; }
+.view--monitor, .view--about, .view--experts, .view--eval, .view--images { overflow-y: auto; }
 /* #5723: the Experts view, a grid of the learned expert ranks (experts.js) */
 .experts { width: 100%; max-width: 1200px; margin: 0 auto; padding: 16px; box-sizing: border-box; }
 .experts-card { display: flex; flex-direction: column; gap: 8px; }
@@ -414,7 +414,7 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .nslot-meta strong { color: var(--st-ink); font-weight: 600; }
 
 /* --- Eval (50-question benchmark + Loop control) --- */
-.eval-wrap { display: flex; flex-direction: column; gap: 14px; max-width: 1180px; margin: 0 auto; padding: 16px; }
+.eval-wrap { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: min(100%, 1180px); box-sizing: border-box; margin: 0 auto; padding: 16px; }
 .eval-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
 .eval-badge { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: var(--surface-2, rgba(128,128,128,.12)); }
 .eval-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
