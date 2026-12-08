@@ -82,6 +82,9 @@ def _extract_python_code(text: str) -> str:
             if "def " in b:
                 return b.strip()
         return blocks[-1].strip()
+    m = re.search(r"```(?:python|py)?\s*\n(.*)", text, re.S | re.I)
+    if m:
+        return m.group(1).strip()
     return text.strip()
 
 
@@ -1116,7 +1119,7 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
                 if grader != "code_exec"
                 else "You are an expert Python engineer. Return clean, bug-free, self-contained Python code inside a ```python ... ``` block."
             )
-            mt = max_tokens if grader != "code_exec" else max(max_tokens, 1536)
+            mt = max_tokens if grader != "code_exec" else max(max_tokens, 2560)
             resp = _post_chat(
                 base_url,
                 [{"role": "system", "content": sys_msg}, {"role": "user", "content": q["prompt"]}],
