@@ -113,6 +113,41 @@ __global__ void sample_filter_kernel(const float* logits,int vocab,float temp,co
         if(t==0) atomicAdd(&meta->total_sum,v);
     }
 }
+__global__ void dflash2_topk16_kernel(const float* __restrict__ logits,int vocab,
+                                      unsigned* __restrict__ out_ids,float* __restrict__ out_vals) {
+    // One block (256 threads) per draft row (7 blocks total).
+    // Each thread keeps its local top-2; 256*2 = 512 candidates reduced in shared memory to top-16.
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    const float* lr=logits+size_t(row)*vocab;
+    float v0=-INFINITY, v1=-INFINITY;
+    unsigned i0=0, i1=0;
+    for(int i=tid;i<vocab;i+=256) {
+        const float v=lr[i];
+        if(v>v0) { v1=v0; i1=i0; v0=v; i0=unsigned(i); }
+        else if(v>v1) { v1=v; i1=unsigned(i); }
+    }
+    __shared__ float sv[512];
+    __shared__ unsigned si[512];
+    sv[tid]=v0; si[tid]=i0;
+    sv[tid+256]=v1; si[tid+256]=i1;
+    __syncthreads();
+    if(tid==0) {
+        for(int k=0;k<16;++k) {
+            int best=k;
+            float bv=sv[k];
+            for(int j=k+1;j<512;++j) {
+                if(sv[j]>bv) { bv=sv[j]; best=j; }
+            }
+            if(best!=k) {
+                float tv=sv[k]; sv[k]=sv[best]; sv[best]=tv;
+                unsigned ti=si[k]; si[k]=si[best]; si[best]=ti;
+            }
+            out_ids[row*16+k]=si[k];
+            out_vals[row*16+k]=sv[k];
+        }
+    }
+}
 __global__ void loop_rms_blend_kernel(float* x,const float* anchor,int width,float alpha) {
     const int row=blockIdx.x;
     const int tid=threadIdx.x;
@@ -473,6 +508,12 @@ void gpu_sample_prefilter(const float* logits,int vocab,float temperature,
     cudaMemcpyAsync(h_meta,d_meta,sizeof(SampleMeta),cudaMemcpyDeviceToHost,s);
     cudaMemcpyAsync(h_cands,d_cands,size_t(max_cands)*sizeof(SampleCand),cudaMemcpyDeviceToHost,s);
     const auto rc=cudaStreamSynchronize(s);
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void dflash2_topk16(const float* logits,int rows,int vocab,unsigned* d_ids,float* d_vals,void* stream) {
+    if(!logits || !d_ids || !d_vals || !stream || rows<1 || vocab<16) throw std::invalid_argument("Gemma4: invalid dflash2_topk16");
+    dflash2_topk16_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(logits,vocab,d_ids,d_vals);
+    const auto rc=cudaGetLastError();
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }
 void loop_rms_blend(float* x,const float* anchor,int rows,int width,float alpha,void* stream) {

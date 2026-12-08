@@ -140,6 +140,10 @@ class DenseExecutor {
     std::vector<std::unique_ptr<PagedCache>> paged;
     detail::DevicePrefixState prefixes;
     std::unique_ptr<DflashDrafter> dflash;
+    // DFlash-2 Low-Rank Path Selector (DF2SEL01, loaded from GEMMA_DFLASH2_SELECTOR)
+    int df2_rank=0, df2_topk=0;
+    std::vector<float> df2_wa, df2_wh, df2_wb;
+    std::unique_ptr<Buffer> df2_ids, df2_vals;
     bool dflash_suppress_ingest=false;
     bool dflash_taps_enabled=true;
     // Clean gemmaloop-style recurrent depth: optional .gloop WorkspaceEntry adapter + LoopCD-Hidden
@@ -186,6 +190,8 @@ public:
         }
         if(const char* df=std::getenv("GEMMA_DFLASH_GGUF"); df && *df)
             dflash=std::make_unique<DflashDrafter>(df,slots,maxcols,run.s);
+        if(const char* df2=std::getenv("GEMMA_DFLASH2_SELECTOR"); df2 && *df2 && dflash)
+            load_dflash2_selector(df2);
         if(const char* lr=std::getenv("GEMMA_LOOP_R"); lr && *lr)
             loop_R=std::atoi(lr);
         if(loop_R<0 || loop_R>8) throw std::invalid_argument("Gemma4: invalid GEMMA_LOOP_R");
@@ -218,7 +224,31 @@ public:
         loop_R=R; loop_start=start; loop_end=end;
         loop_alpha=alpha; loop_omega=omega; loop_decode_only=decode_only;
     }
-    void load_loop_adapter(const std::string& path) {
+    void load_dflash2_selector(const std::string& path) {
+        if(path.empty() || path=="none") {
+            df2_rank=0; df2_topk=0; df2_wa.clear(); df2_wh.clear(); df2_wb.clear();
+            df2_ids.reset(); df2_vals.reset();
+            return;
+        }
+        std::ifstream f(path, std::ios::binary);
+        if(!f) throw std::runtime_error("Gemma4: cannot open .df2 selector: "+path);
+        char magic[8]; uint32_t hdr[3];
+        if(!f.read(magic,8) || std::string_view(magic,8)!="DF2SEL01" || !f.read(reinterpret_cast<char*>(hdr),sizeof(hdr)))
+            throw std::runtime_error("Gemma4: invalid .df2 header");
+        const int hidden=int(hdr[0]), rank=int(hdr[1]), topk=int(hdr[2]);
+        if(hidden!=d || rank<1 || rank>512 || topk!=16)
+            throw std::runtime_error("Gemma4: .df2 selector shape mismatch");
+        const size_t n=size_t(rank)*d;
+        df2_wa.resize(n); df2_wh.resize(n); df2_wb.resize(n);
+        if(!f.read(reinterpret_cast<char*>(df2_wa.data()), n*4) ||
+           !f.read(reinterpret_cast<char*>(df2_wh.data()), n*4) ||
+           !f.read(reinterpret_cast<char*>(df2_wb.data()), n*4))
+            throw std::runtime_error("Gemma4: truncated .df2 selector");
+        df2_ids=std::make_unique<Buffer>(7*16*sizeof(unsigned));
+        df2_vals=std::make_unique<Buffer>(7*16*sizeof(float));
+        df2_rank=rank; df2_topk=topk;
+    }
+        void load_loop_adapter(const std::string& path) {
         if(path.empty() || path=="none") {
             gloop_rank=0; gloop_max_passes=0;
             gloop_wa.reset(); gloop_wb.reset(); gloop_gs.reset(); gloop_gm.reset(); gloop_scratch.reset();
@@ -533,7 +563,53 @@ public:
         std::vector<double> q_probs;
         SampleMeta h_meta{};
         std::vector<SampleCand> h_cands;
-        if(!do_sample) {
+        if(!do_sample && df2_rank>0 && df2_ids && df2_vals) {
+            // DFlash-2 Top-16 Low-Rank Path Selector: S_t(a,b) = U_t(b) + <W_A rms(e(a)) * W_H rms(h_t), W_B rms(e(b))>
+            gemma4_cuda::dflash2_topk16(lout.f(),7,vocab,static_cast<unsigned*>(df2_ids->p),df2_vals->f(),run.s);
+            std::array<unsigned,7*16> c_ids{};
+            std::array<float,7*16> c_vals{};
+            std::vector<float> h_draft(7*d);
+            detail::check(cudaMemcpyAsync(c_ids.data(),df2_ids->p,sizeof(c_ids),cudaMemcpyDeviceToHost,run.s));
+            detail::check(cudaMemcpyAsync(c_vals.data(),df2_vals->p,sizeof(c_vals),cudaMemcpyDeviceToHost,run.s));
+            detail::check(cudaMemcpyAsync(h_draft.data(),y.p,7*d*4,cudaMemcpyDeviceToHost,run.s));
+            detail::check(cudaStreamSynchronize(run.s));
+            const int R=df2_rank;
+            auto rms_proj = [&](const float* vec,const std::vector<float>& W,std::vector<float>& out) {
+                float ss=0.f;
+                for(int i=0;i<d;++i) ss+=vec[i]*vec[i];
+                const float inv=1.f/std::sqrt(ss/float(d)+1e-6f);
+                out.assign(R,0.f);
+                for(int r=0;r<R;++r) {
+                    const float* wr=W.data()+size_t(r)*d;
+                    float acc=0.f;
+                    for(int i=0;i<d;++i) acc+=wr[i]*vec[i];
+                    out[r]=acc*inv;
+                }
+            };
+            std::vector<float> e_buf(d), ua(R), uh(R), ub(R), uah(R);
+            unsigned prev_tok=unsigned(anchor_tok);
+            for(int t=0;t<7;++t) {
+                auto ea=DenseQ4Projection::get(model,"token_embd.weight",prev_tok,1);
+                strata::core::gemma4_ref::q4_0_row(ea.mapped_rows(),d,e_buf.data());
+                rms_proj(e_buf.data(),df2_wa,ua);
+                rms_proj(h_draft.data()+size_t(t)*d,df2_wh,uh);
+                for(int r=0;r<R;++r) uah[r]=ua[r]*uh[r];
+                unsigned best_tok=c_ids[t*16];
+                float best_sc=-INFINITY;
+                for(int k=0;k<16;++k) {
+                    const unsigned cand=c_ids[t*16+k];
+                    auto eb=DenseQ4Projection::get(model,"token_embd.weight",cand,1);
+                    strata::core::gemma4_ref::q4_0_row(eb.mapped_rows(),d,e_buf.data());
+                    rms_proj(e_buf.data(),df2_wb,ub);
+                    float dot=0.f;
+                    for(int r=0;r<R;++r) dot+=uah[r]*ub[r];
+                    const float sc=c_vals[t*16+k]+dot;
+                    if(sc>best_sc) { best_sc=sc; best_tok=cand; }
+                }
+                drafts[t]=best_tok;
+                prev_tok=best_tok;
+            }
+        } else if(!do_sample) {
             auto* gids=static_cast<unsigned*>(greedy_ids.p);
             greedy_argmax(lout.f(),gids,greedy_work.p,vocab,7,run.s);
             detail::check(cudaMemcpyAsync(drafts.data(),gids,7*sizeof(unsigned),cudaMemcpyDeviceToHost,run.s));

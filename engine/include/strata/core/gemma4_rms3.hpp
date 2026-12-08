@@ -17,6 +17,7 @@ void gpu_sample_prefilter(const float* logits,int vocab,float temperature,
                           SampleMeta* h_meta,SampleCand* h_cands,void* stream);
 void loop_rms_blend(float* x,const float* anchor,int rows,int width,float alpha,void* stream);
 void loop_cd_rms(float* x,const float* ref,int rows,int width,float omega,void* stream);
+void dflash2_topk16(const float* logits,int rows,int vocab,unsigned* d_ids,float* d_vals,void* stream);
 void loop_workspace_entry(float* x,const float* anchor,const float* w_a,const float* w_b,const float* g_state,const float* g_mix,int rows,int width,int rank,float* scratch,void* stream);
 void rms_add_rms(float* x,float* y,const float* w_post,const float* w_next,int width,int rows,float eps,void* stream);
 void rms_add(float* x,const float* y,const float* w_post,int width,int rows,float eps,void* stream);
