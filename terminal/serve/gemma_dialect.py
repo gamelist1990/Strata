@@ -143,7 +143,8 @@ class GemmaOutputParser:
         self.stray_think=0
         self.unread=0
         self._dialect="gemma4"
-        self.wrap_up=CLOSE_CHANNEL+"\n"
+        self.wrap_up="\n\nI have thought about this long enough; time to give my answer.\n"+CLOSE_CHANNEL+"\n"
+        self.wrap_up_short="\n"+CLOSE_CHANNEL+"\n"
 
     def feed(self,text):
         self.buf+=text
