@@ -640,17 +640,131 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("native-status").hidden = !native;
   if (native) {
     const mib = bytes => bytes == null ? "–" : `${fmt(bytes / 1048576)} MiB`;
+    const gib = bytes => bytes == null ? "–" : bytes >= 1073741824 ? `${fmt(bytes / 1073741824, 2)} GiB` : `${fmt(bytes / 1048576)} MiB`;
     const rate = x => x == null ? "–" : `${fmt(x, 1)} tok/s`;
-    const kv = native.kv_layout === "fixed_f32"
-      ? `KV: ${mib(native.kv_reserved_bytes)} reserved · FP32`
-      : `Active full KV: ${mib(native.kv_full_active_bytes)} / ${mib(native.kv_full_budget_bytes)} · paged FP16`;
-    $("native-summary").textContent = `Native CUDA · ${native.active_slots}/${native.slots_capacity} slots · ${kv} · recent aggregate: prefill ${rate(native.prefill_aggregate_tok_s)}, decode ${rate(native.decode_aggregate_tok_s)}`;
+    const cc = m.conversation_cache || {};
+    const totPrompt = (totals && totals.prompt_tokens) || cc.prompt_tokens || 0;
+    const totReused = (totals && totals.reused) || cc.reused_tokens || 0;
+    const tokHitPct = totPrompt > 0 ? (100 * totReused / totPrompt) : null;
+    const reqTotal = cc.requests || (totals && totals.requests) || 0;
+    const reqReused = cc.requests_reused || 0;
+    const lastReused = cc.last_reused || 0;
+    const lastPrompt = cc.last_prompt || 0;
+    const lastHitPct = lastPrompt > 0 ? (100 * lastReused / lastPrompt) : null;
+
+    const mk = (tag, cls, txt) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (txt != null) el.textContent = txt;
+      return el;
+    };
+    const mkKpi = (label, val, sub, pctBar, blueBar) => {
+      const box = mk("div", "native-kpi");
+      box.append(mk("div", "native-kpi__label", label), mk("div", "native-kpi__val", val), mk("div", "native-kpi__sub", sub));
+      if (pctBar != null) {
+        const bar = mk("div", "native-kpi__bar");
+        const fill = mk("div", "native-kpi__bar-fill" + (blueBar ? " native-kpi__bar-fill--blue" : ""));
+        fill.style.width = `${Math.max(0, Math.min(100, pctBar))}%`;
+        bar.append(fill);
+        box.append(bar);
+      }
+      return box;
+    };
+
+    const kpis = mk("div", "native-kpis");
+    const qNote = live.queued ? ` · ${fmt(live.queued)} queued` : "";
+    const slotPct = native.slots_capacity ? (100 * native.active_slots / native.slots_capacity) : 0;
+    kpis.append(mkKpi(
+      "Parallel Slots",
+      `${native.active_slots} / ${native.slots_capacity} active`,
+      `Native CUDA · paged FP16${qNote}`,
+      slotPct,
+      true
+    ));
+    kpis.append(mkKpi(
+      "Aggregate Speed",
+      `Decode ${rate(native.decode_aggregate_tok_s)}`,
+      `Prefill ${rate(native.prefill_aggregate_tok_s)} (2s window)`,
+      null,
+      false
+    ));
+    const kvActivePct = native.kv_full_budget_bytes ? (100 * (native.kv_full_active_bytes || 0) / native.kv_full_budget_bytes) : 0;
+    const pfxSub = native.prefix_cache_limit_bytes
+      ? `Prefix ${mib(native.prefix_cache_bytes)} / ${mib(native.prefix_cache_limit_bytes)} (${native.prefix_cache_entries || 0}) · NVMe ${native.prefix_disk_files || 0} (${gib(native.prefix_disk_bytes)})`
+      : `Active ${mib(native.kv_full_active_bytes)} / ${mib(native.kv_full_budget_bytes)}`;
+    kpis.append(mkKpi(
+      "KV & Prefix Cache",
+      `${mib(native.kv_full_active_bytes)} / ${mib(native.kv_full_budget_bytes)}`,
+      pfxSub,
+      kvActivePct,
+      true
+    ));
+    const hitVal = tokHitPct == null ? "–" : `${fmt(tokHitPct, 1)}%`;
+    const hitSub = totPrompt > 0
+      ? `${fmt(totReused)} / ${fmt(totPrompt)} tok · ${fmt(reqReused)}/${fmt(reqTotal)} req` +
+        (lastHitPct != null ? ` · last ${fmt(lastHitPct, 0)}%` : "")
+      : "Waiting for requests";
+    kpis.append(mkKpi(
+      "KV Cache Hit Rate",
+      hitVal,
+      hitSub,
+      tokHitPct == null ? 0 : tokHitPct,
+      false
+    ));
+    $("native-summary").replaceChildren(kpis);
+
     $("native-slots").replaceChildren(...(live.slots || []).map(slot => {
-      const row = document.createElement("li");
-      const p = slot.prompt_tokens == null ? "" : ` · prompt ${fmt(slot.prompt_read)} / ${fmt(slot.prompt_tokens)} · ${rate(slot.prefill_tok_s)}`;
-      const d = slot.state === "generating" ? ` · generated ${fmt(slot.generated)} · ${rate(slot.tok_s)}` : "";
-      row.textContent = `Slot ${slot.slot + 1}: ${slot.state}${p}${d}`;
-      return row;
+      const card = mk("li", "nslot-card");
+      card.dataset.state = slot.state || "idle";
+      const head = mk("div", "nslot-head");
+      const title = mk("div", "nslot-title", `Slot ${slot.slot + 1}`);
+      const pill = mk("span", `nslot-pill${slot.state === "reading" ? " nslot-pill--reading" : slot.state === "generating" ? " nslot-pill--generating" : ""}`,
+                      slot.state === "reading" ? "Reading" : slot.state === "generating" ? "Generating" : "Idle");
+      title.append(pill);
+      if (slot.reused > 0 && slot.prompt_tokens > 0) {
+        const hitP = Math.round(100 * slot.reused / slot.prompt_tokens);
+        title.append(mk("span", "nslot-hit", `KV HIT ${hitP}%`));
+      }
+      const elapsed = mk("span", "muted", slot.elapsed_s != null ? `${fmt(slot.elapsed_s, 1)}s` : "–");
+      head.append(title, elapsed);
+      card.append(head);
+
+      const bar = mk("div", "nslot-bar");
+      if (slot.state === "reading" && slot.prompt_tokens > 0) {
+        const cPct = Math.min(100, 100 * (slot.reused || 0) / slot.prompt_tokens);
+        const rPct = Math.min(100 - cPct, 100 * Math.max(0, (slot.prompt_read || 0) - (slot.reused || 0)) / slot.prompt_tokens);
+        const bc = mk("div", "nslot-bar__cached"); bc.style.width = `${cPct}%`;
+        const ba = mk("div", "nslot-bar__active"); ba.style.width = `${rPct}%`;
+        bar.append(bc, ba);
+      } else if (slot.state === "generating") {
+        const gPct = slot.max_tokens ? Math.min(100, 100 * (slot.generated || 0) / slot.max_tokens) : 100;
+        const bg = mk("div", "nslot-bar__gen"); bg.style.width = `${gPct}%`;
+        bar.append(bg);
+      }
+      card.append(bar);
+
+      const meta = mk("div", "nslot-meta");
+      if (slot.state === "idle") {
+        meta.append(mk("span", null, "Ready for next request"));
+      } else {
+        const addM = (k, v) => {
+          const sp = mk("span");
+          sp.append(document.createTextNode(`${k} `), mk("strong", null, v));
+          meta.append(sp);
+        };
+        if (slot.prompt_tokens != null) {
+          const reusedTxt = slot.reused ? ` (${fmt(slot.reused)} cached)` : "";
+          addM("Prompt", `${fmt(slot.prompt_read)} / ${fmt(slot.prompt_tokens)}${reusedTxt}`);
+        }
+        if (slot.prefill_tok_s != null) addM("Prefill", rate(slot.prefill_tok_s));
+        if (slot.state === "generating") {
+          addM("Gen", slot.max_tokens ? `${fmt(slot.generated)} / ${fmt(slot.max_tokens)}` : fmt(slot.generated));
+          if (slot.tok_s != null) addM("Decode", rate(slot.tok_s));
+        }
+        if (slot.kv_tokens != null) addM("KV", `${fmt(slot.kv_tokens)} tok`);
+      }
+      card.append(meta);
+      return card;
     }));
   }
 

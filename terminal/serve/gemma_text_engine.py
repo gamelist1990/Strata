@@ -278,6 +278,7 @@ class GemmaTextEngine:
             pf_end = job.first or now
             result.append({"slot": i, "state": state, "held_tokens": 0,
                            "prompt_tokens": len(job.prompt), "prompt_read": job.read,
+                           "reused": job.reused,
                            "kv_tokens": job.read+max(0,job.generated-1),
                            "generated": job.generated, "max_tokens": job.max_new,
                            "elapsed_s": round(max(0,now-job.started),2),
@@ -309,7 +310,13 @@ class GemmaTextEngine:
                     sum((r.get("kv_tokens",0)+_PAGE_TOKENS-1)//_PAGE_TOKENS for r in slots)
                     if self._page_groups else None),
                 "kv_local_bytes":local_bytes, "kv_full_budget_bytes": self._page_groups*_PAGE_GROUP_BYTES or full_bytes,
-                "kv_shared_prefix_reuse":self._prefix_index is not None}
+                "kv_shared_prefix_reuse":self._prefix_index is not None,
+                "prefix_cache_entries": len(self._prefix_index._items) if self._prefix_index is not None else 0,
+                "prefix_cache_bytes": self._prefix_index._used if self._prefix_index is not None else 0,
+                "prefix_cache_limit_bytes": self._prefix_limit,
+                "prefix_disk_files": len(self._disk_index),
+                "prefix_disk_bytes": sum((p.stat().st_size for _, _, p in self._disk_index.values() if p.exists()), 0) if self._disk_index else 0,
+                "prefix_disk_limit_bytes": self._persist_limit if self._persist_dir is not None else 0}
 
     def _count_window(self, prefill, decode):
         now = time.monotonic()
