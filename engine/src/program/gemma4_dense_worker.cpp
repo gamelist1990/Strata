@@ -166,6 +166,21 @@ int main(int argc,char** argv) {
                     }
                     continue;
                 }
+                if(op=="EXPORT_PREFIX" || op=="IMPORT_PREFIX") {
+                    if(!snap_mib) throw std::invalid_argument("prefix IPC disabled");
+                    if(!(in>>x>>a) || in>>extra) throw std::invalid_argument("invalid prefix persist command");
+                    if(op=="EXPORT_PREFIX") {
+                        const auto handle=handle_value(x);
+                        const bool ok=engine.export_prefix(handle,a);
+                        std::cout<<(ok ? "OK\n" : "SKIP\n")<<std::flush;
+                    } else {
+                        const auto profile=prefix_profile(x);
+                        const auto [handle,pos]=engine.import_prefix(a);
+                        if(handle) snapshot_profiles.emplace(handle,profile);
+                        std::cout<<"SNAP "<<handle<<' '<<pos<<"\n"<<std::flush;
+                    }
+                    continue;
+                }
                 if(op=="SET_EMBED") {
                     if(!(in>>x>>a) || in>>extra) throw std::invalid_argument("SET_EMBED slot hex");
                     const auto slot=uint_value(x);

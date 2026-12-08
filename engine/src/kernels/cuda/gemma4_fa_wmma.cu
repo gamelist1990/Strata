@@ -233,7 +233,8 @@ void attention_full_wmma(const float* q,const void* const* pages,float* out,
        first>131072u-static_cast<unsigned>(rows))
         throw std::invalid_argument("Gemma4: invalid WMMA attention slab");
     const int n=first+rows;
-    const int chunk=(rows<=16 && n<=65536) ? 1024 : (n<=16384 ? 1024 : n<=32768 ? 2048 : (rows>=256 ? 8192 : 4096));
+    const int chunk=(rows<=16 && n<=65536) ? (n<=16384 ? 256 : n<=32768 ? 512 : 1024)
+                                           : (n<=16384 ? 1024 : n<=32768 ? 2048 : (rows>=256 ? 8192 : 4096));
     const int splits=(n+chunk-1)/chunk;
     const auto s=static_cast<cudaStream_t>(stream);
     float* part=scratch_part;

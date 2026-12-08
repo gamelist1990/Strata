@@ -10,6 +10,10 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
 
 from serve.server_parts.engines import EngineDied, QueueWaitExpired
 from serve.gemma_prefix_index import PrefixIndex
@@ -132,7 +136,7 @@ class GemmaTextEngine:
                                                   prefill_chunk in _WMMA_WIDTHS):
             raise ValueError("Gemma prefill_chunk must be 1..16 or 128")
         if (type(prefix_cache_mib) is not int or type(local_snapshot_mib) is not int or
-                not 0 <= prefix_cache_mib <= 256 or not 0 <= local_snapshot_mib <= 256 or
+                not 0 <= prefix_cache_mib <= 2048 or not 0 <= local_snapshot_mib <= 4096 or
                 bool(prefix_cache_mib) != bool(local_snapshot_mib) or
                 (prefix_cache_mib and (not full_kv_budget_mib or prefix_cache_mib < 8 or
                                        full_kv_budget_mib + prefix_cache_mib > 32768))):
@@ -144,6 +148,25 @@ class GemmaTextEngine:
         self._prefix_limit = prefix_cache_mib * 1024**2
         self._prefix_local_limit = local_snapshot_mib * 1024**2
         self._prefix_index = None
+        _env_map = env if env is not None else os.environ
+        self._default_prefix_scope = (
+            VerifiedPrefixScope(tiered=True)
+            if prefix_cache_mib and str(_env_map.get("STRATA_GEMMA_DEFAULT_PREFIX_CACHE", "")).strip() == "1"
+            else None
+        )
+        try:
+            _ttl_raw = float(_env_map.get("STRATA_GEMMA_PREFIX_TTL", "3600"))
+        except Exception:
+            _ttl_raw = 3600.0
+        self._prefix_ttl = max(60.0, min(3600.0, _ttl_raw))
+        _pdir = str(_env_map.get("STRATA_GEMMA_KV_PERSIST_DIR", "")).strip()
+        self._persist_dir = Path(_pdir) if (_pdir and prefix_cache_mib) else None
+        try:
+            _pmib = int(_env_map.get("STRATA_GEMMA_KV_PERSIST_MIB", "2048"))
+        except Exception:
+            _pmib = 2048
+        self._persist_limit = max(256, _pmib) * 1024**2
+        self._model_tag = Path(gguf).name
         self._prefill_chunk = prefill_chunk
         self._page_groups = full_kv_budget_mib * 1024**2 // _PAGE_GROUP_BYTES
         if full_kv_budget_mib and self._page_groups < (context + _PAGE_TOKENS-1) // _PAGE_TOKENS:
@@ -183,7 +206,10 @@ class GemmaTextEngine:
         self._open()
 
     def _open(self):
-        self._prefix_index = PrefixIndex(self._prefix_limit) if self._prefix_limit else None
+        self._prefix_index = (
+            PrefixIndex(self._prefix_limit, ttl_seconds=self._prefix_ttl, max_entries=64)
+            if self._prefix_limit else None
+        )
         path, args = self.spawn
         worker = self._factory([path, *args], env=self._env)
         try:
@@ -198,6 +224,8 @@ class GemmaTextEngine:
         self._worker = worker
         self.gen = secrets.token_hex(6)
         self._monitor_rates.clear()
+        if self._prefix_index is not None and self._persist_dir is not None and self._default_prefix_scope is not None:
+            self._persist_warm_load()
         self._thread = threading.Thread(target=self._run, daemon=True, name="gemma-native-scheduler")
         self._thread.start()
 
@@ -336,16 +364,17 @@ class GemmaTextEngine:
         job = _Job(prompt, max_new, self._sampling(sampling), cancel, rows, groups)
         # Internal capability only. Public HTTP adapters must not
         # populate trusted_prefix_scope from arbitrary headers/body fields.
-        if self._prefix_index is not None and trusted_prefix_scope is not None and not rows:
-            max_tokens = min(len(prompt)-1, (_PAGE_TOKENS*((self._prefix_limit-1)//_PAGE_GROUP_BYTES)))
+        effective_scope = trusted_prefix_scope if trusted_prefix_scope is not None else self._default_prefix_scope
+        if self._prefix_index is not None and effective_scope is not None and not rows:
+            max_tokens = min(len(prompt)-1, (_PAGE_TOKENS*(self._prefix_limit//_PAGE_GROUP_BYTES)))
             stop = max_tokens//_PAGE_TOKENS*_PAGE_TOKENS
             if stop:
-                job.prefix_scope = trusted_prefix_scope
-                # Normal Discord turns change their late input. Keep reusable
-                # shallow checkpoints as well as the bounded deeper snapshot.
-                if isinstance(trusted_prefix_scope, VerifiedPrefixScope) and trusted_prefix_scope.tiered:
-                    job.prefix_checkpoints.extend(mark for mark in (256,768,2048,4096,8192,12288) if mark < stop)
-                    job.prefix_ttl = 300
+                job.prefix_scope = effective_scope
+                if isinstance(effective_scope, VerifiedPrefixScope) and effective_scope.tiered:
+                    job.prefix_checkpoints.extend(
+                        mark for mark in (256,768,2048,4096,8192,12288,16384,24576,32768) if mark < stop
+                    )
+                    job.prefix_ttl = self._prefix_ttl
                 job.prefix_checkpoints.append(stop)
         self._local.last = {}
         self._local.progress = (0, len(ids))
@@ -488,6 +517,113 @@ class GemmaTextEngine:
         finally:
             if not job.prefix_cached:
                 self._prefix_drop(handle)
+        if (job.prefix_cached and self._persist_dir is not None and
+                job.prefix_scope is self._default_prefix_scope and
+                job.read >= 512 and not job.prefix_checkpoints):
+            self._persist_export(handle, job.prompt[:job.read], job.read)
+
+    def _persist_key(self, tokens):
+        h = hashlib.sha256()
+        h.update(self._model_tag.encode("utf-8"))
+        h.update(b"|")
+        h.update(self._prefix_profile.encode("ascii"))
+        h.update(b"|")
+        h.update(",".join(str(t) for t in tokens).encode("ascii"))
+        return h.hexdigest()[:24]
+
+    def _persist_prune(self, reserve_bytes=0):
+        d = self._persist_dir
+        if d is None or not d.exists():
+            return
+        files = []
+        total = 0
+        for kv in d.glob("*.kv"):
+            try:
+                st = kv.stat()
+                total += st.st_size
+                files.append((st.st_mtime, st.st_size, kv))
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0])
+        while files and total + reserve_bytes > self._persist_limit:
+            _, sz, kv = files.pop(0)
+            total -= sz
+            for p in (kv, kv.with_suffix(".json")):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _persist_export(self, handle, tokens, pos):
+        try:
+            d = self._persist_dir
+            d.mkdir(parents=True, exist_ok=True)
+            key = self._persist_key(tokens)
+            kv_path = d / f"{key}.kv"
+            meta_path = d / f"{key}.json"
+            if kv_path.exists() and meta_path.exists():
+                os.utime(kv_path, None)
+                os.utime(meta_path, None)
+                return
+            est = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES + 85 * 1024 * 1024
+            self._persist_prune(reserve_bytes=est)
+            reply = self._worker.command(f"EXPORT_PREFIX {handle} {kv_path}")
+            if reply != "OK":
+                return
+            tmp = meta_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({
+                "model": self._model_tag,
+                "profile": self._prefix_profile,
+                "pos": pos,
+                "tokens": list(tokens),
+            }), encoding="utf-8")
+            os.replace(tmp, meta_path)
+        except Exception:
+            pass
+
+    def _persist_warm_load(self):
+        d = self._persist_dir
+        if d is None or not d.exists():
+            return
+        index = self._prefix_index
+        scope = self._default_prefix_scope
+        ring = min(self.max_context, 512 + max(16, self._prefill_chunk) - 1)
+        def local_cost(pos):
+            return 20 * min(ring, pos) * 256 * 2 * 2 * 4
+        metas = []
+        for mp in d.glob("*.json"):
+            try:
+                kv = mp.with_suffix(".kv")
+                if kv.exists():
+                    metas.append((kv.stat().st_mtime, mp, kv))
+            except OSError:
+                continue
+        metas.sort(key=lambda x: x[0], reverse=True)
+        for _, mp, kv in metas:
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+                if meta.get("model") != self._model_tag or meta.get("profile") != self._prefix_profile:
+                    continue
+                tokens = tuple(meta["tokens"])
+                pos = int(meta["pos"])
+                if pos != len(tokens) or pos < _PAGE_TOKENS or pos % _PAGE_TOKENS != 0:
+                    continue
+                cost = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES
+                if not index.prepare_capture(scope, tokens, pos, cost, self._prefix_local_limit, local_cost, evict_others=False):
+                    continue
+                reply = self._worker.command(f"IMPORT_PREFIX {self._prefix_profile} {kv}")
+                parts = reply.split()
+                if len(parts) != 3 or parts[0] != "SNAP":
+                    continue
+                handle, rpos = int(parts[1]), int(parts[2])
+                if not handle or rpos != pos:
+                    if handle:
+                        self._prefix_drop(handle)
+                    continue
+                if not index.publish(scope, tokens, pos, handle, cost, ttl_seconds=self._prefix_ttl):
+                    self._prefix_drop(handle)
+            except Exception:
+                continue
 
     def _prefill(self, rows, decoders):
         budget = self._prefill_chunk

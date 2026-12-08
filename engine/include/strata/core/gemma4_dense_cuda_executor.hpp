@@ -49,7 +49,7 @@ class DenseExecutor {
         detail::check(cudaMemGetInfo(&free,&total));
         if(page_mib && (page_mib<16 || page_mib>32768 || policy!=WeightPolicy::resident))
             throw std::invalid_argument("Gemma4: invalid shared FP16 KV budget");
-        if(snapshot_mib>256 || (snapshot_mib && !page_mib))
+        if(snapshot_mib>4096 || (snapshot_mib && !page_mib))
             throw std::invalid_argument("Gemma4: invalid local snapshot memory limit");
         auto plan=Gemma4DenseDeviceBudget::estimate(model,layout,slots,page_mib ? std::min(ctx,512) : ctx,4);
         if(page_mib) { // Full history is now constrained by a global page budget.
@@ -67,8 +67,10 @@ class DenseExecutor {
                                       *l.head_width*2*2*4*slots;
         }
         // Scale the activation staging allowance with the configured slab.
+        // Local prefix snapshots live in host RAM, so only paged KV counts against VRAM.
+        (void)snapshot_mib;
         const auto extra_prefill_bytes=wmma_bytes(maxcols)+8*mib*maxcols/gemma_default_prefill_columns;
-        const auto needed=plan.total_known_device_bytes()+(page_mib+snapshot_mib)*mib+extra_prefill_bytes;
+        const auto needed=plan.total_known_device_bytes()+page_mib*mib+extra_prefill_bytes;
         if((policy==WeightPolicy::resident && free<needed+384*mib) ||
            (policy==WeightPolicy::test_streamed && free<384*mib))
             throw std::runtime_error("Gemma4: insufficient guarded device memory");
@@ -235,6 +237,14 @@ public:
         } catch(...) { healthy=false;throw; }
     }
     void drop_prefix(uint64_t handle) noexcept {prefixes.drop(handle);}
+    bool export_prefix(uint64_t handle,const std::string& path) {
+        if(!healthy) return false;
+        return prefixes.export_file(handle,path,run.s);
+    }
+    std::pair<uint64_t,unsigned> import_prefix(const std::string& path) {
+        if(!healthy) return {0,0};
+        return prefixes.import_file(path,cache,paged,pool,run.s);
+    }
     size_t prefix_local_bytes()const{return prefixes.local_bytes();}
     size_t total_full_kv_pages() const { return page_limit; }
     unsigned context() const { return static_cast<unsigned>(ctx); }
@@ -857,7 +867,10 @@ private:
                 if(do_kv_write) {
                     gemma4_cuda::kv_store_paged_f16_batch(page->table(slot),k.f(),v.f(),w,at.front(),batch,run.s);
                 }
-                const int fa_splits=(batch<=16 && at.back()+1<=65536) ? ((int(at.back()+1)+1023)/1024) : 16;
+                const int fa_n=int(at.back()+1);
+                const int fa_chunk=(batch<=16 && fa_n<=65536) ? (fa_n<=16384 ? 256 : fa_n<=32768 ? 512 : 1024)
+                                                              : (fa_n<=16384 ? 1024 : fa_n<=32768 ? 2048 : (batch>=256 ? 8192 : 4096));
+                const int fa_splits=(fa_n+fa_chunk-1)/fa_chunk;
                 float* fa_scratch=wmma_bytes(maxcols)>=size_t(fa_splits)*batch*8*514*sizeof(float) ? wmma.f() : nullptr;
                 gemma4_cuda::attention_full_wmma(q.f(),page->table(slot),av.f(),at.front(),batch,run.s,fa_scratch);
             } else if(page && !l.sliding && w==paged_reuse::width && reuse_paged) {

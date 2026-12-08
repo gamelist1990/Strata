@@ -125,7 +125,7 @@ class PrefixIndex:
         old_local = sum(local_cost(len(e.tokens)//4) for e in self._items)
         old_full = self._used
         existing = len(self._items)
-        victims = sorted((e for e in self._items if not e.leases and e.scope is not scope),
+        victims = sorted((e for e in self._items if not e.leases and not (e.scope is scope and e.tokens == packed)),
                          key=lambda e: e.last_access) if evict_others else []
         chosen = []
         while old_local + local > local_limit or old_full + full > self._budget or existing >= self._max_entries:
