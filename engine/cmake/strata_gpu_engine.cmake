@@ -23,17 +23,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(strata-device src/core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE strata_core)
 
+  # strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in strata_kernels_cpu:
+  # the programs below that pull pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
   add_executable(strata-load src/core/load_main.cpp)
-  target_link_libraries(strata-load PRIVATE strata_core strata_kernels)
+  target_link_libraries(strata-load PRIVATE strata_core strata_kernels strata_kernels_cpu)
 
   add_executable(strata-concurrent src/core/concurrent_main.cpp)
   target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
+  target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 
   add_executable(strata-overlap src/core/overlap_main.cpp)
   # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
   target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
+  target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 
   # The load test needs the 34 GB artifact, so it is registered ONLY where that artifact exists.  A test that
   # silently skips is a test that stops running; an absent registration is visible in the configure output.
@@ -119,6 +121,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+    target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -544,6 +550,41 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+
+  if(STRATA_ENABLE_CUDA)
+    # Real E4B checkpoint is supplied by the caller; no weight download in CTest.
+    add_executable(gemma4_dense_cuda_projection_test EXCLUDE_FROM_ALL
+      src/core/gemma4_dense_cuda_projection_test.cpp src/kernels/cuda/dense_q4_wide.cu)
+    target_include_directories(gemma4_dense_cuda_projection_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(gemma4_dense_cuda_projection_test PRIVATE
+      strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+    add_executable(gemma4_dense_cuda_ops_test EXCLUDE_FROM_ALL
+      src/core/gemma4_dense_cuda_ops_test.cpp src/kernels/cuda/gemma4_dense_ops.cu)
+    target_include_directories(gemma4_dense_cuda_ops_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(gemma4_dense_cuda_ops_test PRIVATE ${_strata_gpu_runtime_target})
+    set(_gemma4_dense_cuda_sources
+      src/kernels/cuda/gemma4_dense_ops.cu src/kernels/cuda/dense_q4_wide.cu
+      src/kernels/cuda/gemma4_q4_wmma_probe.cu src/kernels/cuda/gemma4_q4_wmma128.cu
+      src/kernels/cuda/gemma4_paged_reuse.cu src/kernels/cuda/gemma4_h16.cu
+      src/kernels/cuda/gemma4_fa_wmma.cu src/kernels/cuda/gemma4_rms3.cu
+      src/kernels/cuda/gemma4_dflash.cu)
+    add_executable(gemma4_dense_cuda_forward_test EXCLUDE_FROM_ALL
+      src/core/gemma4_dense_cuda_forward_test.cpp ${_gemma4_dense_cuda_sources})
+    target_include_directories(gemma4_dense_cuda_forward_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(gemma4_dense_cuda_forward_test PRIVATE
+      strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+    add_executable(strata-gemma4-worker EXCLUDE_FROM_ALL
+      src/program/gemma4_dense_worker.cpp ${_gemma4_dense_cuda_sources})
+    target_include_directories(strata-gemma4-worker PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-gemma4-worker PRIVATE
+      strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+    add_executable(gemma4_prefix_snapshot_test EXCLUDE_FROM_ALL
+      tests/cuda/gemma4_prefix_snapshot_test.cpp src/kernels/cuda/gemma4_dense_ops.cu)
+    target_include_directories(gemma4_prefix_snapshot_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(gemma4_prefix_snapshot_test PRIVATE ${_strata_gpu_runtime_target})
+  endif()
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
@@ -1320,7 +1361,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
-    target_link_libraries(pinned_shared_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+    target_link_libraries(pinned_shared_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
     add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
   endif()
   if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle

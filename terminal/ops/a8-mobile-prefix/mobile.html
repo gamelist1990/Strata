@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Strata チャット</title>
+<meta name="color-scheme" content="light dark">
+<style>
+:root{font:16px system-ui;color-scheme:light dark}body{margin:auto;max-width:46rem;padding:1rem 1rem max(1rem,env(safe-area-inset-bottom))}header{display:flex;justify-content:space-between;align-items:baseline;gap:1rem}h1{font-size:1.35rem}#state{font-size:.9rem;opacity:.75}#messages{min-height:30vh}article{margin:.6rem 0;padding:.8rem;border:1px solid #9996;border-radius:.7rem}article p{white-space:pre-wrap;overflow-wrap:anywhere;margin:.4rem 0 0}label{display:block;margin-bottom:.3rem}textarea{box-sizing:border-box;width:100%;font:inherit;padding:.65rem;resize:vertical;border-radius:.5rem}button{font:inherit;padding:.55rem .85rem;min-height:44px;border-radius:.5rem;margin:.3rem .3rem .3rem 0;touch-action:manipulation}#message{min-height:1.5em}.hint{font-size:.87rem;opacity:.8}a{color:inherit}fieldset{border:0;padding:0}
+</style>
+<header><h1>Strata チャット</h1><a href="/">通常版</a></header>
+<div id="state" role="status">接続を確認中…</div>
+<section id="messages" aria-label="会話"></section>
+<form id="chat">
+<label for="input">メッセージ</label>
+<textarea id="input" rows="3" maxlength="10000" enterkeyhint="send" required></textarea>
+<button type="submit" id="send">送信</button><button type="button" id="stop" disabled>停止</button><button type="button" id="new">新しい会話</button>
+<label class="hint"><input type="checkbox" id="no-stream"> 一括で受け取る（途中で通信が切れる場合）</label>
+</form><div id="message" role="status"></div>
+<p class="hint">Tailscale内のテキスト用画面です。画像添付は通常版で使えます。この画面の会話はタブを閉じると消えます。</p>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const history=[];
+let ctl, model;
+async function health() {
+  const r=await fetch("/health",{cache:"no-store"});
+  if(!r.ok) throw Error("接続できません（HTTP "+r.status+"）");
+  const body=await r.json();
+  if(!body.loaded || !body.model) throw Error("モデルが起動するまで待ってから、もう一度送信してください。");
+  model=body.model; el("state").textContent=model+" に接続済み";
+}
+health().catch(e=>{el("state").textContent=e.message});
+function add(who,text) {
+  const a=document.createElement("article"), h=document.createElement("strong"), p=document.createElement("p");
+  h.textContent=who; p.textContent=text; a.append(h,p); el("messages").append(a); return p;
+}
+function append(s,p) { if(s){p.textContent+=s;} }
+let prefixLease=null, leaseCreated=0;
+async function mobileLease(){
+  if(prefixLease && Date.now()-leaseCreated<5*60*60*1000)return prefixLease;
+  try{
+    const r=await fetch("/mobile/prefix-session",{method:"POST",cache:"no-store",signal:ctl.signal});
+    if(r.ok){const data=await r.json();prefixLease=data.lease;leaseCreated=Date.now();}
+  }catch(e){if(e.name==="AbortError")throw e;}
+  return prefixLease;
+}
+el("stop").onclick=()=>ctl?.abort();
+el("new").onclick=()=>{if(ctl)return;history.length=0;prefixLease=null;leaseCreated=0;el("messages").replaceChildren();el("message").textContent="";el("input").focus();};
+el("chat").onsubmit=async ev=>{
+  ev.preventDefault(); if(ctl)return;
+  const text=el("input").value.trim(); if(!text)return;
+  const stream=!el("no-stream").checked;
+  ctl=new AbortController(); el("send").disabled=true; el("stop").disabled=false; el("new").disabled=true;
+  el("message").textContent="応答を待っています…";
+  add("あなた",text); el("input").value="";
+  const p=add("Gemma","");
+  try {
+    await health();
+    const messages=[...history.slice(-10),{role:"user",content:text}];
+    const lease=await mobileLease(), headers={"Content-Type":"application/json"};
+    if(lease)headers["X-Strata-Mobile-Lease"]=lease;
+    const r=await fetch("/v1/chat/completions",{method:"POST",cache:"no-store",signal:ctl.signal,
+      headers,body:JSON.stringify({model,messages,stream,stream_options:stream?{include_usage:true}:undefined,max_tokens:512,reasoning_effort:"none"})});
+    if(!r.ok) {const e=await r.json().catch(()=>null);throw Error(e?.error?.message||"HTTP "+r.status);}
+    let done=!stream, reused=0;
+    if(!stream) {const j=await r.json();append(j?.choices?.[0]?.message?.content,p);reused=j.usage?.prompt_tokens_details?.cached_tokens||0;}
+    else {
+      if(!r.body?.getReader)throw Error("このブラウザでは一括受信を選んでください。");
+      const reader=r.body.getReader(), dec=new TextDecoder();
+      let buf="";
+      const line=s=>{
+        if(!s.startsWith("data:"))return;
+        const t=s.slice(5).trim();
+        if(t==="[DONE]"){done=true;return;}
+        if(!t)return;
+        const j=JSON.parse(t);
+        if(j.error)throw Error(j.error.message||"応答エラー");
+        if(j.usage)reused=j.usage.prompt_tokens_details?.cached_tokens||0;
+        append(j?.choices?.[0]?.delta?.content,p);
+      };
+      for (;;) {
+        const q=await reader.read(); if(q.done)break;
+        buf+=dec.decode(q.value,{stream:true});
+        const lines=buf.split("\n");buf=lines.pop();
+        lines.forEach(line);
+      }
+      if(buf.trim())line(buf);
+    }
+    if(!done||!p.textContent.trim())throw Error("応答を最後まで受け取れませんでした。");
+    history.push({role:"user",content:text},{role:"assistant",content:p.textContent});
+    el("message").textContent=reused ? `先頭の ${reused} トークンを再利用` : "";
+  } catch(e) {
+    if(e.name==="AbortError"){el("message").textContent="停止しました。";}
+    else{
+      el("message").textContent="通信エラー: "+e.message+" 一括受信、またはTailscaleの接続を確認してください。";
+      if(!el("input").value)el("input").value=text;
+    }
+    if(!p.textContent)p.closest("article").remove();
+  } finally {ctl=null;el("send").disabled=false;el("stop").disabled=true;el("new").disabled=false;}
+};
+</script>
+</html>

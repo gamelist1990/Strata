@@ -1,0 +1,660 @@
+"""Single-worker, CUDA-native Gemma text adapter for the Strata Service."""
+from __future__ import annotations
+
+import math
+import os
+import queue
+import secrets
+import subprocess
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+from serve.server_parts.engines import EngineDied, QueueWaitExpired
+from serve.gemma_prefix_index import PrefixIndex
+from serve.gemma_prefix_scope import VerifiedPrefixScope
+
+_VOCAB = 262144
+_PAGE_TOKENS = 256
+_DEFAULT_WMMA_WIDTH = 16
+_WMMA_WIDTHS = (_DEFAULT_WMMA_WIDTH, 128, 256)
+# Pinned E4B: four full-attention KV owners, 512 width, two heads, K and V.
+_PAGE_GROUP_BYTES = _PAGE_TOKENS * 4 * 512 * 2 * 2 * 2
+
+
+class PipeWorker:
+    """There is exactly one child and exactly one protocol writer."""
+
+    def __init__(self, argv, env=None, *, timeout=90):
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     text=True, encoding="ascii", errors="strict", bufsize=1, env=env)
+        self.timeout = timeout
+        self.lines = queue.Queue(maxsize=32)
+        self.closed = threading.Event()
+        self.reader = threading.Thread(target=self._read, daemon=True, name="gemma-worker-pipe")
+        self.reader.start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                self._push(line.strip())
+        finally:
+            self._push(None)
+
+    def _push(self, value):
+        while not self.closed.is_set():
+            try:
+                self.lines.put(value, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
+    def receive(self):
+        try:
+            line = self.lines.get(timeout=self.timeout)
+        except queue.Empty as exc:
+            raise EngineDied("Gemma worker stopped responding") from exc
+        if line is None:
+            raise EngineDied("Gemma worker exited")
+        return line
+
+    def command(self, line):
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise EngineDied("Gemma worker command pipe closed") from exc
+        return self.receive()
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self):
+        self.closed.set()
+        try:
+            self.lines.put_nowait(None) # interrupt a scheduler waiting for a reply
+        except queue.Full:
+            pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.reader.join(timeout=2)
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+
+
+@dataclass
+class _Job:
+    prompt: tuple[int, ...]
+    max_new: int
+    params: tuple[float, float, int, int]
+    cancel: threading.Event
+    embeddings: dict[int, bytes] = field(default_factory=dict)
+    page_groups: int = 0
+    result: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
+    read: int = 0
+    generated: int = 0
+    next_token: int | None = None
+    abandoned: threading.Event = field(default_factory=threading.Event)
+    started: float = 0.0
+    first: float | None = None
+    last_token_at: float | None = None
+    prefix_scope: object = None
+    prefix_checkpoints: deque[int] = field(default_factory=deque)
+    prefix_ttl: float | None = None
+    prefix_cached: bool = False
+    reused: int = 0
+
+    def cancelled(self):
+        return self.cancel.is_set() or self.abandoned.is_set()
+
+
+class GemmaTextEngine:
+    """A request gets one of a fixed set of per-sequence CUDA slots."""
+    can_hold = can_hold_batch = False
+    can_stop = True
+
+    def __init__(self, exe, gguf, context, slots, eos=(1, 106), *, env=None,
+                 worker_factory=PipeWorker, pending_limit=32, full_kv_budget_mib=0, prefill_chunk=1,
+                 prefix_cache_mib=0, local_snapshot_mib=0, prefix_wmma=False):
+        if not 1 <= slots <= 8 or not 1 <= context <= 131072 or pending_limit < 1:
+            raise ValueError("invalid Gemma worker capacity")
+        self.cfg = (exe, gguf, context, slots, tuple(eos))
+        self._factory = worker_factory
+        if type(full_kv_budget_mib) is not int or not (full_kv_budget_mib == 0 or 16 <= full_kv_budget_mib <= 32768):
+            raise ValueError("invalid Gemma shared KV memory limit")
+        if type(prefill_chunk) is not int or not (1 <= prefill_chunk <= _DEFAULT_WMMA_WIDTH or
+                                                  prefill_chunk in _WMMA_WIDTHS):
+            raise ValueError("Gemma prefill_chunk must be 1..16 or 128")
+        if (type(prefix_cache_mib) is not int or type(local_snapshot_mib) is not int or
+                not 0 <= prefix_cache_mib <= 256 or not 0 <= local_snapshot_mib <= 256 or
+                bool(prefix_cache_mib) != bool(local_snapshot_mib) or
+                (prefix_cache_mib and (not full_kv_budget_mib or prefix_cache_mib < 8 or
+                                       full_kv_budget_mib + prefix_cache_mib > 32768))):
+            raise ValueError("invalid native prefix budgets")
+        if type(prefix_wmma) is not bool or (prefix_wmma and
+                (not prefix_cache_mib or prefill_chunk not in _WMMA_WIDTHS)):
+            raise ValueError("WMMA prefix requires private cache and 16- or 128-column prefill")
+        self._prefix_profile = f"WMMA{prefill_chunk}" if prefix_wmma else "FP32"
+        self._prefix_limit = prefix_cache_mib * 1024**2
+        self._prefix_local_limit = local_snapshot_mib * 1024**2
+        self._prefix_index = None
+        self._prefill_chunk = prefill_chunk
+        self._page_groups = full_kv_budget_mib * 1024**2 // _PAGE_GROUP_BYTES
+        if full_kv_budget_mib and self._page_groups < (context + _PAGE_TOKENS-1) // _PAGE_TOKENS:
+            raise ValueError("Gemma shared KV limit must fit one complete context")
+        self._reserved = 0
+        self._env = env
+        self.pending_limit = pending_limit
+        self.max_context = context
+        self.batch = slots
+        self.batch_eos_ids = tuple(eos)
+        self.info = {"family": "gemma4", "native_cuda": True}
+        argv = [gguf, str(slots), str(context)]
+        if full_kv_budget_mib:
+            argv.append(str(full_kv_budget_mib + prefix_cache_mib))
+            self.info.update(kv_layout="paged_f16", full_kv_budget_mib=full_kv_budget_mib)
+        if prefix_cache_mib:
+            argv.append(str(local_snapshot_mib))
+        self._worker_width = None
+        if prefill_chunk > _DEFAULT_WMMA_WIDTH:
+            # The optional worker width follows both memory budgets, even if zero.
+            argv += ["0"] * (5 - len(argv))
+            argv.append(str(prefill_chunk))
+            self._worker_width = prefill_chunk
+        self.spawn = (exe, argv)
+        self.dead = None
+        self._stopping = threading.Event()
+        self._cv = threading.Condition()
+        self._life = threading.Lock()
+        self._pending = deque()
+        self._slots = [None] * slots
+        self._local = threading.local()
+        self._monitor_rates = deque()
+        self._worker = None
+        self._dflash_taps_state = True
+        self._prefill_rr = 0
+        self._thread = None
+        self._open()
+
+    def _open(self):
+        self._prefix_index = PrefixIndex(self._prefix_limit) if self._prefix_limit else None
+        path, args = self.spawn
+        worker = self._factory([path, *args], env=self._env)
+        try:
+            ready = f"READY {self.max_context} {self.batch}"
+            if self._worker_width is not None:
+                ready += f" WMMA{self._worker_width}"
+            if worker.receive() != ready:
+                raise EngineDied("Gemma worker startup contract mismatch")
+        except BaseException:
+            worker.close()
+            raise
+        self._worker = worker
+        self.gen = secrets.token_hex(6)
+        self._monitor_rates.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="gemma-native-scheduler")
+        self._thread.start()
+
+    def alive(self):
+        return not self._stopping.is_set() and self.dead is None and self._worker is not None and self._worker.alive()
+
+    def close(self):
+        with self._life:
+            self._close_locked()
+
+    unload = close
+
+    def _close_locked(self):
+        self._stopping.set()
+        with self._cv:
+            self._cv.notify_all()
+        if self._worker:
+            self._worker.close()
+        if self._thread:
+            self._thread.join(timeout=4)
+        if self._thread and self._thread.is_alive():
+            raise EngineDied("Gemma scheduler did not stop")
+        self._worker = self._thread = None
+
+    def restart(self):
+        with self._life:
+            if self.alive():
+                return
+            self._close_locked()
+            self.dead = None
+            self._stopping.clear()
+            self._open()
+
+    @property
+    def waiting(self):
+        with self._cv:
+            return len(self._pending)
+
+    def slots_view(self):
+        now = time.monotonic()
+        with self._cv:
+            jobs = tuple(self._slots)
+        result = []
+        for i, job in enumerate(jobs):
+            if job is None or not job.started:
+                result.append({"slot": i, "state": "idle", "held_tokens": 0})
+                continue
+            state = "generating" if job.first else "reading"
+            pf_end = job.first or now
+            result.append({"slot": i, "state": state, "held_tokens": 0,
+                           "prompt_tokens": len(job.prompt), "prompt_read": job.read,
+                           "kv_tokens": job.read+max(0,job.generated-1),
+                           "generated": job.generated, "max_tokens": job.max_new,
+                           "elapsed_s": round(max(0,now-job.started),2),
+                           "prefill_tok_s": round(job.read/max(.01,pf_end-job.started),1) if job.read else None,
+                           "tok_s": round((job.generated-1)/max(.01,now-job.first),1)
+                                    if job.first and job.generated > 1 else None})
+        return result
+
+    def native_metrics(self, slots):
+        config = "paged_f16" if self._page_groups else "fixed_f32"
+        with self._cv:
+            rates = tuple(self._monitor_rates)
+        now = time.monotonic()
+        rates = [x for x in rates if now-x[0] <= 2]
+        decode = sum(n for _,_,n in rates)
+        prefill = sum(n for _,n,_ in rates)
+        seconds = max(.25,now-rates[0][0]) if rates else None
+        # Pinned Dense E4B layout: 20 local owner layers × 256 width,
+        # four full owner layers × 512 width, independent of PLE reuse.
+        ring_max = 527  # worker capacity: causal 512 plus a 16-column prefill slab
+        local_bytes = 20*min(self.max_context,ring_max)*256*2*2*4*self.batch
+        full_bytes = (4*self.max_context*512*2*2*4*self.batch if not self._page_groups else None)
+        return {"active_slots":sum(r["state"]!="idle" for r in slots), "slots_capacity":self.batch,
+                "prefill_aggregate_tok_s":round(prefill/seconds,1) if seconds and prefill else None,
+                "decode_aggregate_tok_s":round(decode/seconds,1) if seconds and decode else None,
+                "sample_window_s":2, "kv_layout":config,
+                "kv_reserved_bytes":local_bytes+full_bytes if full_bytes is not None else None,
+                "kv_full_active_bytes": (_PAGE_GROUP_BYTES *
+                    sum((r.get("kv_tokens",0)+_PAGE_TOKENS-1)//_PAGE_TOKENS for r in slots)
+                    if self._page_groups else None),
+                "kv_local_bytes":local_bytes, "kv_full_budget_bytes": self._page_groups*_PAGE_GROUP_BYTES or full_bytes,
+                "kv_shared_prefix_reuse":self._prefix_index is not None}
+
+    def _count_window(self, prefill, decode):
+        now = time.monotonic()
+        with self._cv:
+            self._monitor_rates.append((now,prefill,decode))
+            while self._monitor_rates and now-self._monitor_rates[0][0]>2:
+                self._monitor_rates.popleft()
+
+    def death_note(self):
+        return "" if self.dead is None else str(self.dead)
+
+    @property
+    def last(self):
+        return getattr(self._local, "last", {})
+
+    @property
+    def reused(self):
+        return getattr(self._local,"reused",0)
+
+    @property
+    def progress(self):
+        return getattr(self._local, "progress", None)
+
+    def _rpc(self, cmd, expected="OK"):
+        line = self._worker.command(cmd)
+        if line != expected:
+            raise EngineDied("Gemma worker rejected a validated command")
+
+    @staticmethod
+    def _sampling(sampling):
+        s = sampling or {}
+        temperature = float(s.get("temperature") or 0)
+        top_p = float(s.get("top_p") if s.get("top_p") is not None else 1)
+        top_k = int(s.get("top_k") or 0)
+        seed = int(s["seed"]) & 0xffffffff if s.get("seed") is not None else secrets.randbits(32)
+        if not math.isfinite(temperature) or not 0 <= temperature <= 100 or not 0 < top_p <= 1 or not 0 <= top_k <= _VOCAB:
+            raise ValueError("invalid Gemma sampling values")
+        return temperature, top_p, top_k, seed
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, *, trusted_prefix_scope=None):
+        prompt = tuple(ids)
+        rows = embeddings or {}
+        if (not isinstance(rows, dict) or len(rows) > 288 or
+                any(type(i) is not int or i < 0 or i >= len(prompt) or prompt[i] != 0
+                    or not isinstance(row, bytes) or len(row) != 2560*4 for i,row in rows.items())):
+            raise ValueError("invalid Gemma soft token positions or rows")
+        if (not prompt or max_new < 1 or len(prompt) + max_new - 1 > self.max_context
+                or any(not isinstance(i, int) or not 0 <= i < _VOCAB for i in prompt)):
+            raise ValueError("Gemma request exceeds text/context limits or has an invalid token")
+        # Reserve logical headroom only, not physical memory. This prevents
+        # two growing requests from each holding the other's last pages.
+        groups = (len(prompt)+max_new-1 + _PAGE_TOKENS-1)//_PAGE_TOKENS if self._page_groups else 0
+        job = _Job(prompt, max_new, self._sampling(sampling), cancel, rows, groups)
+        # Internal capability only. Public HTTP adapters must not
+        # populate trusted_prefix_scope from arbitrary headers/body fields.
+        if self._prefix_index is not None and trusted_prefix_scope is not None and not rows:
+            max_tokens = min(len(prompt)-1, (_PAGE_TOKENS*((self._prefix_limit-1)//_PAGE_GROUP_BYTES)))
+            stop = max_tokens//_PAGE_TOKENS*_PAGE_TOKENS
+            if stop:
+                job.prefix_scope = trusted_prefix_scope
+                # Normal Discord turns change their late input. Keep reusable
+                # shallow checkpoints as well as the bounded deeper snapshot.
+                if isinstance(trusted_prefix_scope, VerifiedPrefixScope) and trusted_prefix_scope.tiered:
+                    job.prefix_checkpoints.extend(mark for mark in (256,768,2048,4096,8192,12288) if mark < stop)
+                    job.prefix_ttl = 300
+                job.prefix_checkpoints.append(stop)
+        self._local.last = {}
+        self._local.progress = (0, len(ids))
+        self._local.reused = 0
+        with self._cv:
+            if not self.alive():
+                raise EngineDied("Gemma worker is unavailable")
+            if len(self._pending) >= self.pending_limit:
+                raise ValueError("Gemma queue is full")
+            self._pending.append(job)
+            self._cv.notify()
+        try:
+            while True:
+                if cancel.is_set():
+                    return
+                try:
+                    kind, value = job.result.get(timeout=0.25)
+                except queue.Empty:
+                    yield None   # heartbeat for the existing streaming service
+                    continue
+                if kind == "token":
+                    token,measured=value
+                    self._local.last=measured
+                    yield token
+                elif kind == "read":
+                    if isinstance(value,tuple):
+                        value,self._local.reused=value
+                    self._local.progress = (value, len(prompt))
+                    yield None
+                elif kind == "error":
+                    raise value
+                else:
+                    self._local.last = value
+                    return
+        finally:
+            job.abandoned.set()
+
+    @staticmethod
+    def _job_timing(job, reason):
+        first=job.first
+        last=job.last_token_at
+        return {"generated":job.generated,"decoded_tokens":max(0,job.generated-1),
+                "prompt_tokens":job.read,"prompt_read":max(0,job.read-job.reused),
+                "reused":job.reused,
+                "prompt_ms":(first-job.started)*1000 if first else None,
+                "decode_ms":(last-first)*1000 if first and last and job.generated>1 else None,
+                "finish":reason}
+
+    def _finish(self, slot, job, reason):
+        clocks=self._job_timing(job,reason)
+        if job.page_groups:
+            self._rpc(f"RESET {slot}")  # return its pages before admitting more work
+            self._reserved -= job.page_groups
+        job.result.put(("done",clocks))
+        self._slots[slot] = None
+
+    def _admit(self):
+        while self._pending:
+            job = self._pending[0]
+            if job.cancelled():
+                self._pending.popleft()
+                continue
+            deadline = getattr(job.cancel, "_strata_queue_deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                self._pending.popleft()
+                job.result.put(("error", QueueWaitExpired("Gemma inference queue wait deadline expired")))
+                continue
+            if job.page_groups and self._reserved + job.page_groups > self._page_groups:
+                return None  # keep order; active requests advance until pages are available
+            self._pending.popleft()
+            self._reserved += job.page_groups
+            return job
+        return None
+
+    def _batch_line(self, op, rows):
+        args = []
+        for slot, job, token in rows:
+            soft = job.embeddings.get(job.read)
+            if soft is not None:
+                self._rpc(f"SET_EMBED {slot} {soft.hex()}")
+                args.append(f"{slot}:@")
+            else:
+                args.append(f"{slot}:{token}")
+        return op + " " + " ".join(args)
+
+    def _prefix_rpc_number(self, command, verb):
+        fields = self._worker.command(command).split()
+        if (len(fields) != 2 or fields[0] != verb or not fields[1].isascii() or
+                not fields[1].isdigit() or len(fields[1]) > 20):
+            raise EngineDied("Gemma private prefix protocol mismatch")
+        return int(fields[1])
+
+    def _prefix_drop(self, handle):
+        self._rpc(f"DROP_PREFIX {handle}")
+
+    def _prefix_restore(self, slot, job):
+        index = self._prefix_index
+        if index is None or job.prefix_scope is None or job.cancelled():
+            return
+        index.collect()
+        index.take_retired(self._prefix_drop)
+        lease = index.acquire(job.prefix_scope,job.prompt)
+        if lease is None:
+            return
+        with lease:
+            count = self._prefix_rpc_number(f"LOAD_PREFIX {slot} {self._prefix_profile} {lease.handle}","LOAD")
+            if count != lease.prefix_tokens:
+                raise EngineDied("Gemma private prefix restore position mismatch")
+            job.read = job.reused = count
+            while job.prefix_checkpoints and job.prefix_checkpoints[0] <= count:
+                job.prefix_checkpoints.popleft()
+            job.result.put(("read",(job.read,job.reused)))
+
+    def _prefix_capture(self, slot, job):
+        index = self._prefix_index
+        if (index is None or job.prefix_scope is None or job.cancelled() or not job.prefix_checkpoints or
+                job.read != job.prefix_checkpoints[0]):
+            return
+        job.prefix_checkpoints.popleft()
+        index.collect()
+        index.take_retired(self._prefix_drop)
+        cost = job.read//_PAGE_TOKENS*_PAGE_GROUP_BYTES
+        ring = min(self.max_context,512 + max(16,self._prefill_chunk)-1)
+        # Pinned E4B has twenty 256-wide local owners. Two heads and K/V
+        # are FP32 in the local ring, separate from paged global FP16 KV.
+        def local_cost(pos):
+            return 20*min(ring,pos)*256*2*2*4
+        if not index.prepare_capture(job.prefix_scope,job.prompt,job.read,cost,
+                                     self._prefix_local_limit,local_cost,evict_others=True):
+            return
+        index.take_retired(self._prefix_drop)
+        handle = self._prefix_rpc_number(f"SNAP_PREFIX {slot} {self._prefix_profile}","SNAP")
+        if not handle:
+            return
+        try:
+            job.prefix_cached = index.publish(job.prefix_scope,job.prompt,job.read,handle,cost,ttl_seconds=job.prefix_ttl)
+            if not job.prefix_cached:
+                index.take_retired(self._prefix_drop)
+                job.prefix_cached = index.publish(job.prefix_scope,job.prompt,job.read,handle,cost,ttl_seconds=job.prefix_ttl)
+        finally:
+            if not job.prefix_cached:
+                self._prefix_drop(handle)
+
+    def _prefill(self, rows, decoders):
+        budget = self._prefill_chunk
+        if decoders:
+            budget=min(budget,128)  # keep H16_V2 WMMA slab active while bounding decoder pause
+        if budget<=1 or any(job.read in job.embeddings for _,job,_ in rows):
+            self._rpc(self._batch_line("PREFILL",rows))
+            self._count_window(len(rows),0)
+            for slot, job, _ in rows:
+                job.read += 1
+                self._prefix_capture(slot,job)
+                job.result.put(("read",job.read))
+            return
+        # Keep each PREFILL_BLOCK slab single-slot and contiguous so WMMA SWA & Full Attention stay active.
+        chosen=[0]*len(rows)
+        wire=[]
+        n_rows=len(rows)
+        pick_i=0
+        for step in range(n_rows):
+            idx=(self._prefill_rr+step)%n_rows
+            slot,job,_=rows[idx]
+            while len(wire)<budget:
+                at=job.read+chosen[idx]
+                if at>=len(job.prompt)-1 or at in job.embeddings: break
+                if job.prefix_checkpoints and at>=job.prefix_checkpoints[0]: break
+                wire.append(f"{slot}:{job.prompt[at]}")
+                chosen[idx]+=1
+            if wire:
+                pick_i=idx
+                self._prefill_rr=(idx+1)%n_rows
+                break
+        if os.environ.get("GEMMA_DFLASH_GGUF"):
+            if len(wire) > len(rows):
+                _, _job0, _ = rows[pick_i]
+                _want = (_job0.params[0] == 0) and (len(_job0.prompt) - (_job0.read + chosen[pick_i]) <= 256)
+            elif len(rows) == 1:
+                _, _job0, _ = rows[0]
+                _want = (len(_job0.prompt) - (_job0.read + 1) <= 256)
+            else:
+                _want = False
+            if _want != self._dflash_taps_state:
+                self._rpc("DFLASH_TAPS " + ("1" if _want else "0"))
+                self._dflash_taps_state = _want
+        if len(wire)<=len(rows):
+            self._rpc(self._batch_line("PREFILL",rows))
+            chosen=[1]*len(rows)
+        else:
+            exact = self._prefix_profile=="FP32" and any(job.prefix_scope is not None and n
+                                                          for (_,job,_),n in zip(rows,chosen))
+            self._rpc(("PREFILL_EXACT_BLOCK" if exact else "PREFILL_BLOCK")+" "+" ".join(wire))
+        self._count_window(sum(chosen),0)
+        for (slot,job,_),n in zip(rows,chosen):
+            job.read += n
+            self._prefix_capture(slot,job)
+            job.result.put(("read",job.read))
+
+    def _loop(self):
+        while not self._stopping.is_set():
+            with self._cv:
+                while not (self._stopping.is_set() or self._pending or any(self._slots)):
+                    self._cv.wait(timeout=2 if self._prefix_index is not None else None)
+                    if self._prefix_index is not None:
+                        break  # retire expired GPU snapshots even while idle
+                if self._stopping.is_set():
+                    return
+                admissions = []
+                for i, job in enumerate(self._slots):
+                    if job and job.cancelled():
+                        self._finish(i, job, "stop")
+                    if self._slots[i] is None:
+                        job = self._admit()
+                        if job is not None:
+                            self._slots[i] = job
+                            admissions.append((i, job))
+            if self._prefix_index is not None:
+                self._prefix_index.collect()
+                self._prefix_index.take_retired(self._prefix_drop)
+            for i, job in admissions:
+                callback = getattr(job.cancel, "_strata_queue_started", None)
+                if callback:
+                    callback()
+                self._rpc(f"RESET {i}")
+                self._rpc("PARAM " + " ".join(map(str, (i, *job.params))))
+                job.started = time.monotonic()
+                self._prefix_restore(i,job)
+            pref, nxt = [], []
+            for i, job in enumerate(self._slots):
+                if job is None:
+                    continue
+                if job.cancelled():
+                    self._finish(i, job, "stop")
+                elif job.read < len(job.prompt)-1:
+                    pref.append((i, job, job.prompt[job.read]))
+                elif job.read < len(job.prompt):
+                    nxt.append((i, job, job.prompt[job.read]))
+                else:
+                    nxt.append((i, job, job.next_token))
+            if pref:
+                self._prefill(pref, bool(nxt))
+            if nxt:
+                if (os.environ.get("GEMMA_DFLASH_GGUF") and len(nxt) == 1
+                        and isinstance(nxt[0][2], int)):
+                    i, job, tok_in = nxt[0]
+                    line = self._worker.command(f"SPEC_NEXT {i}:{tok_in}")
+                    try:
+                        verb, *fields = line.split()
+                        tokens = [int(t) for t in fields]
+                    except ValueError as exc:
+                        raise EngineDied("Gemma worker output protocol mismatch") from exc
+                    if verb != "TOKENS" or not (1 <= len(tokens) <= 8) or any(not 0 <= t < _VOCAB for t in tokens):
+                        raise EngineDied("Gemma worker output token count/ID mismatch")
+                    prompt_inc = 1 if job.read < len(job.prompt) else 0
+                    non_eos = 0
+                    for token in tokens:
+                        if job.read < len(job.prompt):
+                            job.read += 1
+                        job.first = job.first or time.monotonic()
+                        if job.cancelled() or token in self.batch_eos_ids:
+                            self._finish(i, job, "stop")
+                            break
+                        non_eos += 1
+                        job.generated += 1
+                        job.last_token_at = time.monotonic()
+                        job.next_token = token
+                        job.result.put(("token", (token, self._job_timing(job, "partial"))))
+                        if job.generated >= job.max_new:
+                            self._finish(i, job, "length")
+                            break
+                    self._count_window(prompt_inc, non_eos)
+                else:
+                    line = self._worker.command(self._batch_line("NEXT", nxt))
+                    try:
+                        verb, *fields = line.split()
+                        tokens = [int(t) for t in fields]
+                    except ValueError as exc:
+                        raise EngineDied("Gemma worker output protocol mismatch") from exc
+                    if verb != "TOKENS" or len(tokens) != len(nxt) or any(not 0 <= t < _VOCAB for t in tokens):
+                        raise EngineDied("Gemma worker output token count/ID mismatch")
+                    self._count_window(sum(j.read<len(j.prompt) for _,j,_ in nxt),
+                                       sum(t not in self.batch_eos_ids and not j.cancelled()
+                                           for (_,j,_),t in zip(nxt,tokens)))
+                    for (i, job, _), token in zip(nxt, tokens):
+                        if job.read < len(job.prompt):
+                            job.read += 1
+                        job.first = job.first or time.monotonic()
+                        if job.cancelled() or token in self.batch_eos_ids:
+                            self._finish(i, job, "stop")
+                            continue
+                        job.generated += 1
+                        job.last_token_at=time.monotonic()
+                        job.next_token = token
+                        # Keep measured clocks even when the API stops consuming
+                        # at a text/tool delimiter before reaching the worker's DONE.
+                        job.result.put(("token",(token,self._job_timing(job,"partial"))))
+                        if job.generated >= job.max_new:
+                            self._finish(i, job, "length")
+
+    def _run(self):
+        try:
+            self._loop()
+        except Exception as exc:
+            self.dead = exc if isinstance(exc, EngineDied) else EngineDied("Gemma scheduler failed")
+        finally:
+            with self._cv:
+                for job in (*self._pending, *self._slots):
+                    if job:
+                        job.result.put(("error", self.dead or EngineDied("Gemma worker stopped")))
+                self._pending.clear()
+                self._slots[:] = [None]*self.batch
+                self._reserved = 0

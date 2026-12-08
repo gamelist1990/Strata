@@ -636,6 +636,23 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
+  const native = live.native;
+  $("native-status").hidden = !native;
+  if (native) {
+    const mib = bytes => bytes == null ? "–" : `${fmt(bytes / 1048576)} MiB`;
+    const rate = x => x == null ? "–" : `${fmt(x, 1)} tok/s`;
+    const kv = native.kv_layout === "fixed_f32"
+      ? `KV: ${mib(native.kv_reserved_bytes)} reserved · FP32`
+      : `Active full KV: ${mib(native.kv_full_active_bytes)} / ${mib(native.kv_full_budget_bytes)} · paged FP16`;
+    $("native-summary").textContent = `Native CUDA · ${native.active_slots}/${native.slots_capacity} slots · ${kv} · recent aggregate: prefill ${rate(native.prefill_aggregate_tok_s)}, decode ${rate(native.decode_aggregate_tok_s)}`;
+    $("native-slots").replaceChildren(...(live.slots || []).map(slot => {
+      const row = document.createElement("li");
+      const p = slot.prompt_tokens == null ? "" : ` · prompt ${fmt(slot.prompt_read)} / ${fmt(slot.prompt_tokens)} · ${rate(slot.prefill_tok_s)}`;
+      const d = slot.state === "generating" ? ` · generated ${fmt(slot.generated)} · ${rate(slot.tok_s)}` : "";
+      row.textContent = `Slot ${slot.slot + 1}: ${slot.state}${p}${d}`;
+      return row;
+    }));
+  }
 
   // the eight cards
   // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals

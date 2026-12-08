@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -69,6 +70,42 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
 __global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
+}
+// SM75 Qwen4 decode, 2048 columns: materialize both gated values in registers,
+// retain the exact 1024-thread RMSNorm reduction, and still write gated[] for the residual.
+__global__ void gate_broadcast_rms_2048(const float* __restrict__ value, const float* __restrict__ gate,
+                                        const float* __restrict__ gamma, float* __restrict__ gated,
+                                        float* __restrict__ normalized) {
+    constexpr int columns=2048, block=1024;
+    const int i=threadIdx.x, lane=i%32, at=blockIdx.x*columns+i;
+    const float g=gate[blockIdx.x];
+    const float v0=__fmul_rn(value[i],g), v1=__fmul_rn(value[i+block],g);
+    gated[at]=v0; gated[at+block]=v1;
+    float sum=0.0f;
+    sum += v0*v0;
+    sum += v1*v1;
+    sum=warp_sum(sum);
+    __shared__ float partial[32];
+    if(lane==0) partial[i/32]=sum;
+    __syncthreads();
+    sum=warp_sum(partial[lane]);
+    // Keep the same divisor and product ordering as the two standalone kernels.
+    const float scale=rsqrtf((sum/float(columns))+NG_RMS_EPS);
+    normalized[at]=scale*v0*gamma[at];
+    normalized[at+block]=scale*v1*gamma[at+block];
+}
+bool use_sm75_ple_fusion() {
+    if (N != 2048) return false;
+    static const bool enabled=[] {
+        const char* e=std::getenv("STRATA_SM75_PLE_GATE_NORM");
+        if (!e || std::atoi(e)!=1) return false;
+        int dev=0, major=0, minor=0;
+        return cudaGetDevice(&dev)==cudaSuccess &&
+               cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess &&
+               cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)==cudaSuccess &&
+               major==7 && minor==5;
+    }();
+    return enabled;
 }
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
                                     const uint16_t* weights, const float* hidden,
@@ -248,9 +285,14 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
     auto st = static_cast<cudaStream_t>(stream);
     gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
-    broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
-    launch_check();
-    native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
+    if (use_sm75_ple_fusion()) {
+        gate_broadcast_rms_2048<<<H,1024,0,st>>>(value,b.gate,w.norm_conv,b.gated,b.normalized);
+        launch_check();
+    } else {
+        broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
+        launch_check();
+        native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
+    }
     conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
     launch_check();
 }

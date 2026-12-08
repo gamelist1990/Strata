@@ -36,6 +36,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <new>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1590,6 +1591,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         // CS-T: no experts.bin - the model's GGUF shards, read in place
         blobs_ = (int64_t) blob_count;
         n_layers_ = n_layers;
+        init_decode_page_bins(blob_count);
         n_expert_ = n_expert;
         layer_offsets_ = std::move(layer_offsets);
         layer_blob_bytes_ = std::move(layer_blob_bytes);
@@ -1679,6 +1681,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 #endif
     blobs_ = (int64_t) blob_count;
     n_layers_ = n_layers;
+    init_decode_page_bins(blob_count);
     n_expert_ = n_expert;
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
@@ -1687,10 +1690,36 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     return true;
 }
 
+void FileExpertSource::init_decode_page_bins(uint64_t count) {
+#if defined(__linux__)
+    const char* v = std::getenv("STRATA_EXPERIMENT_DECODE_PAGE_HIST");
+    if (v && v[0] == '1' && v[1] == 0 && count > 0 && count <= 65536) {
+        decode_page_bins_.reset(new (std::nothrow) DecodePageBin[(size_t) count]);
+        decode_page_bins_n_ = decode_page_bins_ ? (size_t) count : 0;
+    }
+#else
+    (void) count;
+#endif
+}
+
 void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
     io_stop();
+    if (decode_page_bins_) {
+        std::fprintf(stderr, "strata decode page histogram: layer expert samples mapped_cached_bytes mapped_missing_bytes\n");
+        for (size_t k = 0; k < decode_page_bins_n_; ++k) {
+            const auto& b = decode_page_bins_[k];
+            const auto n = b.samples.load(std::memory_order_relaxed);
+            if (n == 0) continue;
+            std::fprintf(stderr, "strata decode page bin: %zu %zu %llu %llu %llu\n",
+                         k / (size_t) n_expert_, k % (size_t) n_expert_, (unsigned long long) n,
+                         (unsigned long long) b.cached.load(std::memory_order_relaxed),
+                         (unsigned long long) b.missing.load(std::memory_order_relaxed));
+        }
+        decode_page_bins_.reset();
+        decode_page_bins_n_ = 0;
+    }
     inputs_.clear();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
@@ -2197,6 +2226,22 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             oldest = stage_used_[i];
             v = i;
         }
+    // Optional decode reuse floor for already-assembled GGUF blobs. Prefer retaining
+    // demand data that can be needed again next token, never open this extra budget
+    // from prefill or the speculative I/O worker. Reuse, busy and CUDA fences below
+    // are unchanged once the floor is reached, or when headroom is tight.
+    static const uint64_t decode_reuse_bytes = [] {
+        const char* val = std::getenv("STRATA_DECODE_STAGE_REUSE_MIB");
+        return (uint64_t) std::clamp(val ? std::atoi(val) : 0, 0, 256) << 20;
+    }();
+    if (v != stage_buf_.size() && decode_reuse_bytes && in_decode() && !ahead &&
+        !role_ptr_.empty() && stage_blob_ > 0 &&
+        stage_buf_.size() < decode_reuse_bytes / stage_blob_ &&
+        epoch_ - stage_epoch_[v] < (uint64_t) n_layers_ * 2) {
+        uint64_t available = 0;
+        if (available_memory_bytes(available) && available > (3ull << 30) + stage_blob_)
+            v = stage_buf_.size();
+    }
     if (v == stage_buf_.size()) {
         if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
@@ -2347,7 +2392,8 @@ double FileExpertSource::cache_room_ratio() const {
 
 void FileExpertSource::gate_capacity() {
     if (!gate_on_ || (gate_win_++ % 16) != 0) return;
-    const uint64_t total = expert_bytes(), room = gate_cache_room();
+    const uint64_t file_bytes = decode_file_working_set_.load(std::memory_order_relaxed);
+    const uint64_t total = file_bytes == 0 ? expert_bytes() : file_bytes, room = gate_cache_room();
     if (total == 0 || room == 0) return;   // unknown: the state stays
     gate_ratio_ = (double) room / (double) total;
     // and the read-ahead must pay: the share of its bytes a layer then used, over these 16 windows (64 MB at least read
@@ -2513,6 +2559,13 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (!override_.empty() && override_[index] != nullptr) continue;
             uint64_t total = 0;
             const uint64_t c = cached_bytes(layer, e, total, true);
+            if (decode_page_bins_ && index < decode_page_bins_n_ && total > 0) {
+                auto& b = decode_page_bins_[index];
+                const uint64_t cached = std::min(c, total);
+                b.samples.fetch_add(1, std::memory_order_relaxed);
+                b.cached.fetch_add(cached, std::memory_order_relaxed);
+                b.missing.fetch_add(total - cached, std::memory_order_relaxed);
+            }
             zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
         }
     }
@@ -5774,17 +5827,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
+    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
+    static const bool device_plan = [] {
+        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
+    }();
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    bool any_cpu = false;
+    bool any_tail = false;
+    for (int64_t i = 0; i < n; ++i) {
+        if (kind[i] == -1) any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
+        else if (kind[i] == -2) any_tail = true;
+    }
+    const bool can_peer_signal = (!any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
+    const uint32_t peer_want = can_peer_signal ? d.plan->want_flag : 0;
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
                               ? d.plan->hit_out_dev
                               : out;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out)) {
+        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, peer_out, peer_want)) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
             d.fail_layer = d.layers;
             return;
+        }
+        if (d.plan != nullptr && d.peer->signaled_target_flag()) {
+            d.plan->peer_signals_flag = true;
         }
     }
     if (d.remote_count > 0) {
@@ -5796,18 +5869,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
-    static const bool device_plan = [] {
-        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
-    }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
-    bool any_cpu = false;
-    for (int64_t i = 0; i < n; ++i)
-        if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
@@ -6292,6 +6353,10 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         return false;
     }
     try {
+        {   // a Qwen4 .strata model: the routed experts are in the owner's file (qwen4exp.strata_experts names it; the Metal window reads them), not in this GGUF
+            strata::GgufFile head(gguf);
+            if (head.get("qwen4exp.strata_experts") != nullptr) return true;
+        }
         std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];

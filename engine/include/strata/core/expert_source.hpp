@@ -425,6 +425,8 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
+    bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -1081,6 +1083,9 @@ public:
     /// prefetch; the prompt path is not gated.  (A held share at demand would not do: the read-ahead itself raises it.)
     /// `DecodeScope` marks the decode thread (and the fetch threads it starts).
     double gate_ratio() const { return gate_ratio_; }
+    // Optional decode-only denominator: count weights absent from both resident tiers.
+    // Set at a quiet point; zero preserves the upstream startup/unknown behavior.
+    void set_decode_file_working_set(uint64_t bytes) { decode_file_working_set_.store(bytes, std::memory_order_relaxed); }
     struct DecodeScope {
         bool prev;
         DecodeScope();
@@ -1114,6 +1119,7 @@ private:
     void gate_tick();
     void gate_capacity();
     bool gate_on_ = false;
+    std::atomic<uint64_t> decode_file_working_set_{0};
     double gate_lo_ = 0.55, gate_hi_ = 0.65, gate_ewma_ = -1.0, gate_ratio_ = -1.0;
     int64_t gate_win_ = 0, gate_useless_since_ = 0;
     uint64_t gate_prev_pf_ = 0, gate_prev_used_ = 0;
@@ -1276,6 +1282,13 @@ private:
     void io_worker();
     void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
     static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
+    // Opt-in synthetic profiling only. Counters in the existing decode zero-copy residency query.
+    struct DecodePageBin {
+        std::atomic<uint64_t> samples{0}, cached{0}, missing{0};
+    };
+    std::unique_ptr<DecodePageBin[]> decode_page_bins_;
+    size_t decode_page_bins_n_ = 0;
+    void init_decode_page_bins(uint64_t count);
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
     const uint8_t* base_ = nullptr;
