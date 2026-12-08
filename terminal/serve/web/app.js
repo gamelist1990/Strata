@@ -405,7 +405,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.conversation_cache);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -587,7 +587,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convCache) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
@@ -642,7 +642,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     const mib = bytes => bytes == null ? "–" : `${fmt(bytes / 1048576)} MiB`;
     const gib = bytes => bytes == null ? "–" : bytes >= 1073741824 ? `${fmt(bytes / 1073741824, 2)} GiB` : `${fmt(bytes / 1048576)} MiB`;
     const rate = x => x == null ? "–" : `${fmt(x, 1)} tok/s`;
-    const cc = m.conversation_cache || {};
+    const cc = convCache || {};
     const totPrompt = (totals && totals.prompt_tokens) || cc.prompt_tokens || 0;
     const totReused = (totals && totals.reused) || cc.reused_tokens || 0;
     const tokHitPct = totPrompt > 0 ? (100 * totReused / totPrompt) : null;

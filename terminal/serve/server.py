@@ -5829,6 +5829,103 @@ class Service:
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
+    def health(self) -> dict:
+        """GET /health and /api/health: backwards-compatible health status plus live Monitor telemetry."""
+        base = {
+            "status": "ok",
+            "max_context": self.reported_ctx(),
+            "model": self.model,
+            "family": self.family,
+            "images": self.has_vision(),
+            "api_key": bool(self.api_key),
+            "image_generation": self.images is not None,
+            "loaded": self.loaded(),
+            "service": "strata",
+        }
+        try:
+            m = self.metrics()
+            live = m.get("live") or {}
+            native = live.get("native") or {}
+            conv = m.get("conversation_cache") or {}
+            totals = m.get("totals") or {}
+            hw = m.get("hardware") or {}
+            hw_s = m.get("hardware_static") or {}
+            now = m.get("time") or time.time()
+
+            def _mib(v):
+                return round(v / 1048576.0, 1) if isinstance(v, (int, float)) and v is not None else None
+
+            def _pct(num, den):
+                return round(100.0 * num / den, 1) if den and den > 0 else None
+
+            prompt_tokens = int(conv.get("prompt_tokens") or 0)
+            reused_tokens = int(conv.get("reused_tokens") or 0)
+            req_count = int(conv.get("requests") or 0)
+            req_reused = int(conv.get("requests_reused") or 0)
+            slots = live.get("slots") or []
+            active_prompt = sum(int(sl.get("prompt_tokens") or 0) for sl in slots if sl.get("state") != "idle")
+            active_reused = sum(int(sl.get("reused") or 0) for sl in slots if sl.get("state") != "idle")
+
+            prompt_ms = float(totals.get("prompt_ms") or 0.0)
+            decode_ms = float(totals.get("decode_ms") or 0.0)
+            t_prompt = int(totals.get("prompt_tokens") or 0)
+            t_reused = int(totals.get("reused") or 0)
+            t_out = int(totals.get("output_tokens") or 0)
+            since = totals.get("since")
+
+            base.update({
+                "uptime_s": round(max(0.0, now - since), 1) if isinstance(since, (int, float)) else None,
+                "live": live,
+                "cache": {
+                    "kv_layout": native.get("kv_layout"),
+                    "active_full_kv_mib": _mib(native.get("kv_full_active_bytes")),
+                    "full_kv_budget_mib": _mib(native.get("kv_full_budget_bytes")),
+                    "local_kv_mib": _mib(native.get("kv_local_bytes")),
+                    "prefix_vram_entries": native.get("prefix_cache_entries"),
+                    "prefix_vram_mib": _mib(native.get("prefix_cache_bytes")),
+                    "prefix_vram_limit_mib": _mib(native.get("prefix_cache_limit_bytes")),
+                    "prefix_nvme_files": native.get("prefix_disk_files"),
+                    "prefix_nvme_mib": _mib(native.get("prefix_disk_bytes")),
+                    "prefix_nvme_limit_mib": _mib(native.get("prefix_disk_limit_bytes")),
+                    "requests": req_count,
+                    "requests_reused": req_reused,
+                    "request_hit_rate_pct": _pct(req_reused, req_count),
+                    "prompt_tokens": prompt_tokens,
+                    "reused_tokens": reused_tokens,
+                    "token_hit_rate_pct": _pct(reused_tokens, prompt_tokens),
+                    "last_reused": conv.get("last_reused"),
+                    "last_prompt": conv.get("last_prompt"),
+                    "active_reused_tokens": active_reused if active_prompt else None,
+                    "active_prompt_tokens": active_prompt if active_prompt else None,
+                    "active_hit_rate_pct": _pct(active_reused, active_prompt),
+                },
+                "totals": {
+                    "since": since,
+                    "requests": int(totals.get("requests") or 0),
+                    "prompt_tokens": t_prompt,
+                    "reused_tokens": t_reused,
+                    "output_tokens": t_out,
+                    "avg_prefill_tok_s": round((t_prompt - t_reused) / (prompt_ms / 1000.0), 1) if prompt_ms > 0 and t_prompt > t_reused else None,
+                    "avg_decode_tok_s": round(t_out / (decode_ms / 1000.0), 1) if decode_ms > 0 and t_out > 0 else None,
+                },
+                "hardware": {
+                    "gpu_name": hw_s.get("gpu_name"),
+                    "gpu_util_pct": hw.get("gpu_util"),
+                    "gpu_mem_used_mib": _mib(hw.get("gpu_mem_used")),
+                    "gpu_mem_total_mib": _mib(hw.get("gpu_mem_total")),
+                    "gpu_temp_c": hw.get("gpu_temp"),
+                    "gpu_power_w": round(hw["gpu_power"], 1) if isinstance(hw.get("gpu_power"), (int, float)) else None,
+                    "gpu_power_limit_w": round(hw["gpu_power_limit"], 1) if isinstance(hw.get("gpu_power_limit"), (int, float)) else None,
+                    "cpu_pct": hw.get("cpu"),
+                    "ram_used_mib": _mib(hw.get("ram_used")),
+                    "ram_total_mib": _mib(hw.get("ram_total")),
+                },
+                "time": now,
+            })
+        except Exception:
+            pass
+        return base
+
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
@@ -8282,11 +8379,7 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                self._json(200, svc.health())
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
