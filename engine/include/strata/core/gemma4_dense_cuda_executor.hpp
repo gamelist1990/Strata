@@ -897,10 +897,17 @@ private:
             }
             mark(l.sliding ? pd.swa : pd.fa, t_prof);
             proj(name("attn_output"),av.f(),y.f(),batch);
-            normalize(y.f(),wn("post_attention_norm"),y.f(),d,batch,eps);
-            add_scaled(x.f(),y.f(),batch*d,1,run.s);
-            mark(pd.oproj, t_prof);
-            normalize(x.f(),wn("ffn_norm"),y.f(),d,batch,eps);
+            if(policy==WeightPolicy::resident) {
+                gemma4_cuda::rms_add_rms(x.f(),y.f(),
+                    norm_weight(wn("post_attention_norm"),d),
+                    norm_weight(wn("ffn_norm"),d),d,batch,eps,run.s);
+                mark(pd.oproj, t_prof);
+            } else {
+                normalize(y.f(),wn("post_attention_norm"),y.f(),d,batch,eps);
+                add_scaled(x.f(),y.f(),batch*d,1,run.s);
+                mark(pd.oproj, t_prof);
+                normalize(x.f(),wn("ffn_norm"),y.f(),d,batch,eps);
+            }
             if(h16_v2_ok(d,ff,batch) && h16_v2_ok(ff,d,batch) &&
                wmma_bytes(maxcols)>=size_t(batch)*(d+ff)*sizeof(uint16_t)) {
                 const auto gn=name("ffn_gate"), un=name("ffn_up"), dn=name("ffn_down");
@@ -913,17 +920,8 @@ private:
                     const auto& hd=h16_weights(dn);
                     void* staged_ff=static_cast<uint8_t*>(wmma.p)+size_t(batch)*d*sizeof(uint16_t);
                     kernels::h16_v2::launch_stage_half_ktile_c(y.f(),wmma.p,d,batch,run.s);
-                    if(batch==256) {
-                        kernels::h16_v2::launch_project_h16_r64k32_c(
-                            hg.nib->p,hg.sc->p,wmma.p,a.f(),d,ff,batch,run.s);
-                        kernels::h16_v2::launch_project_h16_r64k32_c(
-                            hu.nib->p,hu.sc->p,wmma.p,b.f(),d,ff,batch,run.s);
-                        kernels::h16_v2::launch_geglu_stage_half_ktile_c(
-                            a.f(),b.f(),staged_ff,ff,batch,run.s);
-                    } else {
-                        kernels::h16_v2::launch_project_h16_ffn_c(
-                            hg.nib->p,hg.sc->p,hu.nib->p,hu.sc->p,wmma.p,staged_ff,d,ff,batch,run.s);
-                    }
+                    kernels::h16_v2::launch_project_h16_ffn_c(
+                        hg.nib->p,hg.sc->p,hu.nib->p,hu.sc->p,wmma.p,staged_ff,d,ff,batch,run.s);
                     kernels::h16_v2::launch_project_h16_r64k32_c(
                         hd.nib->p,hd.sc->p,staged_ff,y.f(),ff,d,batch,run.s);
                 } else {
@@ -938,17 +936,21 @@ private:
                 const auto& hu=h16_weights(un);
                 const auto& hd=h16_weights(dn);
                 kernels::h16_v2::launch_h16_quant_x_q8_batch(y.f(),wmma.p,d,batch,run.s);
-                kernels::h16_v2::launch_h16_dp4a_q8_ffn_batch_preq(
-                    hg.nib->p,hg.sc->p,hu.nib->p,hu.sc->p,wmma.p,a.f(),d,ff,batch,run.s);
-                kernels::h16_v2::launch_h16_dp4a_q8_batch(
-                    hd.nib->p,hd.sc->p,a.f(),wmma.p,y.f(),ff,d,batch,run.s);
+                kernels::h16_v2::launch_h16_dp4a_q8_ffn_batch_preq_to_q8(
+                    hg.nib->p,hg.sc->p,hu.nib->p,hu.sc->p,wmma.p,a.p,d,ff,batch,run.s);
+                kernels::h16_v2::launch_h16_dp4a_q8_batch_preq(
+                    hd.nib->p,hd.sc->p,a.p,y.f(),ff,d,batch,run.s);
             } else {
                 proj(name("ffn_gate"),y.f(),a.f(),batch); proj(name("ffn_up"),y.f(),b.f(),batch);
                 geglu(a.f(),b.f(),batch*ff,run.s);
                 proj(name("ffn_down"),a.f(),y.f(),batch);
             }
-            normalize(y.f(),wn("post_ffw_norm"),y.f(),d,batch,eps);
-            add_scaled(x.f(),y.f(),batch*d,1,run.s);
+            if(policy==WeightPolicy::resident)
+                gemma4_cuda::rms_add(x.f(),y.f(),norm_weight(wn("post_ffw_norm"),d),d,batch,eps,run.s);
+            else {
+                normalize(y.f(),wn("post_ffw_norm"),y.f(),d,batch,eps);
+                add_scaled(x.f(),y.f(),batch*d,1,run.s);
+            }
             mark(pd.ffn, t_prof);
             proj(name("inp_gate"),x.f(),ph.f(),batch);
             static const bool direct_ple=[] {
@@ -968,9 +970,13 @@ private:
                 geglu(ph.f(),po.f(),batch*ple,run.s);
             }
             proj(name("proj"),ph.f(),y.f(),batch);
-            normalize(y.f(),wn("post_norm"),y.f(),d,batch,eps);
-            add_scaled(x.f(),y.f(),batch*d,1,run.s);
-            scale(x.f(),batch*d,*wn("layer_output_scale"),run.s);
+            if(policy==WeightPolicy::resident)
+                gemma4_cuda::rms_add_scale(x.f(),y.f(),norm_weight(wn("post_norm"),d),*wn("layer_output_scale"),d,batch,eps,run.s);
+            else {
+                normalize(y.f(),wn("post_norm"),y.f(),d,batch,eps);
+                add_scaled(x.f(),y.f(),batch*d,1,run.s);
+                scale(x.f(),batch*d,*wn("layer_output_scale"),run.s);
+            }
             mark(pd.ple_t, t_prof);
             if(capture_taps && dflash && (dflash_taps_enabled || dflash_suppress_ingest)) {
                 int tap_idx=-1;

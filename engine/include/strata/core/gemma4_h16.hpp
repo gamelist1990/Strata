@@ -49,5 +49,9 @@ void launch_h16_dp4a_q8_ffn_batch_preq(const void* nib_g, const void* sc_g,
                                        const void* nib_u, const void* sc_u,
                                        void* scratch_wmma, float* y, int ni, int no, int cols,
                                        cudaStream_t stream);
+void launch_h16_dp4a_q8_ffn_batch_preq_to_q8(const void* nib_g, const void* sc_g,
+                                             const void* nib_u, const void* sc_u,
+                                             void* scratch_in, void* scratch_out,
+                                             int ni, int no, int cols, cudaStream_t stream);
 
 } // namespace strata::kernels::h16_v2

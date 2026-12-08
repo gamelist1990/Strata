@@ -1,5 +1,6 @@
 #include "strata/core/gemma4_h16.hpp"
 #include "gemma4_h16_kernels.cuh"
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels::h16_v2 {
@@ -171,8 +172,14 @@ void launch_project_h16_ffn_c(const void* nib_g, const void* sc_g,
     }
     if (ni % 32 != 0 || no % 64 != 0 || cols != 256)
         throw std::invalid_argument("launch_project_h16_ffn_c: shape mismatch");
-    constexpr int smem = 46080;
-    project_h16_ffn_r16k32_c256<<<no / 16, 256, smem, stream>>>(
+    constexpr int smem = 51200;
+    static const bool cfg = [] {
+        check_cuda(cudaFuncSetAttribute(project_h16_ffn_r32k32_c256,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        return true;
+    }();
+    (void)cfg;
+    project_h16_ffn_r32k32_c256<<<no / 32, 256, smem, stream>>>(
         static_cast<const uint16_t*>(nib_g),
         static_cast<const uint16_t*>(sc_g),
         static_cast<const uint16_t*>(nib_u),
@@ -317,6 +324,101 @@ __global__ void h16_dp4a_q8_k64_kernel(const uint32_t* __restrict__ nib,
     }
 }
 
+__global__ void h16_dp4a_q8_r16k16_kernel(const uint32_t* __restrict__ nib,
+                                          const uint16_t* __restrict__ sc,
+                                          const int8_t* __restrict__ x8,
+                                          const float* __restrict__ xs,
+                                          const int* __restrict__ xbs,
+                                          float* __restrict__ y,
+                                          int ni, int no) {
+    const int blk64 = blockIdx.x >> 2;
+    const int r_in16 = threadIdx.x & 15;
+    const int r0 = ((blockIdx.x & 3) << 4) + r_in16;
+    const int k_sub = threadIdx.x >> 4; // 0..15
+    const int row = (blk64 << 6) + r0;
+    const int blocks = ni / 32;
+    float acc = 0.f;
+    for (int kt = k_sub; kt < blocks; kt += 16) {
+        const uint4 xl = *reinterpret_cast<const uint4*>(x8 + kt * 32);
+        const uint4 xh = *reinterpret_cast<const uint4*>(x8 + kt * 32 + 16);
+        const int* xli = reinterpret_cast<const int*>(&xl);
+        const int* xhi = reinterpret_cast<const int*>(&xh);
+        const float sx = xs[kt];
+        const int bias = 8 * xbs[kt];
+        const size_t base = static_cast<size_t>(blk64) * blocks + kt;
+        const uint4 w = *reinterpret_cast<const uint4*>(nib + base * 256 + r0 * 4);
+        const int* wi = reinterpret_cast<const int*>(&w);
+        int c0 = __dp4a((wi[0] >> 4) & 0x0F0F0F0F, xhi[0], __dp4a(wi[0] & 0x0F0F0F0F, xli[0], 0));
+        int c1 = __dp4a((wi[1] >> 4) & 0x0F0F0F0F, xhi[1], __dp4a(wi[1] & 0x0F0F0F0F, xli[1], 0));
+        int c2 = __dp4a((wi[2] >> 4) & 0x0F0F0F0F, xhi[2], __dp4a(wi[2] & 0x0F0F0F0F, xli[2], 0));
+        int c3 = __dp4a((wi[3] >> 4) & 0x0F0F0F0F, xhi[3], __dp4a(wi[3] & 0x0F0F0F0F, xli[3], 0));
+        const int dot = (c0 + c1) + (c2 + c3);
+        const float sw = __half2float(__ushort_as_half(sc[base * 64 + r0]));
+        acc = fmaf(sw * sx, static_cast<float>(dot - bias), acc);
+    }
+    __shared__ float smem[16][16];
+    smem[k_sub][r_in16] = acc;
+    __syncthreads();
+    if (k_sub == 0 && row < no) {
+        float s = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) s += smem[k][r_in16];
+        y[row] = s;
+    }
+}
+
+__global__ void h16_dp4a_q8_r32k8_smem_kernel(const uint32_t* __restrict__ nib,
+                                              const uint16_t* __restrict__ sc,
+                                              const int8_t* __restrict__ x8,
+                                              const float* __restrict__ xs,
+                                              const int* __restrict__ xbs,
+                                              float* __restrict__ y,
+                                              int ni, int no) {
+    const int blk64 = blockIdx.x >> 1;
+    const int lane = threadIdx.x & 31;
+    const int r0 = ((blockIdx.x & 1) << 5) + lane;
+    const int k_sub = threadIdx.x >> 5; // 0..7
+    const int row = (blk64 << 6) + r0;
+    const int blocks = ni / 32;
+    __shared__ uint4 s_x8[256]; // up to 4096 bytes (ni <= 4096)
+    __shared__ float s_xs[128];
+    __shared__ int s_xb[128];
+    if (threadIdx.x < blocks * 2)
+        s_x8[threadIdx.x] = reinterpret_cast<const uint4*>(x8)[threadIdx.x];
+    if (threadIdx.x < blocks) {
+        s_xs[threadIdx.x] = xs[threadIdx.x];
+        s_xb[threadIdx.x] = 8 * xbs[threadIdx.x];
+    }
+    __syncthreads();
+    float acc = 0.f;
+    for (int kt = k_sub; kt < blocks; kt += 8) {
+        const uint4 xl = s_x8[kt * 2];
+        const uint4 xh = s_x8[kt * 2 + 1];
+        const int* xli = reinterpret_cast<const int*>(&xl);
+        const int* xhi = reinterpret_cast<const int*>(&xh);
+        const float sx = s_xs[kt];
+        const int bias = s_xb[kt];
+        const size_t base = static_cast<size_t>(blk64) * blocks + kt;
+        const uint4 w = __ldg(reinterpret_cast<const uint4*>(nib + base * 256 + r0 * 4));
+        const int* wi = reinterpret_cast<const int*>(&w);
+        int c0 = __dp4a((wi[0] >> 4) & 0x0F0F0F0F, xhi[0], __dp4a(wi[0] & 0x0F0F0F0F, xli[0], 0));
+        int c1 = __dp4a((wi[1] >> 4) & 0x0F0F0F0F, xhi[1], __dp4a(wi[1] & 0x0F0F0F0F, xli[1], 0));
+        int c2 = __dp4a((wi[2] >> 4) & 0x0F0F0F0F, xhi[2], __dp4a(wi[2] & 0x0F0F0F0F, xli[2], 0));
+        int c3 = __dp4a((wi[3] >> 4) & 0x0F0F0F0F, xhi[3], __dp4a(wi[3] & 0x0F0F0F0F, xli[3], 0));
+        const int dot = (c0 + c1) + (c2 + c3);
+        const float sw = __half2float(__ushort_as_half(__ldg(sc + base * 64 + r0)));
+        acc = fmaf(sw * sx, static_cast<float>(dot - bias), acc);
+    }
+    __shared__ float smem[8][32];
+    smem[k_sub][lane] = acc;
+    __syncthreads();
+    if (k_sub == 0 && row < no) {
+        float s0 = (smem[0][lane] + smem[1][lane]) + (smem[2][lane] + smem[3][lane]);
+        float s1 = (smem[4][lane] + smem[5][lane]) + (smem[6][lane] + smem[7][lane]);
+        y[row] = s0 + s1;
+    }
+}
+
 void launch_h16_dp4a_q8_rows4_preq(const void* nib, const void* sc, void* scratch_wmma,
                                    float* y, int ni, int no, cudaStream_t stream) {
     if (ni % 32 != 0 || no % 64 != 0)
@@ -325,10 +427,22 @@ void launch_h16_dp4a_q8_rows4_preq(const void* nib, const void* sc, void* scratc
     auto* x8 = reinterpret_cast<const int8_t*>(base);
     auto* xs = reinterpret_cast<const float*>(base + 16384);
     auto* xbs = reinterpret_cast<const int*>(base + 32768);
-    h16_dp4a_q8_k64_kernel<<<no / 64, 256, 0, stream>>>(
-        static_cast<const uint32_t*>(nib),
-        static_cast<const uint16_t*>(sc),
-        x8, xs, xbs, y, ni, no);
+    if (no <= 4096) {
+        h16_dp4a_q8_r16k16_kernel<<<no / 16, 256, 0, stream>>>(
+            static_cast<const uint32_t*>(nib),
+            static_cast<const uint16_t*>(sc),
+            x8, xs, xbs, y, ni, no);
+    } else if (ni <= 4096) {
+        h16_dp4a_q8_r32k8_smem_kernel<<<no / 32, 256, 0, stream>>>(
+            static_cast<const uint32_t*>(nib),
+            static_cast<const uint16_t*>(sc),
+            x8, xs, xbs, y, ni, no);
+    } else {
+        h16_dp4a_q8_k64_kernel<<<no / 64, 256, 0, stream>>>(
+            static_cast<const uint32_t*>(nib),
+            static_cast<const uint16_t*>(sc),
+            x8, xs, xbs, y, ni, no);
+    }
     check_cuda(cudaGetLastError());
 }
 
@@ -362,13 +476,14 @@ __global__ void quantize_x_q8_h16_batch_kernel(const float* __restrict__ x,
 }
 
 template<int COLS>
-__global__ void h16_dp4a_q8_k64_batch_kernel(const uint32_t* __restrict__ nib,
-                                             const uint16_t* __restrict__ sc,
-                                             const int8_t* __restrict__ x8,
-                                             const float* __restrict__ xs,
-                                             const int* __restrict__ xbs,
-                                             float* __restrict__ y,
-                                             int ni, int no) {
+__global__ void __launch_bounds__(256, 3)
+h16_dp4a_q8_k64_batch_kernel(const uint32_t* __restrict__ nib,
+                             const uint16_t* __restrict__ sc,
+                             const int8_t* __restrict__ x8,
+                             const float* __restrict__ xs,
+                             const int* __restrict__ xbs,
+                             float* __restrict__ y,
+                             int ni, int no) {
     const int blk64 = blockIdx.x >> 1;
     const int lane = threadIdx.x & 31;
     const int r0 = ((blockIdx.x & 1) << 5) + lane;
@@ -380,9 +495,9 @@ __global__ void h16_dp4a_q8_k64_batch_kernel(const uint32_t* __restrict__ nib,
     for (int c = 0; c < COLS; ++c) acc[c] = 0.f;
     for (int kt = k_sub; kt < blocks; kt += 8) {
         const size_t base = static_cast<size_t>(blk64) * blocks + kt;
-        const uint4 w = *reinterpret_cast<const uint4*>(nib + base * 256 + r0 * 4);
+        const uint4 w = __ldg(reinterpret_cast<const uint4*>(nib + base * 256 + r0 * 4));
         const int* wi = reinterpret_cast<const int*>(&w);
-        const float sw = __half2float(__ushort_as_half(sc[base * 64 + r0]));
+        const float sw = __half2float(__ushort_as_half(__ldg(sc + base * 64 + r0)));
         const int wlo0 = wi[0] & 0x0F0F0F0F, whi0 = (wi[0] >> 4) & 0x0F0F0F0F;
         const int wlo1 = wi[1] & 0x0F0F0F0F, whi1 = (wi[1] >> 4) & 0x0F0F0F0F;
         const int wlo2 = wi[2] & 0x0F0F0F0F, whi2 = (wi[2] >> 4) & 0x0F0F0F0F;
@@ -390,18 +505,21 @@ __global__ void h16_dp4a_q8_k64_batch_kernel(const uint32_t* __restrict__ nib,
         #pragma unroll
         for (int c = 0; c < COLS; ++c) {
             const size_t x_off = static_cast<size_t>(c) * blocks + kt;
-            const uint4 xl = *reinterpret_cast<const uint4*>(x8 + x_off * 32);
-            const uint4 xh = *reinterpret_cast<const uint4*>(x8 + x_off * 32 + 16);
+            const uint4 xl = __ldg(reinterpret_cast<const uint4*>(x8 + x_off * 32));
+            const uint4 xh = __ldg(reinterpret_cast<const uint4*>(x8 + x_off * 32 + 16));
             const int* xli = reinterpret_cast<const int*>(&xl);
             const int* xhi = reinterpret_cast<const int*>(&xh);
-            const float sx = xs[x_off];
-            const int bias = 8 * xbs[x_off];
-            int c0 = __dp4a(whi0, xhi[0], __dp4a(wlo0, xli[0], 0));
-            int c1 = __dp4a(whi1, xhi[1], __dp4a(wlo1, xli[1], 0));
-            int c2 = __dp4a(whi2, xhi[2], __dp4a(wlo2, xli[2], 0));
-            int c3 = __dp4a(whi3, xhi[3], __dp4a(wlo3, xli[3], 0));
-            const int dot = (c0 + c1) + (c2 + c3);
-            acc[c] = fmaf(sw * sx, static_cast<float>(dot - bias), acc[c]);
+            const float sx = __ldg(xs + x_off);
+            const int bias = 8 * __ldg(xbs + x_off);
+            int d0 = __dp4a(wlo0, xli[0], 0);
+            int d1 = __dp4a(whi0, xhi[0], 0);
+            d0 = __dp4a(wlo1, xli[1], d0);
+            d1 = __dp4a(whi1, xhi[1], d1);
+            d0 = __dp4a(wlo2, xli[2], d0);
+            d1 = __dp4a(whi2, xhi[2], d1);
+            d0 = __dp4a(wlo3, xli[3], d0);
+            d1 = __dp4a(whi3, xhi[3], d1);
+            acc[c] = fmaf(sw * sx, static_cast<float>((d0 + d1) - bias), acc[c]);
         }
     }
     __shared__ float smem[COLS][8][32];
@@ -433,6 +551,64 @@ void launch_h16_quant_x_q8_batch(const float* x, void* scratch_wmma, int ni, int
     check_cuda(cudaGetLastError());
 }
 
+template<int COLS>
+__global__ void h16_dp4a_q8_r16k16_batch_kernel(const uint32_t* __restrict__ nib,
+                                                const uint16_t* __restrict__ sc,
+                                                const int8_t* __restrict__ x8,
+                                                const float* __restrict__ xs,
+                                                const int* __restrict__ xbs,
+                                                float* __restrict__ y,
+                                                int ni, int no) {
+    const int blk64 = blockIdx.x >> 2;
+    const int r_in16 = threadIdx.x & 15;
+    const int r0 = ((blockIdx.x & 3) << 4) + r_in16;
+    const int k_sub = threadIdx.x >> 4; // 0..15
+    const int row = (blk64 << 6) + r0;
+    const int blocks = ni / 32;
+    float acc[COLS];
+    #pragma unroll
+    for (int c = 0; c < COLS; ++c) acc[c] = 0.f;
+    for (int kt = k_sub; kt < blocks; kt += 16) {
+        const size_t base = static_cast<size_t>(blk64) * blocks + kt;
+        const uint4 w = __ldg(reinterpret_cast<const uint4*>(nib + base * 256 + r0 * 4));
+        const int* wi = reinterpret_cast<const int*>(&w);
+        const float sw = __half2float(__ushort_as_half(__ldg(sc + base * 64 + r0)));
+        const int wlo0 = wi[0] & 0x0F0F0F0F, whi0 = (wi[0] >> 4) & 0x0F0F0F0F;
+        const int wlo1 = wi[1] & 0x0F0F0F0F, whi1 = (wi[1] >> 4) & 0x0F0F0F0F;
+        const int wlo2 = wi[2] & 0x0F0F0F0F, whi2 = (wi[2] >> 4) & 0x0F0F0F0F;
+        const int wlo3 = wi[3] & 0x0F0F0F0F, whi3 = (wi[3] >> 4) & 0x0F0F0F0F;
+        #pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const size_t x_off = static_cast<size_t>(c) * blocks + kt;
+            const uint4 xl = *reinterpret_cast<const uint4*>(x8 + x_off * 32);
+            const uint4 xh = *reinterpret_cast<const uint4*>(x8 + x_off * 32 + 16);
+            const int* xli = reinterpret_cast<const int*>(&xl);
+            const int* xhi = reinterpret_cast<const int*>(&xh);
+            const float sx = xs[x_off];
+            const int bias = 8 * xbs[x_off];
+            int c0 = __dp4a(whi0, xhi[0], __dp4a(wlo0, xli[0], 0));
+            int c1 = __dp4a(whi1, xhi[1], __dp4a(wlo1, xli[1], 0));
+            int c2 = __dp4a(whi2, xhi[2], __dp4a(wlo2, xli[2], 0));
+            int c3 = __dp4a(whi3, xhi[3], __dp4a(wlo3, xli[3], 0));
+            const int dot = (c0 + c1) + (c2 + c3);
+            acc[c] = fmaf(sw * sx, static_cast<float>(dot - bias), acc[c]);
+        }
+    }
+    __shared__ float smem[COLS][16][16];
+    #pragma unroll
+    for (int c = 0; c < COLS; ++c) smem[c][k_sub][r_in16] = acc[c];
+    __syncthreads();
+    if (k_sub == 0 && row < no) {
+        #pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            float s = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) s += smem[c][k][r_in16];
+            y[static_cast<size_t>(c) * no + row] = s;
+        }
+    }
+}
+
 void launch_h16_dp4a_q8_batch_preq(const void* nib, const void* sc, void* scratch_wmma,
                                    float* y, int ni, int no, int cols, cudaStream_t stream) {
     if (cols == 1) { launch_h16_dp4a_q8_rows4_preq(nib, sc, scratch_wmma, y, ni, no, stream); return; }
@@ -444,14 +620,26 @@ void launch_h16_dp4a_q8_batch_preq(const void* nib, const void* sc, void* scratc
     auto* xbs = reinterpret_cast<const int*>(base + 147456);
     const auto* nb = static_cast<const uint32_t*>(nib);
     const auto* scp = static_cast<const uint16_t*>(sc);
-    switch (cols) {
-        case 2: h16_dp4a_q8_k64_batch_kernel<2><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
-        case 3: h16_dp4a_q8_k64_batch_kernel<3><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
-        case 4: h16_dp4a_q8_k64_batch_kernel<4><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
-        case 5: h16_dp4a_q8_k64_batch_kernel<5><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
-        case 6: h16_dp4a_q8_k64_batch_kernel<6><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
-        case 7: h16_dp4a_q8_k64_batch_kernel<7><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
-        case 8: h16_dp4a_q8_k64_batch_kernel<8><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+    if (no <= 2048 || ni <= 512) {
+        switch (cols) {
+            case 2: h16_dp4a_q8_r16k16_batch_kernel<2><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 3: h16_dp4a_q8_r16k16_batch_kernel<3><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 4: h16_dp4a_q8_r16k16_batch_kernel<4><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 5: h16_dp4a_q8_r16k16_batch_kernel<5><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 6: h16_dp4a_q8_r16k16_batch_kernel<6><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 7: h16_dp4a_q8_r16k16_batch_kernel<7><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 8: h16_dp4a_q8_r16k16_batch_kernel<8><<<no / 16, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+        }
+    } else {
+        switch (cols) {
+            case 2: h16_dp4a_q8_k64_batch_kernel<2><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 3: h16_dp4a_q8_k64_batch_kernel<3><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 4: h16_dp4a_q8_k64_batch_kernel<4><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 5: h16_dp4a_q8_k64_batch_kernel<5><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 6: h16_dp4a_q8_k64_batch_kernel<6><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 7: h16_dp4a_q8_k64_batch_kernel<7><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+            case 8: h16_dp4a_q8_k64_batch_kernel<8><<<no / 32, 256, 0, stream>>>(nb, scp, x8, xs, xbs, y, ni, no); break;
+        }
     }
     check_cuda(cudaGetLastError());
 }
@@ -564,6 +752,142 @@ void launch_h16_dp4a_q8_ffn_batch_preq(const void* nib_g, const void* sc_g,
         case 6: h16_dp4a_q8_ffn_k64_batch_kernel<6><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, y, ni, no); break;
         case 7: h16_dp4a_q8_ffn_k64_batch_kernel<7><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, y, ni, no); break;
         case 8: h16_dp4a_q8_ffn_k64_batch_kernel<8><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, y, ni, no); break;
+    }
+    check_cuda(cudaGetLastError());
+}
+
+template<int COLS>
+__global__ void __launch_bounds__(256, 3)
+h16_dp4a_q8_ffn_k64_batch_to_q8_kernel(const uint32_t* __restrict__ nib_g,
+                                                       const uint16_t* __restrict__ sc_g,
+                                                       const uint32_t* __restrict__ nib_u,
+                                                       const uint16_t* __restrict__ sc_u,
+                                                       const int8_t* __restrict__ x8,
+                                                       const float* __restrict__ xs,
+                                                       const int* __restrict__ xbs,
+                                                       int8_t* __restrict__ x8_out,
+                                                       float* __restrict__ xs_out,
+                                                       int* __restrict__ xbs_out,
+                                                       int ni, int no) {
+    const int blk64 = blockIdx.x >> 1;
+    const int lane = threadIdx.x & 31;
+    const int r0 = ((blockIdx.x & 1) << 5) + lane;
+    const int k_sub = threadIdx.x >> 5;
+    const int blocks = ni / 32;
+    const int blocks_out = no / 32;
+    float ag[COLS], au[COLS];
+    #pragma unroll
+    for (int c = 0; c < COLS; ++c) { ag[c] = 0.f; au[c] = 0.f; }
+    for (int kt = k_sub; kt < blocks; kt += 8) {
+        const size_t base = static_cast<size_t>(blk64) * blocks + kt;
+        const uint4 wg = __ldg(reinterpret_cast<const uint4*>(nib_g + base * 256 + r0 * 4));
+        const uint4 wu = __ldg(reinterpret_cast<const uint4*>(nib_u + base * 256 + r0 * 4));
+        const int* wgi = reinterpret_cast<const int*>(&wg);
+        const int* wui = reinterpret_cast<const int*>(&wu);
+        const float swg = __half2float(__ushort_as_half(__ldg(sc_g + base * 64 + r0)));
+        const float swu = __half2float(__ushort_as_half(__ldg(sc_u + base * 64 + r0)));
+        const int wg_lo0 = wgi[0] & 0x0F0F0F0F, wg_hi0 = (wgi[0] >> 4) & 0x0F0F0F0F;
+        const int wg_lo1 = wgi[1] & 0x0F0F0F0F, wg_hi1 = (wgi[1] >> 4) & 0x0F0F0F0F;
+        const int wg_lo2 = wgi[2] & 0x0F0F0F0F, wg_hi2 = (wgi[2] >> 4) & 0x0F0F0F0F;
+        const int wg_lo3 = wgi[3] & 0x0F0F0F0F, wg_hi3 = (wgi[3] >> 4) & 0x0F0F0F0F;
+        const int wu_lo0 = wui[0] & 0x0F0F0F0F, wu_hi0 = (wui[0] >> 4) & 0x0F0F0F0F;
+        const int wu_lo1 = wui[1] & 0x0F0F0F0F, wu_hi1 = (wui[1] >> 4) & 0x0F0F0F0F;
+        const int wu_lo2 = wui[2] & 0x0F0F0F0F, wu_hi2 = (wui[2] >> 4) & 0x0F0F0F0F;
+        const int wu_lo3 = wui[3] & 0x0F0F0F0F, wu_hi3 = (wui[3] >> 4) & 0x0F0F0F0F;
+        #pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const size_t x_off = static_cast<size_t>(c) * blocks + kt;
+            const uint4 xl = __ldg(reinterpret_cast<const uint4*>(x8 + x_off * 32));
+            const uint4 xh = __ldg(reinterpret_cast<const uint4*>(x8 + x_off * 32 + 16));
+            const int* xli = reinterpret_cast<const int*>(&xl);
+            const int* xhi = reinterpret_cast<const int*>(&xh);
+            const float sx = __ldg(xs + x_off);
+            const int bias = 8 * __ldg(xbs + x_off);
+            int dg = __dp4a(wg_lo0, xli[0], 0);
+            int du = __dp4a(wu_lo0, xli[0], 0);
+            dg = __dp4a(wg_hi0, xhi[0], dg);
+            du = __dp4a(wu_hi0, xhi[0], du);
+            dg = __dp4a(wg_lo1, xli[1], dg);
+            du = __dp4a(wu_lo1, xli[1], du);
+            dg = __dp4a(wg_hi1, xhi[1], dg);
+            du = __dp4a(wu_hi1, xhi[1], du);
+            dg = __dp4a(wg_lo2, xli[2], dg);
+            du = __dp4a(wu_lo2, xli[2], du);
+            dg = __dp4a(wg_hi2, xhi[2], dg);
+            du = __dp4a(wu_hi2, xhi[2], du);
+            dg = __dp4a(wg_lo3, xli[3], dg);
+            du = __dp4a(wu_lo3, xli[3], du);
+            dg = __dp4a(wg_hi3, xhi[3], dg);
+            du = __dp4a(wu_hi3, xhi[3], du);
+            ag[c] = fmaf(swg * sx, static_cast<float>(dg - bias), ag[c]);
+            au[c] = fmaf(swu * sx, static_cast<float>(du - bias), au[c]);
+        }
+    }
+    __shared__ float smem_g[COLS][8][32];
+    __shared__ float smem_u[COLS][8][32];
+    #pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        smem_g[c][k_sub][lane] = ag[c];
+        smem_u[c][k_sub][lane] = au[c];
+    }
+    __syncthreads();
+    if (k_sub == 0) {
+        const int b = blockIdx.x;
+        const int q_idx = ((lane & 1) ? 16 : 0) + (lane >> 1);
+        #pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const float vg = (smem_g[c][0][lane] + smem_g[c][1][lane]) + (smem_g[c][2][lane] + smem_g[c][3][lane])
+                           + (smem_g[c][4][lane] + smem_g[c][5][lane]) + (smem_g[c][6][lane] + smem_g[c][7][lane]);
+            const float vu = (smem_u[c][0][lane] + smem_u[c][1][lane]) + (smem_u[c][2][lane] + smem_u[c][3][lane])
+                           + (smem_u[c][4][lane] + smem_u[c][5][lane]) + (smem_u[c][6][lane] + smem_u[c][7][lane]);
+            const float v = 0.5f * vg * (1.f + tanhf(0.7978845608f * vg * (1.f + 0.044715f * vg * vg))) * vu;
+            float m = fabsf(v);
+            #pragma unroll
+            for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float s = m > 0.f ? m / 127.f : 1.f / 127.f;
+            int q = __float2int_rn(v / s);
+            q = max(-127, min(127, q));
+            const size_t out_blk = static_cast<size_t>(c) * blocks_out + b;
+            x8_out[out_blk * 32 + q_idx] = static_cast<int8_t>(q);
+            int qs = q;
+            #pragma unroll
+            for (int o = 16; o; o >>= 1) qs += __shfl_down_sync(0xffffffffu, qs, o);
+            if (lane == 0) {
+                xs_out[out_blk] = s;
+                xbs_out[out_blk] = qs;
+            }
+        }
+    }
+}
+
+void launch_h16_dp4a_q8_ffn_batch_preq_to_q8(const void* nib_g, const void* sc_g,
+                                             const void* nib_u, const void* sc_u,
+                                             void* scratch_in, void* scratch_out,
+                                             int ni, int no, int cols, cudaStream_t stream) {
+    if (ni % 32 != 0 || no % 64 != 0 || cols < 1 || cols > 8)
+        throw std::invalid_argument("launch_h16_dp4a_q8_ffn_batch_preq_to_q8: shape mismatch");
+    const bool single = (cols == 1);
+    auto* bi = static_cast<uint8_t*>(scratch_in);
+    auto* x8 = reinterpret_cast<const int8_t*>(bi);
+    auto* xs = reinterpret_cast<const float*>(bi + (single ? 16384 : 131072));
+    auto* xbs = reinterpret_cast<const int*>(bi + (single ? 32768 : 147456));
+    auto* bo = static_cast<uint8_t*>(scratch_out);
+    auto* x8_out = reinterpret_cast<int8_t*>(bo);
+    auto* xs_out = reinterpret_cast<float*>(bo + (single ? 16384 : 131072));
+    auto* xbs_out = reinterpret_cast<int*>(bo + (single ? 32768 : 147456));
+    const auto* nbg = static_cast<const uint32_t*>(nib_g);
+    const auto* scg = static_cast<const uint16_t*>(sc_g);
+    const auto* nbu = static_cast<const uint32_t*>(nib_u);
+    const auto* scu = static_cast<const uint16_t*>(sc_u);
+    switch (cols) {
+        case 1: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<1><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 2: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<2><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 3: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<3><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 4: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<4><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 5: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<5><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 6: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<6><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 7: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<7><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
+        case 8: h16_dp4a_q8_ffn_k64_batch_to_q8_kernel<8><<<no / 32, 256, 0, stream>>>(nbg, scg, nbu, scu, x8, xs, xbs, x8_out, xs_out, xbs_out, ni, no); break;
     }
     check_cuda(cudaGetLastError());
 }

@@ -222,6 +222,133 @@ __global__ void logit_top2_margin_kernel(const float* logits,int vocab,float* d_
     }
     if(tid==0) *d_margin=s1[0]-s2[0];
 }
+__global__ void rms_add_rms_kernel(float* __restrict__ x,float* __restrict__ y,
+                                   const float* __restrict__ w_post,const float* __restrict__ w_next,
+                                   int width,float eps) {
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    float* xr=x+size_t(row)*width;
+    float* yr=y+size_t(row)*width;
+    const int n4=width>>2;
+    auto* x4=reinterpret_cast<float4*>(xr);
+    auto* y4=reinterpret_cast<float4*>(yr);
+    const auto* wp4=reinterpret_cast<const float4*>(w_post);
+    const auto* wn4=reinterpret_cast<const float4*>(w_next);
+    float sy=0.f;
+    for(int i=tid;i<n4;i+=256) {
+        const float4 v=y4[i];
+        sy=fmaf(v.x,v.x,sy); sy=fmaf(v.y,v.y,sy); sy=fmaf(v.z,v.z,sy); sy=fmaf(v.w,v.w,sy);
+    }
+    sy=warp_sum3(sy);
+    __shared__ float s_buf[8], inv_y, inv_x;
+    if((tid&31)==0) s_buf[tid>>5]=sy;
+    __syncthreads();
+    if(tid==0) {
+        float tot=(s_buf[0]+s_buf[1])+(s_buf[2]+s_buf[3])+(s_buf[4]+s_buf[5])+(s_buf[6]+s_buf[7]);
+        inv_y=rsqrtf(tot/width+eps);
+    }
+    __syncthreads();
+    const float iy=inv_y;
+    float sx=0.f;
+    for(int i=tid;i<n4;i+=256) {
+        float4 xv=x4[i];
+        const float4 yv=y4[i];
+        const float4 wp=wp4[i];
+        xv.x=fmaf(yv.x*iy,wp.x,xv.x);
+        xv.y=fmaf(yv.y*iy,wp.y,xv.y);
+        xv.z=fmaf(yv.z*iy,wp.z,xv.z);
+        xv.w=fmaf(yv.w*iy,wp.w,xv.w);
+        x4[i]=xv;
+        sx=fmaf(xv.x,xv.x,sx); sx=fmaf(xv.y,xv.y,sx); sx=fmaf(xv.z,xv.z,sx); sx=fmaf(xv.w,xv.w,sx);
+    }
+    sx=warp_sum3(sx);
+    if((tid&31)==0) s_buf[tid>>5]=sx;
+    __syncthreads();
+    if(tid==0) {
+        float tot=(s_buf[0]+s_buf[1])+(s_buf[2]+s_buf[3])+(s_buf[4]+s_buf[5])+(s_buf[6]+s_buf[7]);
+        inv_x=rsqrtf(tot/width+eps);
+    }
+    __syncthreads();
+    const float ix=inv_x;
+    for(int i=tid;i<n4;i+=256) {
+        const float4 xv=x4[i];
+        const float4 wn=wn4[i];
+        float4 out;
+        out.x=xv.x*ix*wn.x;
+        out.y=xv.y*ix*wn.y;
+        out.z=xv.z*ix*wn.z;
+        out.w=xv.w*ix*wn.w;
+        y4[i]=out;
+    }
+}
+__global__ void rms_add_kernel(float* __restrict__ x,const float* __restrict__ y,
+                               const float* __restrict__ w_post,int width,float eps) {
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    auto* x4=reinterpret_cast<float4*>(x+size_t(row)*width);
+    const auto* y4=reinterpret_cast<const float4*>(y+size_t(row)*width);
+    const auto* wp4=reinterpret_cast<const float4*>(w_post);
+    const int n4=width>>2;
+    float sy=0.f;
+    for(int i=tid;i<n4;i+=256) {
+        const float4 v=y4[i];
+        sy=fmaf(v.x,v.x,sy); sy=fmaf(v.y,v.y,sy); sy=fmaf(v.z,v.z,sy); sy=fmaf(v.w,v.w,sy);
+    }
+    sy=warp_sum3(sy);
+    __shared__ float s_buf[8], inv_y;
+    if((tid&31)==0) s_buf[tid>>5]=sy;
+    __syncthreads();
+    if(tid==0) {
+        float tot=(s_buf[0]+s_buf[1])+(s_buf[2]+s_buf[3])+(s_buf[4]+s_buf[5])+(s_buf[6]+s_buf[7]);
+        inv_y=rsqrtf(tot/width+eps);
+    }
+    __syncthreads();
+    const float iy=inv_y;
+    for(int i=tid;i<n4;i+=256) {
+        float4 xv=x4[i];
+        const float4 yv=y4[i];
+        const float4 wp=wp4[i];
+        xv.x=fmaf(yv.x*iy,wp.x,xv.x);
+        xv.y=fmaf(yv.y*iy,wp.y,xv.y);
+        xv.z=fmaf(yv.z*iy,wp.z,xv.z);
+        xv.w=fmaf(yv.w*iy,wp.w,xv.w);
+        x4[i]=xv;
+    }
+}
+__global__ void rms_add_scale_kernel(float* __restrict__ x,const float* __restrict__ y,
+                                     const float* __restrict__ w_post,float scale_val,int width,float eps) {
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    auto* x4=reinterpret_cast<float4*>(x+size_t(row)*width);
+    const auto* y4=reinterpret_cast<const float4*>(y+size_t(row)*width);
+    const auto* wp4=reinterpret_cast<const float4*>(w_post);
+    const int n4=width>>2;
+    float sy=0.f;
+    for(int i=tid;i<n4;i+=256) {
+        const float4 v=y4[i];
+        sy=fmaf(v.x,v.x,sy); sy=fmaf(v.y,v.y,sy); sy=fmaf(v.z,v.z,sy); sy=fmaf(v.w,v.w,sy);
+    }
+    sy=warp_sum3(sy);
+    __shared__ float s_buf[8], inv_y;
+    if((tid&31)==0) s_buf[tid>>5]=sy;
+    __syncthreads();
+    if(tid==0) {
+        float tot=(s_buf[0]+s_buf[1])+(s_buf[2]+s_buf[3])+(s_buf[4]+s_buf[5])+(s_buf[6]+s_buf[7]);
+        inv_y=rsqrtf(tot/width+eps);
+    }
+    __syncthreads();
+    const float iy=inv_y;
+    for(int i=tid;i<n4;i+=256) {
+        float4 xv=x4[i];
+        const float4 yv=y4[i];
+        const float4 wp=wp4[i];
+        xv.x=fmaf(yv.x*iy,wp.x,xv.x)*scale_val;
+        xv.y=fmaf(yv.y*iy,wp.y,xv.y)*scale_val;
+        xv.z=fmaf(yv.z*iy,wp.z,xv.z)*scale_val;
+        xv.w=fmaf(yv.w*iy,wp.w,xv.w)*scale_val;
+        x4[i]=xv;
+    }
+}
 }
 void rms3(const float* in0,const float* w0,float* out0,int rows0,
           const float* in1,const float* w1,float* out1,int rows1,
@@ -300,6 +427,24 @@ void loop_rel_diff(const float* x,const float* prev,const float* h0,int n,float*
 void logit_top2_margin(const float* logits,int vocab,float* d_margin,void* stream) {
     if(!logits || !d_margin || !stream || vocab<2) throw std::invalid_argument("Gemma4: invalid logit_top2_margin");
     logit_top2_margin_kernel<<<1,256,0,static_cast<cudaStream_t>(stream)>>>(logits,vocab,d_margin);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void rms_add_rms(float* x,float* y,const float* w_post,const float* w_next,int width,int rows,float eps,void* stream) {
+    if(!x || !y || !w_post || !w_next || !stream || rows<1 || (width&3)) throw std::invalid_argument("Gemma4: invalid rms_add_rms");
+    rms_add_rms_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,y,w_post,w_next,width,eps);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void rms_add(float* x,const float* y,const float* w_post,int width,int rows,float eps,void* stream) {
+    if(!x || !y || !w_post || !stream || rows<1 || (width&3)) throw std::invalid_argument("Gemma4: invalid rms_add");
+    rms_add_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,y,w_post,width,eps);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void rms_add_scale(float* x,const float* y,const float* w_post,float scale_val,int width,int rows,float eps,void* stream) {
+    if(!x || !y || !w_post || !stream || rows<1 || (width&3)) throw std::invalid_argument("Gemma4: invalid rms_add_scale");
+    rms_add_scale_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,y,w_post,scale_val,width,eps);
     const auto rc=cudaGetLastError();
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }

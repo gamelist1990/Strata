@@ -20,4 +20,7 @@ void loop_uniform_step(float* x,float* acc,int n,float inv_count,void* stream);
 void loop_cosnorm_interp(float* x,const float* h0,int rows,int width,float eta,float power,void* stream);
 void loop_rel_diff(const float* x,const float* prev,const float* h0,int n,float* d_out,void* stream);
 void logit_top2_margin(const float* logits,int vocab,float* d_margin,void* stream);
+void rms_add_rms(float* x,float* y,const float* w_post,const float* w_next,int width,int rows,float eps,void* stream);
+void rms_add(float* x,const float* y,const float* w_post,int width,int rows,float eps,void* stream);
+void rms_add_scale(float* x,const float* y,const float* w_post,float scale_val,int width,int rows,float eps,void* stream);
 }
