@@ -113,90 +113,6 @@ __global__ void sample_filter_kernel(const float* logits,int vocab,float temp,co
         if(t==0) atomicAdd(&meta->total_sum,v);
     }
 }
-__global__ void loop_ma_interp_kernel(float* x,const float* h0,int n,float eta) {
-    const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<n) x[i]=fmaf(eta,h0[i],(1.f-eta)*x[i]);
-}
-__global__ void loop_uniform_step_kernel(float* x,float* acc,int n,float inv_count) {
-    const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<n) {
-        const float s=acc[i]+x[i];
-        acc[i]=s;
-        x[i]=s*inv_count;
-    }
-}
-__global__ void loop_cosnorm_interp_kernel(float* x,const float* h0,int width,float eta,float power) {
-    const int row=blockIdx.x;
-    const int tid=threadIdx.x;
-    float* xr=x+size_t(row)*width;
-    const float* hr=h0+size_t(row)*width;
-    float dot=0.f,n0=0.f,nx=0.f;
-    for(int i=tid;i<width;i+=blockDim.x) {
-        const float a=hr[i], b=xr[i];
-        dot=fmaf(a,b,dot);
-        n0=fmaf(a,a,n0);
-        nx=fmaf(b,b,nx);
-    }
-    for(int off=16;off;off>>=1) {
-        dot+=__shfl_down_sync(0xffffffff,dot,off);
-        n0+=__shfl_down_sync(0xffffffff,n0,off);
-        nx+=__shfl_down_sync(0xffffffff,nx,off);
-    }
-    __shared__ float s_dot[8],s_n0[8],s_nx[8];
-    if((tid&31)==0) {
-        s_dot[tid>>5]=dot;
-        s_n0[tid>>5]=n0;
-        s_nx[tid>>5]=nx;
-    }
-    __syncthreads();
-    if(tid<8) {
-        float d=s_dot[tid], a0=s_n0[tid], ax=s_nx[tid];
-        for(int off=4;off;off>>=1) {
-            d+=__shfl_down_sync(0xff,d,off);
-            a0+=__shfl_down_sync(0xff,a0,off);
-            ax+=__shfl_down_sync(0xff,ax,off);
-        }
-        if(tid==0) {
-            const float cos_sim=d*rsqrtf(a0*ax+1e-12f);
-            const float c_pos=fmaxf(0.f,cos_sim);
-            const float beta=(1.f-eta)*powf(c_pos,power);
-            s_dot[0]=beta;
-            s_n0[0]=sqrtf(a0/(ax+1e-12f));
-        }
-    }
-    __syncthreads();
-    const float beta=s_dot[0];
-    const float scale_match=s_n0[0];
-    const float one_m_b=1.f-beta;
-    for(int i=tid;i<width;i+=blockDim.x) {
-        xr[i]=fmaf(one_m_b,hr[i],beta*(xr[i]*scale_match));
-    }
-}
-__global__ void loop_rel_diff_kernel(const float* x,const float* prev,const float* h0,int n,float* d_out) {
-    const int tid=threadIdx.x;
-    float d2=0.f, n0=0.f;
-    for(int i=tid;i<n;i+=blockDim.x) {
-        const float diff=x[i]-prev[i];
-        const float h=h0[i];
-        d2=fmaf(diff,diff,d2);
-        n0=fmaf(h,h,n0);
-    }
-    for(int off=16;off;off>>=1) {
-        d2+=__shfl_down_sync(0xffffffff,d2,off);
-        n0+=__shfl_down_sync(0xffffffff,n0,off);
-    }
-    __shared__ float s_d2[8], s_n0[8];
-    if((tid&31)==0) { s_d2[tid>>5]=d2; s_n0[tid>>5]=n0; }
-    __syncthreads();
-    if(tid<8) {
-        float a=s_d2[tid], b=s_n0[tid];
-        for(int off=4;off;off>>=1) {
-            a+=__shfl_down_sync(0xff,a,off);
-            b+=__shfl_down_sync(0xff,b,off);
-        }
-        if(tid==0) *d_out=sqrtf(a/(b+1e-12f));
-    }
-}
 __global__ void loop_rms_blend_kernel(float* x,const float* anchor,int width,float alpha) {
     const int row=blockIdx.x;
     const int tid=threadIdx.x;
@@ -288,30 +204,98 @@ __global__ void loop_cd_rms_kernel(float* x,const float* ref,int width,float ome
         xr[i]=cd*scale;
     }
 }
-__global__ void logit_top2_margin_kernel(const float* logits,int vocab,float* d_margin) {
+__global__ void loop_ws_proj_a_kernel(const float* x,const float* anchor,const float* w_a,
+                                      float* h_rank,int width,int rank) {
+    // One block per (row, r_idx): computes dot(w_a[r, 0:width], rms(x)) + dot(w_a[r, width:2*width], rms(anchor))
+    const int row=blockIdx.y;
+    const int r=blockIdx.x;
     const int tid=threadIdx.x;
-    float m1=-INFINITY, m2=-INFINITY;
-    for(int i=tid;i<vocab;i+=blockDim.x) {
-        const float v=logits[i];
-        if(v>m1) { m2=m1; m1=v; }
-        else if(v>m2) { m2=v; }
+    const float* xr=x+size_t(row)*width;
+    const float* ar=anchor+size_t(row)*width;
+    const float* war=w_a+size_t(r)*(2*width);
+    float nx=0.f, na=0.f;
+    for(int i=tid;i<width;i+=blockDim.x) { nx=fmaf(xr[i],xr[i],nx); na=fmaf(ar[i],ar[i],na); }
+    for(int off=16;off;off>>=1) {
+        nx+=__shfl_down_sync(0xffffffff,nx,off);
+        na+=__shfl_down_sync(0xffffffff,na,off);
     }
-    __shared__ float s1[256], s2[256];
-    s1[tid]=m1; s2[tid]=m2;
+    __shared__ float snx[8], sna[8];
+    if((tid&31)==0) { snx[tid>>5]=nx; sna[tid>>5]=na; }
     __syncthreads();
-    for(int s=128;s>0;s>>=1) {
-        if(tid<s) {
-            const float a1=s1[tid], a2=s2[tid], b1=s1[tid+s], b2=s2[tid+s];
-            if(b1>a1) {
-                s1[tid]=b1;
-                s2[tid]=fmaxf(a1,b2);
-            } else {
-                s2[tid]=fmaxf(a2,b1);
-            }
+    if(tid<8) {
+        float vx=snx[tid], va=sna[tid];
+        for(int off=4;off;off>>=1) { vx+=__shfl_down_sync(0xff,vx,off); va+=__shfl_down_sync(0xff,va,off); }
+        if(tid==0) {
+            snx[0]=rsqrtf(vx/float(width)+1e-6f);
+            sna[0]=rsqrtf(va/float(width)+1e-6f);
         }
-        __syncthreads();
     }
-    if(tid==0) *d_margin=s1[0]-s2[0];
+    __syncthreads();
+    const float inv_x=snx[0], inv_a=sna[0];
+    float acc=0.f;
+    for(int i=tid;i<width;i+=blockDim.x) {
+        acc=fmaf(war[i],xr[i]*inv_x,acc);
+        acc=fmaf(war[width+i],ar[i]*inv_a,acc);
+    }
+    for(int off=16;off;off>>=1) acc+=__shfl_down_sync(0xffffffff,acc,off);
+    if((tid&31)==0) snx[tid>>5]=acc;
+    __syncthreads();
+    if(tid<8) {
+        float v=snx[tid];
+        for(int off=4;off;off>>=1) v+=__shfl_down_sync(0xff,v,off);
+        if(tid==0) h_rank[size_t(row)*rank+r]=v;
+    }
+}
+__global__ void loop_ws_apply_b_kernel(float* x,const float* anchor,const float* w_b,
+                                       const float* h_rank,const float* g_state,const float* g_mix,
+                                       int width,int rank) {
+    // One block per row: x_new = rms_match(anchor + tanh(g_state)*(x_rms_to_a - anchor) + tanh(g_mix)*(w_b @ h_rank), anchor)
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    float* xr=x+size_t(row)*width;
+    const float* ar=anchor+size_t(row)*width;
+    const float* hr=h_rank+size_t(row)*rank;
+    float nx=0.f, na=0.f;
+    for(int i=tid;i<width;i+=blockDim.x) { nx=fmaf(xr[i],xr[i],nx); na=fmaf(ar[i],ar[i],na); }
+    for(int off=16;off;off>>=1) {
+        nx+=__shfl_down_sync(0xffffffff,nx,off);
+        na+=__shfl_down_sync(0xffffffff,na,off);
+    }
+    __shared__ float s1[8], s2[8];
+    if((tid&31)==0) { s1[tid>>5]=nx; s2[tid>>5]=na; }
+    __syncthreads();
+    if(tid<8) {
+        float vx=s1[tid], va=s2[tid];
+        for(int off=4;off;off>>=1) { vx+=__shfl_down_sync(0xff,vx,off); va+=__shfl_down_sync(0xff,va,off); }
+        if(tid==0) {
+            s1[0]=sqrtf((va+1e-12f)/(vx+1e-12f));
+            s2[0]=va;
+        }
+    }
+    __syncthreads();
+    const float x2a=s1[0];
+    const float na_tot=s2[0];
+    float nz=0.f;
+    for(int i=tid;i<width;i+=blockDim.x) {
+        float mix=0.f;
+        const float* wbr=w_b+size_t(i)*rank;
+        for(int r=0;r<rank;++r) mix=fmaf(wbr[r],hr[r],mix);
+        const float a=ar[i];
+        const float z=a + tanhf(g_state[i])*(xr[i]*x2a - a) + tanhf(g_mix[i])*mix;
+        xr[i]=z;
+        nz=fmaf(z,z,nz);
+    }
+    for(int off=16;off;off>>=1) nz+=__shfl_down_sync(0xffffffff,nz,off);
+    if((tid&31)==0) s1[tid>>5]=nz;
+    __syncthreads();
+    if(tid<8) {
+        float vz=s1[tid];
+        for(int off=4;off;off>>=1) vz+=__shfl_down_sync(0xff,vz,off);
+        if(tid==0) s1[0]=sqrtf((na_tot+1e-12f)/(vz+1e-12f));
+    }
+    __syncthreads();
+    const float zscale=s1[0];
+    for(int i=tid;i<width;i+=blockDim.x) xr[i]*=zscale;
 }
 __global__ void rms_add_rms_kernel(float* __restrict__ x,float* __restrict__ y,
                                    const float* __restrict__ w_post,const float* __restrict__ w_next,
@@ -491,24 +475,6 @@ void gpu_sample_prefilter(const float* logits,int vocab,float temperature,
     const auto rc=cudaStreamSynchronize(s);
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }
-void loop_ma_interp(float* x,const float* h0,int n,float eta,void* stream) {
-    if(!x || !h0 || !stream || n<1) throw std::invalid_argument("Gemma4: invalid loop_ma_interp");
-    loop_ma_interp_kernel<<<(n+255)/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,h0,n,eta);
-    const auto rc=cudaGetLastError();
-    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
-}
-void loop_uniform_step(float* x,float* acc,int n,float inv_count,void* stream) {
-    if(!x || !acc || !stream || n<1) throw std::invalid_argument("Gemma4: invalid loop_uniform_step");
-    loop_uniform_step_kernel<<<(n+255)/256,256,0,static_cast<cudaStream_t>(stream)>>>(x,acc,n,inv_count);
-    const auto rc=cudaGetLastError();
-    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
-}
-void loop_cosnorm_interp(float* x,const float* h0,int rows,int width,float eta,float power,void* stream) {
-    if(!x || !h0 || !stream || rows<1 || width<1) throw std::invalid_argument("Gemma4: invalid loop_cosnorm_interp");
-    loop_cosnorm_interp_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,h0,width,eta,power);
-    const auto rc=cudaGetLastError();
-    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
-}
 void loop_rms_blend(float* x,const float* anchor,int rows,int width,float alpha,void* stream) {
     if(!x || !anchor || !stream || rows<1 || width<1) throw std::invalid_argument("Gemma4: invalid loop_rms_blend");
     loop_rms_blend_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,anchor,width,alpha);
@@ -521,15 +487,15 @@ void loop_cd_rms(float* x,const float* ref,int rows,int width,float omega,void* 
     const auto rc=cudaGetLastError();
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }
-void loop_rel_diff(const float* x,const float* prev,const float* h0,int n,float* d_out,void* stream) {
-    if(!x || !prev || !h0 || !d_out || !stream || n<1) throw std::invalid_argument("Gemma4: invalid loop_rel_diff");
-    loop_rel_diff_kernel<<<1,256,0,static_cast<cudaStream_t>(stream)>>>(x,prev,h0,n,d_out);
-    const auto rc=cudaGetLastError();
-    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
-}
-void logit_top2_margin(const float* logits,int vocab,float* d_margin,void* stream) {
-    if(!logits || !d_margin || !stream || vocab<2) throw std::invalid_argument("Gemma4: invalid logit_top2_margin");
-    logit_top2_margin_kernel<<<1,256,0,static_cast<cudaStream_t>(stream)>>>(logits,vocab,d_margin);
+void loop_workspace_entry(float* x,const float* anchor,const float* w_a,const float* w_b,
+                          const float* g_state,const float* g_mix,int rows,int width,int rank,
+                          float* scratch,void* stream) {
+    if(!x || !anchor || !w_a || !w_b || !g_state || !g_mix || !scratch || !stream || rows<1 || width<1 || rank<1)
+        throw std::invalid_argument("Gemma4: invalid loop_workspace_entry");
+    auto s=static_cast<cudaStream_t>(stream);
+    dim3 grid_a(rank, rows);
+    loop_ws_proj_a_kernel<<<grid_a,256,0,s>>>(x,anchor,w_a,scratch,width,rank);
+    loop_ws_apply_b_kernel<<<rows,256,0,s>>>(x,anchor,w_b,scratch,g_state,g_mix,width,rank);
     const auto rc=cudaGetLastError();
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }

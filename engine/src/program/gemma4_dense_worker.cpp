@@ -197,11 +197,18 @@ int main(int argc,char** argv) {
                     continue;
                 }
                 if(op=="SET_LOOP") {
-                    int R=0, ls=0, le=0, mode=0, dec_only=1;
-                    float eta=0.65f, alpha=0.35f, omega=0.15f, margin=0.f;
-                    if(!(in>>R>>ls>>le>>mode>>eta>>alpha>>omega>>margin>>dec_only) || in>>extra)
-                        throw std::invalid_argument("SET_LOOP R start end mode eta alpha omega margin decode_only");
-                    engine.set_loop(R,ls,le,mode,eta,alpha,omega,margin,dec_only!=0);
+                    int R=0, ls=12, le=18, dec_only=1;
+                    float alpha=0.35f, omega=0.15f;
+                    if(!(in>>R>>ls>>le>>alpha>>omega>>dec_only) || in>>extra)
+                        throw std::invalid_argument("SET_LOOP R start end alpha omega decode_only");
+                    engine.set_loop(R,ls,le,alpha,omega,dec_only!=0);
+                    std::cout<<"OK\n"<<std::flush;
+                    continue;
+                }
+                if(op=="LOAD_LOOP_ADAPTER") {
+                    if(!(in>>x) || in>>extra)
+                        throw std::invalid_argument("LOAD_LOOP_ADAPTER path|none");
+                    engine.load_loop_adapter(x);
                     std::cout<<"OK\n"<<std::flush;
                     continue;
                 }

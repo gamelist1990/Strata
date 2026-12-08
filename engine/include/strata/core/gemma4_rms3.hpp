@@ -15,13 +15,9 @@ struct SampleMeta { int nonfinite; int count; float max_val; double total_sum; }
 void gpu_sample_prefilter(const float* logits,int vocab,float temperature,
                           SampleMeta* d_meta,SampleCand* d_cands,int max_cands,
                           SampleMeta* h_meta,SampleCand* h_cands,void* stream);
-void loop_ma_interp(float* x,const float* h0,int n,float eta,void* stream);
-void loop_uniform_step(float* x,float* acc,int n,float inv_count,void* stream);
-void loop_cosnorm_interp(float* x,const float* h0,int rows,int width,float eta,float power,void* stream);
 void loop_rms_blend(float* x,const float* anchor,int rows,int width,float alpha,void* stream);
 void loop_cd_rms(float* x,const float* ref,int rows,int width,float omega,void* stream);
-void loop_rel_diff(const float* x,const float* prev,const float* h0,int n,float* d_out,void* stream);
-void logit_top2_margin(const float* logits,int vocab,float* d_margin,void* stream);
+void loop_workspace_entry(float* x,const float* anchor,const float* w_a,const float* w_b,const float* g_state,const float* g_mix,int rows,int width,int rank,float* scratch,void* stream);
 void rms_add_rms(float* x,float* y,const float* w_post,const float* w_next,int width,int rows,float eps,void* stream);
 void rms_add(float* x,const float* y,const float* w_post,int width,int rows,float eps,void* stream);
 void rms_add_scale(float* x,const float* y,const float* w_post,float scale_val,int width,int rows,float eps,void* stream);

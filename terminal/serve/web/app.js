@@ -2036,11 +2036,9 @@ $("img-form").onsubmit = async (ev) => {
 
 // --- Eval (50-question benchmark + Loop Transformer live control) ---
 const LOOP_PRESETS = {
-  baseline:   { R: 0, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 0.0, decode_only: true },
-  opt_r2:     { R: 2, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 0.0, decode_only: true },
-  opt_r3:     { R: 3, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 0.0, decode_only: true },
-  opt_margin: { R: 2, start: 12, end: 18, mode: "anchor_loopcd", eta: 0.65, alpha: 0.35, omega: 0.15, margin: 2.0, decode_only: true },
-  rough_r2:   { R: 2, start: 12, end: 18, mode: "uniform",       eta: 0.50, alpha: 0.35, omega: 0.00, margin: 0.0, decode_only: false },
+  baseline: { R: 0, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
+  loop_t2:  { R: 1, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
+  loop_t3:  { R: 2, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
 };
 let evalQuestions = [];
 let evalPollTimer = null;
@@ -2086,7 +2084,7 @@ async function pollEvalStatus() {
     lastEvalStatus = st;
     const lc = st.loop_cfg;
     $("eval-loop-badge").textContent = lc
-      ? (lc.R > 0 ? `Loop ON: R=${lc.R} L${lc.start}-${lc.end} (${lc.mode}, ω=${lc.omega})` : "Loop OFF (Baseline R=0)")
+      ? (lc.R > 0 ? `Loop ON: T=${lc.R + 1} L${lc.start}-${lc.end} (ω=${lc.omega}${lc.adapter ? ", .gloop" : ""})` : "Loop OFF (Baseline T=1)")
       : "Loop: N/A";
     $("eval-run-btn").disabled = !!st.running;
     $("eval-stop-btn").hidden = !st.running;
@@ -2115,7 +2113,7 @@ function renderEvalHistory(hist) {
     const tr = document.createElement("tr");
     const catMap = Object.fromEntries((h.categories || []).map(c => [c.id, `${c.score}/${c.max_score}`]));
     const lc = h.loop_cfg;
-    const lcTxt = lc ? (lc.R > 0 ? `R=${lc.R} ${lc.mode}` : "Baseline") : "–";
+    const lcTxt = lc ? (lc.R > 0 ? `T=${lc.R + 1} L${lc.start}-${lc.end}` : "Baseline") : "–";
     const cells = [
       h.label, lcTxt, `${h.total_score}/${h.max_score} (${h.pct}%)`,
       catMap.math || "–", catMap.knowledge || "–", catMap.agent || "–",

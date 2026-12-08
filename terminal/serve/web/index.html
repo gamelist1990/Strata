@@ -238,11 +238,9 @@
         <div class="eval-controls">
           <label class="eval-field">Loop プリセット
             <select id="eval-loop-preset">
-              <option value="baseline">Baseline (R=0 / 通常)</option>
-              <option value="opt_r2">Optimized LoopCD (R=2, L12-18, Anchor+RMS)</option>
-              <option value="opt_r3">Optimized LoopCD (R=3, L12-18, Anchor+RMS)</option>
-              <option value="opt_margin">Adaptive Margin LoopCD (R=2, margin=2.0)</option>
-              <option value="rough_r2">Rough Uniform (R=2, L12-18, 旧実装)</option>
+              <option value="baseline">Baseline (OFF / T=1)</option>
+              <option value="loop_t2">Looped T=2 + LoopCD (L12-18)</option>
+              <option value="loop_t3">Looped T=3 + LoopCD (L12-18)</option>
             </select>
           </label>
           <button class="st-btn" id="eval-apply-loop" type="button">Loop設定を即時適用</button>

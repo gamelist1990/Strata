@@ -207,12 +207,10 @@ class GemmaTextEngine:
             "R": int(_env_map.get("GEMMA_LOOP_R", "0") or 0),
             "start": int(_env_map.get("GEMMA_LOOP_START", "12") or 12),
             "end": int(_env_map.get("GEMMA_LOOP_END", "18") or 18),
-            "mode": str(_env_map.get("GEMMA_LOOP_MODE", "anchor_loopcd") or "anchor_loopcd"),
-            "eta": float(_env_map.get("GEMMA_LOOP_ETA", "0.65") or 0.65),
             "alpha": float(_env_map.get("GEMMA_LOOP_ALPHA", "0.35") or 0.35),
             "omega": float(_env_map.get("GEMMA_LOOP_OMEGA", "0.15") or 0.15),
-            "margin": float(_env_map.get("GEMMA_LOOP_MARGIN", "0.0") or 0.0),
             "decode_only": str(_env_map.get("GEMMA_LOOP_DECODE_ONLY", "1") or "1") != "0",
+            "adapter": str(_env_map.get("GEMMA_LOOP_ADAPTER", "") or ""),
         }
         self._pending_loop = None
         self._thread = None
@@ -356,28 +354,23 @@ class GemmaTextEngine:
         return dict(self._loop_cfg)
 
     def set_loop(self, cfg: dict) -> dict:
-        mode_map = {"uniform": 0, "ma": 1, "cosnorm": 2, "anchor_loopcd": 3}
         R = int(cfg.get("R", 0))
         start = int(cfg.get("start", 12))
         end = int(cfg.get("end", 18))
-        mode_raw = cfg.get("mode", "anchor_loopcd")
-        if isinstance(mode_raw, int):
-            mode_i = mode_raw
-            mode_name = {0: "uniform", 1: "ma", 2: "cosnorm", 3: "anchor_loopcd"}.get(mode_i, "anchor_loopcd")
-        else:
-            mode_name = str(mode_raw)
-            mode_i = mode_map.get(mode_name, 3)
-        eta = float(cfg.get("eta", 0.65))
         alpha = float(cfg.get("alpha", 0.35))
         omega = float(cfg.get("omega", 0.15))
-        margin = float(cfg.get("margin", 0.0))
         decode_only = bool(cfg.get("decode_only", True))
+        adapter = str(cfg.get("adapter", self._loop_cfg.get("adapter", "")) or "")
         norm_cfg = {
-            "R": R, "start": start, "end": end, "mode": mode_name,
-            "eta": eta, "alpha": alpha, "omega": omega, "margin": margin,
-            "decode_only": decode_only,
+            "R": R, "start": start, "end": end,
+            "alpha": alpha, "omega": omega, "decode_only": decode_only,
+            "adapter": adapter,
         }
-        cmd = f"SET_LOOP {R} {start} {end} {mode_i} {eta:.4f} {alpha:.4f} {omega:.4f} {margin:.4f} {1 if decode_only else 0}"
+        cmds = []
+        if "adapter" in cfg:
+            cmds.append(f"LOAD_LOOP_ADAPTER {adapter if adapter else 'none'}")
+        cmds.append(f"SET_LOOP {R} {start} {end} {alpha:.4f} {omega:.4f} {1 if decode_only else 0}")
+        cmd = "\n".join(cmds)
         ev = threading.Event()
         err_box = []
         with self._cv:
@@ -804,7 +797,8 @@ class GemmaTextEngine:
             if pending_loop is not None:
                 cmd_str, cfg_obj, ev, err_box = pending_loop
                 try:
-                    self._rpc(cmd_str)
+                    for single_cmd in cmd_str.splitlines():
+                        self._rpc(single_cmd)
                     self._loop_cfg = cfg_obj
                 except Exception as exc:
                     err_box.append(exc)
