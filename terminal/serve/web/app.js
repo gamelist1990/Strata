@@ -84,7 +84,7 @@ function showTab(name) {
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
   if (tab === "chat") $("input").focus();
   if (tab === "monitor") loadMcp();
-  if (tab === "about") loadConfig();
+  if (tab === "about") { loadMainModels(); loadConfig(); }
   if (tab === "eval") initEvalTab();
   if (lastMetrics) render(lastMetrics);
 }
@@ -104,8 +104,8 @@ function saveApiKey(notify = false) {
   apiKey = $("api-key").value.trim();                // usable even when browser storage is blocked or full
   const saved = store.set("apikey", apiKey);
   if (notify) {
-    if (saved) toast("success", "API key saved", "Kept in this browser only.");
-    else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
+    if (saved) toast("success", tr("apiKey.saved", "API key saved"), tr("apiKey.savedNote", "Kept in this browser only."));
+    else toast("warn", tr("apiKey.sessionOnly", "API key used for this page only"), tr("apiKey.sessionNote", "Browser storage is unavailable. Enter it again after reloading."));
   }
 }
 $("api-key").oninput = () => saveApiKey();
@@ -160,17 +160,17 @@ async function loadHealth() {
 
 // ------------------------------------------------------------------ Monitor
 const METRICS = [
-  {key: "model", label: "Model", icon: "info", unit: ""},
-  {key: "speed", label: "Speed", icon: "gauge", unit: "t/s", series: "tok_s"},
+  {key: "model", label: tr("metric.model", "Model"), icon: "info", unit: ""},
+  {key: "speed", label: tr("metric.speed", "Speed"), icon: "gauge", unit: "t/s", series: "tok_s"},
   // #5484: what the load is (NVML, amdgpu and the Mac report time busy, not compute in use)
-  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100,
-   hint: "Share of the time the GPU had work to do. It does not say how much of its compute is in use."},
+  {key: "gpu", label: tr("metric.gpu", "GPU load"), icon: "gpu", unit: "%", series: "gpu_util", max: 100,
+   hint: tr("metric.gpuHint", "Share of the time the GPU had work to do. It does not say how much of its compute is in use.")},
   {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
-  {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
-  {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
+  {key: "temp", label: tr("metric.temp", "GPU temp"), icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
+  {key: "power", label: tr("metric.power", "Power"), icon: "bolt", unit: "W", series: "gpu_power"},
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
-  {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "disk", label: tr("metric.disk", "Disk read"), icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
@@ -265,6 +265,7 @@ window.addEventListener("resize", fitHeader);
 // Metrics stay "unloaded" until the engine is READY, so a turn or an image job on this page has to paint Loading itself.
 // modelOp covers the button's own POST, which returns before the next poll can agree.
 let modelOp = null;
+let kvResetting = false;
 let imageBusy = false;
 function pageBusy() { return busy != null || imageBusy; }
 // "generating an image" is the job a refresh can see. imageBusy is this page's POST before that phase is published. A chat
@@ -280,9 +281,19 @@ function turnBlocksUnload(live) {
   const state = (live && live.state) || "";
   return pageBusy() || state === "reading" || state === "generating" || (live && live.queued > 0);
 }
+function updateKvResetButton(live) {
+  const btn = $("kv-reset-btn");
+  if (!btn) return;
+  const state = (live && live.state) || "";
+  const busyNow = state === "reading" || state === "generating" || (live && live.queued > 0) || pageBusy();
+  btn.textContent = kvResetting ? "Resetting…" : "KV Reset";
+  btn.disabled = kvResetting || !!modelOp || !state || state === "unloaded" || busyNow;
+  btn.title = busyNow ? "推論完了後にKVキャッシュをリセットできます" : "KVキャッシュ（VRAM / RAM / ディスク）を手動リセット";
+}
 function setModelButton(text, title, disabled) {
   const btn = $("unload-btn");
   btn.textContent = text; btn.title = title; btn.disabled = disabled;
+  updateKvResetButton((lastMetrics && lastMetrics.live) || {});
   fitHeader();
 }
 function modelButton(live) {
@@ -301,6 +312,37 @@ function modelButton(live) {
   if (!state) return setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
+}
+if ($("kv-reset-btn")) {
+  $("kv-reset-btn").onclick = async () => {
+    if (kvResetting || modelOp) return;
+    const live = (lastMetrics && lastMetrics.live) || {};
+    if (turnBlocksUnload(live)) {
+      toast("warn", "推論中です", "推論が完了してからKVキャッシュをリセットしてください。");
+      return;
+    }
+    kvResetting = true;
+    updateKvResetButton(live);
+    try {
+      const r = await fetch("/api/cache/reset", {method: "POST", headers: headers(true), body: "{}"});
+      let body = {};
+      try { body = await r.json(); } catch (e) {}
+      if (r.ok && body.ok) {
+        const c = body.cleared || {};
+        const detail = `VRAM: ${c.vram_entries ?? 0}件 (${c.vram_mib ?? 0} MiB)` +
+          ((c.ram_entries || c.disk_files) ? ` / RAM: ${c.ram_entries ?? 0}件 / Disk: ${c.disk_files ?? 0}件` : "");
+        toast("success", "KVキャッシュをリセットしました", detail);
+      } else {
+        const msg = body.error || `HTTP ${r.status}`;
+        toast(r.status === 409 ? "warn" : "error", "KVキャッシュリセット失敗", msg);
+      }
+    } catch (e) {
+      toast("error", "KVキャッシュリセット失敗", String(e));
+    } finally {
+      kvResetting = false;
+      updateKvResetButton((lastMetrics && lastMetrics.live) || {});
+    }
+  };
 }
 $("unload-btn").onclick = async () => {
   if (modelOp) return;
@@ -416,7 +458,7 @@ function render(m) {
 function since(t) {
   if (!t) return "";
   const s = Math.max(0, Date.now() / 1000 - t);
-  return s < 60 ? "just now" : s < 3600 ? `${fmt(s / 60)} min ago` : `${fmt(s / 3600, 1)} h ago`;
+  return s < 60 ? tr("time.justNow", "just now") : s < 3600 ? tr("time.minAgo", "{n} min ago", {n: fmt(s / 60)}) : tr("time.hoursAgo", "{n} h ago", {n: fmt(s / 3600, 1)});
 }
 function renderConvCache(c) {
   $("cc-card").hidden = !c;
@@ -430,28 +472,27 @@ function renderConvCache(c) {
     $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
     $("cc-mem-bar").style.width = pct(c.bytes, budget);
   }
-  $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
-  const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
-  const event = c.last_event ? `${c.last_event === "parked" ? "Parked" : "Restored"} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}` : null;
+  $("cc-sum").textContent = c.requests ? tr("cc.sum", "{reused} of {total} requests reused part of their prompt", {reused: fmt(c.requests_reused), total: fmt(c.requests)}) : "";
+  const share = c.prompt_tokens ? tr("cc.share", " ({pct}% of all prompt tokens)", {pct: fmt((100 * c.reused_tokens) / c.prompt_tokens)}) : "";
+  const event = c.last_event ? tr("cc.event", "{action} {tokens} tokens, {when}", {action: c.last_event === "parked" ? tr("cc.parked", "Parked") : tr("cc.restored", "Restored"), tokens: fmt(c.last_tokens), when: since(c.last_at)}) : null;
   facts($("cc-facts"), [
-    ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
-    ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
-    ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
-    ["Last switch", c.enabled ? event : null],
+    [tr("cc.lastRequest", "Last request"), c.last_prompt != null ? tr("cc.lastRequestVal", "{reused} of {total} prompt tokens reused", {reused: fmt(c.last_reused || 0), total: fmt(c.last_prompt)}) : null],
+    [tr("cc.reusedSinceStart", "Reused since start"), c.requests ? `${tr("cc.tokens", "{n} tokens", {n: fmt(c.reused_tokens)})}${share}` : null],
+    [tr("cc.parkedRestored", "Parked / restored"), c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? tr("cc.evicted", " · {n} evicted", {n: fmt(c.evictions)}) : ""}` : null],
+    [tr("cc.lastSwitch", "Last switch"), c.enabled ? event : null],
   ]);
   $("cc-note").textContent = c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
-    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+    ? tr("cc.noteEnabled", "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full.")
+    : tr("cc.noteDisabled", "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).");
 }
 
 function renderTotals(t) {
   if (!t || !t.requests) return "";
   const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
   const read = t.prompt_tokens - t.reused;
-  const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s` : "";
-  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
-  return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
-         `${fmt(t.output_tokens)} written${oSpeed}`;
+  const pSpeed = t.prompt_ms > 0 && read > 0 ? tr("totals.atSpeed", " at {speed} tok/s", {speed: fmt(read / (t.prompt_ms / 1000))}) : "";
+  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? tr("totals.atSpeed", " at {speed} tok/s", {speed: fmt(t.output_tokens / (t.decode_ms / 1000), 1)}) : "";
+  return tr("totals.summary", "Since {since}: {requests} requests · {read} prompt tokens read{pSpeed} ({reused} reused) · {written} written{oSpeed}", {since, requests: fmt(t.requests), read: fmt(read), pSpeed, reused: fmt(t.reused), written: fmt(t.output_tokens), oSpeed});
 }
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
    from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
@@ -496,8 +537,8 @@ function fillSpeedRange() {
   const range = speedRange([...speedWin.values()]);
   for (const [id, key, d] of [["sr-speed", "decode", 1], ["sr-prefill", "prefill", 0]]) {
     const r = range[key], el = $(id);
-    el.textContent = r ? `min ${fmt(r.min, d)} · max ${fmt(r.max, d)}` : "";
-    el.title = r ? `The slowest and the fastest of the last ${fmt(r.n)} requests. The server keeps up to 500.` : "";
+    el.textContent = r ? tr("speed.range", "min {min} · max {max}", {min: fmt(r.min, d), max: fmt(r.max, d)}) : "";
+    el.title = r ? tr("speed.rangeTip", "The slowest and the fastest of the last {n} requests. The server keeps up to 500.", {n: fmt(r.n)}) : "";
   }
 }
 // Power and temperature averages (#4968): a sample is taken at each poll while the server is working (queued, reading or generating;
@@ -533,16 +574,16 @@ function sampleHw(hw, working, key) {
   const avg = hwAverages(hwWin), span = spanText(avg.seconds);
   const pe = $("sr-power");
   if (pe) {
-    pe.textContent = avg.power != null ? `avg ${fmt(avg.power)} W` : "";
-    pe.title = avg.power != null ? `Average power while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
+    pe.textContent = avg.power != null ? tr("hw.avgPower", "avg {w} W", {w: fmt(avg.power)}) : "";
+    pe.title = avg.power != null ? tr("hw.avgPowerTip", "Average power while the server was working, over the {span} this page has watched. Idle time is left out.", {span}) : "";
   }
   const te = $("sr-temp");
   if (te) {
     const any = avg.temps.some((x) => x != null);
-    te.textContent = any ? `avg ${avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}` : "";
+    te.textContent = any ? tr("hw.avgTemp", "avg {temps}", {temps: avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}) : "";
     const names = hwWin.length ? hwWin[hwWin.length - 1].names : [];
     const detail = avg.temps.map((x, i) => (x == null || !names[i] ? null : `${names[i]}: ${fmt(x)} °C`)).filter(Boolean).join(" · ");
-    te.title = any ? `${detail ? detail + "\n" : ""}Average temperature of each card while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
+    te.title = any ? `${detail ? detail + "\n" : ""}${tr("hw.avgTempTip", "Average temperature of each card while the server was working, over the {span} this page has watched. Idle time is left out.", {span})}` : "";
   }
 }
 
@@ -599,40 +640,40 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     b.classList.toggle("on", lit);
   }
   const prog = $("state-progress");
-  let label = "Waiting for a request", detail = "", pct = 0;
+  let label = tr("engine.waiting", "Waiting for a request"), detail = "", pct = 0;
   if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
-    label = "Loading";
+    label = tr("engine.loading", "Loading");
     delete prog.dataset.tone;
-    detail = "The model is loading.";
+    detail = tr("engine.loadingDetail", "The model is loading.");
   } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
-    label = live.state === "unloaded" ? "Loading" : "Generating image";
+    label = live.state === "unloaded" ? tr("engine.loading", "Loading") : tr("engine.generatingImage", "Generating image");
     delete prog.dataset.tone;
-    detail = live.state === "unloaded" ? "The model is loading." : "An image is generating. It finishes on its own.";
+    detail = live.state === "unloaded" ? tr("engine.loadingDetail", "The model is loading.") : tr("engine.generatingImageDetail", "An image is generating. It finishes on its own.");
   } else if (modelOp === "unload") {
-    label = "Unloading";
+    label = tr("engine.unloading", "Unloading");
     delete prog.dataset.tone;
-    detail = "Freeing the GPU.";
+    detail = tr("engine.unloadingDetail", "Freeing the GPU.");
   } else if (live.state === "reading") {
-    label = "Reading prompt";
+    label = tr("engine.readingPrompt", "Reading prompt");
     prog.dataset.tone = "info";
     if (live.prompt_total) {
       pct = (100 * live.prompt_read) / live.prompt_total;
-      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
+      detail = tr("engine.tokensPct", "{read} / {total} tokens · {pct}%", {read: fmt(live.prompt_read), total: fmt(live.prompt_total), pct: fmt(pct)});
     } else {
-      detail = `${fmt(live.prompt_tokens)} tokens`;
+      detail = tr("cc.tokens", "{n} tokens", {n: fmt(live.prompt_tokens)});
     }
   } else if (live.state === "generating") {
-    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
+    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : tr("idx.generating", "Generating");
     delete prog.dataset.tone;
     pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
-    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
+    detail = tr("engine.genDetail", "{n} tokens · {speed} tok/s", {n: fmt(live.generated), speed: fmt(live.tok_s, 1)});
   } else if (live.state === "unloaded") {
-    label = "Unloaded";
+    label = tr("idx.unloaded", "Unloaded");
     delete prog.dataset.tone;
-    detail = "Load brings it back. A message does too.";
+    detail = tr("engine.unloadedDetail", "Load brings it back. A message does too.");
   } else if (last) {
     delete prog.dataset.tone;
-    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
+    detail = tr("engine.lastDetail", "last: {n} tokens{speed}", {n: fmt(last.output_tokens), speed: last.decode_tok_s ? tr("totals.atSpeed", " at {speed} tok/s", {speed: fmt(last.decode_tok_s, 1)}) : ""});
   }
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
@@ -676,25 +717,28 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     const qNote = live.queued ? ` · ${fmt(live.queued)} queued` : "";
     const slotPct = native.slots_capacity ? (100 * native.active_slots / native.slots_capacity) : 0;
     kpis.append(mkKpi(
-      "Parallel Slots",
-      `${native.active_slots} / ${native.slots_capacity} active`,
+      tr("native.parallelSlots", "Parallel Slots"),
+      tr("native.slotsActive", "{active} / {cap} active", {active: native.active_slots, cap: native.slots_capacity}),
       `Native CUDA · paged FP16${qNote}`,
       slotPct,
       true
     ));
     kpis.append(mkKpi(
-      "Aggregate Speed",
-      `Decode ${rate(native.decode_aggregate_tok_s)}`,
-      `Prefill ${rate(native.prefill_aggregate_tok_s)} (2s window)`,
+      tr("native.aggregateSpeed", "Aggregate Speed"),
+      tr("native.decodeRate", "Decode {rate}", {rate: rate(native.decode_aggregate_tok_s)}),
+      tr("native.prefillRate", "Prefill {rate} (2s window)", {rate: rate(native.prefill_aggregate_tok_s)}),
       null,
       false
     ));
     const kvActivePct = native.kv_full_budget_bytes ? (100 * (native.kv_full_active_bytes || 0) / native.kv_full_budget_bytes) : 0;
+    const ramPart = native.prefix_ram_limit_bytes
+      ? ` · RAM ${gib(native.prefix_ram_bytes)} / ${gib(native.prefix_ram_limit_bytes)} (${native.prefix_ram_entries || 0})`
+      : "";
     const pfxSub = native.prefix_cache_limit_bytes
-      ? `Prefix ${mib(native.prefix_cache_bytes)} / ${mib(native.prefix_cache_limit_bytes)} (${native.prefix_cache_entries || 0}) · NVMe ${native.prefix_disk_files || 0} (${gib(native.prefix_disk_bytes)})`
-      : `Active ${mib(native.kv_full_active_bytes)} / ${mib(native.kv_full_budget_bytes)}`;
+      ? `VRAM ${mib(native.prefix_cache_bytes)} / ${mib(native.prefix_cache_limit_bytes)} (${native.prefix_cache_entries || 0})${ramPart} · NVMe ${native.prefix_disk_files || 0} (${gib(native.prefix_disk_bytes)})`
+      : tr("native.activeKv", "Active {used} / {budget}", {used: mib(native.kv_full_active_bytes), budget: mib(native.kv_full_budget_bytes)});
     kpis.append(mkKpi(
-      "KV & Prefix Cache",
+      tr("native.kvPrefixCache", "KV & Prefix Cache"),
       `${mib(native.kv_full_active_bytes)} / ${mib(native.kv_full_budget_bytes)}`,
       pfxSub,
       kvActivePct,
@@ -703,10 +747,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     const hitVal = tokHitPct == null ? "–" : `${fmt(tokHitPct, 1)}%`;
     const hitSub = totPrompt > 0
       ? `${fmt(totReused)} / ${fmt(totPrompt)} tok · ${fmt(reqReused)}/${fmt(reqTotal)} req` +
-        (lastHitPct != null ? ` · last ${fmt(lastHitPct, 0)}%` : "")
-      : "Waiting for requests";
+        (lastHitPct != null ? tr("native.lastHit", " · last {pct}%", {pct: fmt(lastHitPct, 0)}) : "")
+      : tr("native.waitingRequests", "Waiting for requests");
     kpis.append(mkKpi(
-      "KV Cache Hit Rate",
+      tr("native.kvHitRate", "KV Cache Hit Rate"),
       hitVal,
       hitSub,
       tokHitPct == null ? 0 : tokHitPct,
@@ -718,9 +762,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
       const card = mk("li", "nslot-card");
       card.dataset.state = slot.state || "idle";
       const head = mk("div", "nslot-head");
-      const title = mk("div", "nslot-title", `Slot ${slot.slot + 1}`);
+      const title = mk("div", "nslot-title", tr("native.slotN", "Slot {n}", {n: slot.slot + 1}));
       const pill = mk("span", `nslot-pill${slot.state === "reading" ? " nslot-pill--reading" : slot.state === "generating" ? " nslot-pill--generating" : ""}`,
-                      slot.state === "reading" ? "Reading" : slot.state === "generating" ? "Generating" : "Idle");
+                      slot.state === "reading" ? tr("idx.reading", "Reading") : slot.state === "generating" ? tr("idx.generating", "Generating") : tr("idx.idle", "Idle"));
       title.append(pill);
       if (slot.reused > 0 && slot.prompt_tokens > 0) {
         const hitP = Math.round(100 * slot.reused / slot.prompt_tokens);
@@ -746,7 +790,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
 
       const meta = mk("div", "nslot-meta");
       if (slot.state === "idle") {
-        meta.append(mk("span", null, "Ready for next request"));
+        meta.append(mk("span", null, tr("native.readyNext", "Ready for next request")));
       } else {
         const addM = (k, v) => {
           const sp = mk("span");
@@ -754,13 +798,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
           meta.append(sp);
         };
         if (slot.prompt_tokens != null) {
-          const reusedTxt = slot.reused ? ` (${fmt(slot.reused)} cached)` : "";
-          addM("Prompt", `${fmt(slot.prompt_read)} / ${fmt(slot.prompt_tokens)}${reusedTxt}`);
+          const reusedTxt = slot.reused ? tr("native.cachedN", " ({n} cached)", {n: fmt(slot.reused)}) : "";
+          addM(tr("idx.prompt", "Prompt"), `${fmt(slot.prompt_read)} / ${fmt(slot.prompt_tokens)}${reusedTxt}`);
         }
-        if (slot.prefill_tok_s != null) addM("Prefill", rate(slot.prefill_tok_s));
+        if (slot.prefill_tok_s != null) addM(tr("native.prefill", "Prefill"), rate(slot.prefill_tok_s));
         if (slot.state === "generating") {
-          addM("Gen", slot.max_tokens ? `${fmt(slot.generated)} / ${fmt(slot.max_tokens)}` : fmt(slot.generated));
-          if (slot.tok_s != null) addM("Decode", rate(slot.tok_s));
+          addM(tr("native.gen", "Gen"), slot.max_tokens ? `${fmt(slot.generated)} / ${fmt(slot.max_tokens)}` : fmt(slot.generated));
+          if (slot.tok_s != null) addM(tr("native.decode", "Decode"), rate(slot.tok_s));
         }
         if (slot.kv_tokens != null) addM("KV", `${fmt(slot.kv_tokens)} tok`);
       }
@@ -777,11 +821,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
   const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
+            live.state === "generating" ? tr("speed.decodeNow", "Decode now") : avgDecode != null ? tr("speed.decodeAvg", "Decode · run average") : last ? tr("speed.decodeLast", "Decode last request") : tr("native.decode", "Decode"));
   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
+            live.state === "reading" ? tr("speed.prefillNow", "Prefill now") : live.state === "generating" ? tr("speed.prefillThis", "Prefill this request") : avgPrefill != null ? tr("speed.prefillAvg", "Prefill · run average") : last ? tr("speed.prefillLast", "Prefill last request") : tr("native.prefill", "Prefill"));
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
   if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
@@ -824,23 +868,23 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
   const one = slow ? { gen: slow.gen, gen_max: slow.gen_max, width: slow.width, width_max: slow.width_max }
                    : { gen: hw.gpu_pcie_gen, gen_max: hw.gpu_pcie_gen_max, width: hw.gpu_pcie_width, width_max: hw.gpu_pcie_width_max };
   const gen = one.gen_max || one.gen;
-  const width = one.width ? `x${one.width}` + (one.width_max > one.width ? ` of x${one.width_max}` : "") : "";
+  const width = one.width ? `x${one.width}` + (one.width_max > one.width ? ` / x${one.width_max}` : "") : "";
   const rx = hw.gpu_pcie_rx_mb == null ? ""
            : `${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s`;
   setMetric("pcie", gen ? `Gen${gen}` : null, width,
-            multi ? `${per(link)}${rx ? ` · ${rx} total` : ""}`
-                  : rx === "" ? (unread(gen || null) ? "not available" : "") : `to GPU ${rx}` +
-                  (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""),
+            multi ? `${per(link)}${rx ? ` · ${rx} ${tr("pcie.total", "total")}` : ""}`
+                  : rx === "" ? (unread(gen || null) ? tr("pcie.unavailable", "not available") : "") : tr("pcie.toGpu", "to GPU {rx}", {rx}) +
+                  (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? tr("pcie.idleGen", " · idle Gen{gen}", {gen: hw.gpu_pcie_gen}) : ""),
             unread(gen || null) ? st.gpu_note : "");
   spark("sp-pcie", h.gpu_pcie_rx_mb);
-  setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
+  setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? tr("hw.cores", "{n} cores · ", {n: st.cores}) : ""}${tr("hw.threads", "{n} threads", {n: st.threads})}` : "");
   spark("sp-cpu", h.cpu, 100);
   if (hw.disk_read_mb == null) {
-    setMetric("disk", null, "", st.psutil ? "" : "needs psutil (setup installs it)");
+    setMetric("disk", null, "", st.psutil ? "" : tr("disk.needsPsutil", "needs psutil (setup installs it)"));
   } else {
     const big = hw.disk_read_mb >= 1000;
     setMetric("disk", big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
-              hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
+              hw.disk_write_mb == null ? "" : tr("disk.write", "write {rate} MB/s", {rate: fmt(hw.disk_write_mb, 1)}));
   }
   spark("sp-disk", h.disk_read_mb);
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
@@ -848,30 +892,30 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
 
   // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
   // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
-  $("ml-model").title = "Which model this server runs. Apps ask for it by this exact name.";
+  $("ml-model").title = tr("modelCard.modelTip", "Which model this server runs. Apps ask for it by this exact name.");
   $("mv-model").textContent = eng.model || "–";
   $("mv-model").title = eng.model || "";
-  $("ms-model").textContent = [eng.max_context ? `${ctxfmt(eng.max_context)} context` : null,
-                               eng.version ? `engine v${eng.version}` : null].filter(Boolean).join(" · ");
-  $("ms-model").title = "The context window this model runs with, and the engine's version.";
+  $("ms-model").textContent = [eng.max_context ? tr("modelCard.context", "{n} context", {n: ctxfmt(eng.max_context)}) : null,
+                               eng.version ? tr("modelCard.engineVer", "engine v{v}", {v: eng.version}) : null].filter(Boolean).join(" · ");
+  $("ms-model").title = tr("modelCard.subTip", "The context window this model runs with, and the engine's version.");
   const avg = [];
   if (totals && totals.requests) {
     const read = totals.prompt_tokens - totals.reused;
-    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
-              "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
-    avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
-              "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."]);
-    avg.push(["Per request", `${fmt(totals.prompt_tokens / totals.requests)} in · ${fmt(totals.output_tokens / totals.requests, 1)} out`,
-              "The average prompt and answer length of one request."]);
-    avg.push(["Prompt reused", totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
-              "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast."]);
+    avg.push([tr("modelCard.decodeAvg", "Decode avg"), totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
+              tr("modelCard.decodeAvgTip", "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted.")]);
+    avg.push([tr("modelCard.prefillAvg", "Prefill avg"), totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
+              tr("modelCard.prefillAvgTip", "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out.")]);
+    avg.push([tr("modelCard.perRequest", "Per request"), tr("modelCard.perRequestVal", "{in} in · {out} out", {in: fmt(totals.prompt_tokens / totals.requests), out: fmt(totals.output_tokens / totals.requests, 1)}),
+              tr("modelCard.perRequestTip", "The average prompt and answer length of one request.")]);
+    avg.push([tr("modelCard.promptReused", "Prompt reused"), totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
+              tr("modelCard.promptReusedTip", "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast.")]);
     const t0 = new Date(totals.since * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
-    avg.push(["Since", `${t0} · ${fmt(totals.requests)} requests`,
-              "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."]);
+    avg.push([tr("modelCard.since", "Since"), tr("modelCard.sinceVal", "{time} · {n} requests", {time: t0, n: fmt(totals.requests)}),
+              tr("modelCard.sinceTip", "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it.")]);
   }
   $("model-facts").innerHTML = avg.length
     ? avg.map(([k, v, tip]) => `<span class="mf-k" title="${esc(tip)}">${esc(k)}</span><span class="mf-v">${esc(v)}</span>`).join("")
-    : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
+    : `<span class="mf-k mf-k--wide">${esc(tr("modelCard.averagesStart", "Averages start with the first request."))}</span>`;
 
   // context fill (#4636): the running request in its parts, else the last one
   renderContext(live, eng, last, on);
@@ -891,11 +935,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
   const anyHit = requests.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
   if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">${esc(tr("idx.noRequests", "No requests yet"))}</td></tr>`;
   } else {
-    const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
-                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
-                   timeout: ["st-badge--queued", "Timeout"]};
+    const badge = {stop: ["", tr("req.done", "Done")], length: ["", tr("req.maxTokens", "Max tokens")], cancel: ["st-badge--queued", tr("req.stopped", "Stopped")],
+                   disconnect: ["st-badge--queued", tr("req.closed", "Closed")], error: ["st-badge--error", tr("idx.error", "Error")],
+                   timeout: ["st-badge--queued", tr("req.timeout", "Timeout")]};
     body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
@@ -914,14 +958,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
   all.hidden = kept <= 12;
-  all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
+  all.textContent = reqShowAll ? tr("req.showFewer", "Show fewer") : tr("req.showAllN", "Show all ({n})", {n: kept});
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
 }
 
 function facts(el, rows) {
   el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
-    `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="Copy">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
+    `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="${esc(tr("mon.copy", "Copy"))}">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
 // INFO cvec=project:4-44[:singleL] | add:A-B | 0
 function projectionText(c) {
@@ -935,27 +979,27 @@ function projectionText(c) {
 function renderAbout(eng, hw, st) {
   const kv = {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", fp16: "16-bit"}[eng.kv] || eng.kv;
   facts($("facts-engine"), [
-    ["Model", eng.model],
-    ["Engine", eng.version ? `v${eng.version}` : "built from source"],
-    ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
-    ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
-    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
+    [tr("metric.model", "Model"), eng.model],
+    [tr("about.engine", "Engine"), eng.version ? `v${eng.version}` : tr("about.builtFromSource", "built from source")],
+    [tr("about.context", "Context"), eng.max_context ? tr("cc.tokens", "{n} tokens", {n: fmt(eng.max_context)}) : null],
+    [tr("about.kvCache", "KV cache"), kv ? `${kv}${eng.kv_resident ? tr("about.kvStreamed", ", streamed: {n} positions per layer in VRAM, the rest in RAM", {n: fmt(eng.kv_resident)}) : tr("about.kvAllVram", ", all in VRAM")}` : null],
+    [tr("idx.expertsVram", "Experts in VRAM"), eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
     // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
-    ["Speculation", eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
-    ["Images", eng.images ? "on" : "off"],
-    ["Experimental speed projection", projectionText(eng.cvec)],
+    [tr("about.speculation", "Speculation"), eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? tr("about.specVal", "MTP drafts up to {n} tokens{lookup}", {n: Math.max(0, (eng.mtp_max || eng.spec) - 1), lookup: eng.lookup ? tr("about.promptLookupOn", ", prompt lookup on") : ""}) : null],
+    [tr("about.images", "Images"), eng.images ? tr("about.on", "on") : tr("about.off", "off")],
+    [tr("idx.esp", "Experimental speed projection"), projectionText(eng.cvec)],
   ]);
   facts($("facts-hw"), [
     // #5457: the server's reason for the readings it lacks is shown beside a named GPU too (a Mac always has a name)
-    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}${st.gpu_note ? ` · ${st.gpu_note}` : ""}` : (st.gpu_note || "not readable (NVML)")],
-    ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${st.threads} threads` : ""}` : null],
+    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}${st.gpu_note ? ` · ${st.gpu_note}` : ""}` : (st.gpu_note || tr("about.notReadableNvml", "not readable (NVML)"))],
+    ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${tr("hw.threads", "{n} threads", {n: st.threads})}` : ""}` : null],
     ["RAM", hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
   ]);
   const base = location.origin;
   facts($("facts-api"), [
-    ["OpenAI base URL", `${base}/v1`, true],
-    ["Anthropic base URL", base, true],
-    ["Model name", eng.model, true],
+    [tr("about.openaiUrl", "OpenAI base URL"), `${base}/v1`, true],
+    [tr("about.anthropicUrl", "Anthropic base URL"), base, true],
+    [tr("about.modelName", "Model name"), eng.model, true],
   ]);
 }
 document.addEventListener("click", (e) => {
@@ -978,21 +1022,22 @@ async function loadMcp() {
   clearTimeout(mcpRetry);                          // right after the start, servers may still be starting (npx downloads)
   if ((mcpInfo.servers || []).some((s) => s.status === "starting")) mcpRetry = setTimeout(loadMcp, 3000);
 }
-const MCP_STATE = {ready: ["st-badge--generating", "Connected"], starting: ["st-badge--reading", "Starting"],
-                   failed: ["st-badge--error", "Failed"], stopped: ["st-badge--queued", "Stopped"], idle: ["", "Waiting"]};
+const MCP_STATE = {ready: ["st-badge--generating", "mcp.connected", "Connected"], starting: ["st-badge--reading", "mcp.starting", "Starting"],
+                   failed: ["st-badge--error", "mcp.failed", "Failed"], stopped: ["st-badge--queued", "req.stopped", "Stopped"], idle: ["", "mcp.waiting", "Waiting"]};
 function renderMcp() {
   const servers = mcpInfo.servers || [];
   $("mcp-card").hidden = !servers.length;
   $("mcp-row").hidden = !servers.length;
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
-  $("mcp-sum").textContent = servers.length ? `${fmt(mcpInfo.tools)} tools · ${ready.length} of ${servers.length} servers connected` : "";
-  $("mcp-row-sub").textContent = mcpInfo.tools ? `${fmt(mcpInfo.tools)} tools from ${ready.map((s) => s.name).join(", ")}; the model calls them when it decides to`
-                                               : "no server is connected yet (see the Monitor)";
+  $("mcp-sum").textContent = servers.length ? tr("mcp.sum", "{tools} tools · {ready} of {total} servers connected", {tools: fmt(mcpInfo.tools), ready: ready.length, total: servers.length}) : "";
+  $("mcp-row-sub").textContent = mcpInfo.tools ? tr("mcp.toolsFrom", "{tools} tools from {names}; the model calls them when it decides to", {tools: fmt(mcpInfo.tools), names: ready.map((s) => s.name).join(", ")})
+                                               : tr("mcp.noneConnected", "no server is connected yet (see the Monitor)");
   $("mcp-list").innerHTML = servers.map((s) => {
-    const [cls, text] = MCP_STATE[s.status] || ["", s.status];
+    const stEntry = MCP_STATE[s.status];
+    const [cls, text] = stEntry ? [stEntry[0], tr(stEntry[1], stEntry[2])] : ["", s.status];
     const info = s.info && s.info.name ? ` · ${s.info.name}${s.info.version ? ` ${s.info.version}` : ""}` : "";
     return `<div class="mcp-server"><div class="mcp-server__head"><span class="st-badge ${cls}">${esc(text)}</span>` +
-      `<strong>${esc(s.name)}</strong><span class="muted small">${esc(s.transport)} · ${fmt(s.tools.length)} tools${esc(info)}</span></div>` +
+      `<strong>${esc(s.name)}</strong><span class="muted small">${esc(s.transport)} · ${esc(tr("mcp.toolsN", "{n} tools", {n: fmt(s.tools.length)}))}${esc(info)}</span></div>` +
       (s.error ? `<div class="msg-error">${esc(s.error)}</div>` : "") +
       (s.tools.length ? `<div class="mcp-server__tools">${s.tools.map((t) => `<span class="chip" title="${esc(t.description || "")}">${esc(t.tool)}</span>`).join("")}</div>` : "") +
       `</div>`;
@@ -1041,17 +1086,17 @@ $("cfg-save").addEventListener("click", async () => {
     const old = Array.isArray(k.value) ? k.value.join(", ") : k.value;
     if (JSON.stringify(v) !== JSON.stringify(old ?? null)) set[k.key] = v;
   });
-  if (!Object.keys(set).length) { $("cfg-msg").textContent = "Nothing changed."; return; }
+  if (!Object.keys(set).length) { $("cfg-msg").textContent = tr("cfg.nothingChanged", "Nothing changed."); return; }
   try {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set})});
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     $("cfg-msg").textContent = b.changed.length
-      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Start the model again to use it.` : "Nothing changed.";
+      ? tr("cfg.saved", "Saved ({changed}); the earlier file is {file}.bak. Start the model again to use it.", {changed: b.changed.join(", "), file: b.file}) : tr("cfg.nothingChanged", "Nothing changed.");
     loadConfig();
   } catch (e) {
     $("cfg-msg").textContent = "";
-    toast("error", "Not saved", String(e.message || e), 6000);
+    toast("error", tr("cfg.notSaved", "Not saved"), String(e.message || e), 6000);
   }
 });
 
@@ -1270,7 +1315,7 @@ function hydrateToolImages(root) {
       img.src = blob;
       const a = img.closest("figure").querySelector("[data-tool-download]");
       a.href = blob;
-    }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
+    }).catch(() => { img.alt = tr("chat.imageUnavailable", "Image unavailable; try refreshing"); });
   });
 }
 // the answer's text with the tool blocks where the model called them
@@ -1321,7 +1366,7 @@ function updateAssistant(el, m, streaming) {
     bubble.innerHTML = `<div class="msg-error"></div>`;
     bubble.firstChild.textContent = m.error;
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
-    bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+    bubble.innerHTML = m.reasoning ? `<span class="muted cursor">${esc(tr("chat.writing", "Writing"))}</span>` : `<span class="cursor"></span>`;
   } else {
     bubble.innerHTML = answerHtml(m);
     hydrateToolImages(bubble);
@@ -1834,7 +1879,7 @@ function openDrawer(open) {
   $("drawer").dataset.open = String(open);
   $("drawer").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
-  if (open) { loadDrawer(); loadShared(); loadMcp(); }
+  if (open) { loadDrawer(); loadShared(); loadMcp(); loadMainModels(); }
 }
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
@@ -1989,7 +2034,7 @@ async function start() {
     $("input").value = startQuestion;
     autosize();
   }
-  loadHealth().then(loadMcp);
+  loadHealth().then(() => { loadMcp(); loadMainModels(); });
   showTab(location.hash.slice(1) || "chat");
   if (startQuestion && tab === "chat") $("input").focus();
   poll();
@@ -2008,7 +2053,7 @@ $("img-form").onsubmit = async (ev) => {
   $("img-go").disabled = true;
   paintLive();
   const t0 = performance.now();
-  $("img-hint").textContent = "Generating\u2026 (a minute or more on a small GPU)";
+  $("img-hint").textContent = tr("img.generatingSlow", "Generating\u2026 (a minute or more on a small GPU)");
   try {
     const r = await fetch("v1/images/generations", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
     const j = await r.json();
@@ -2023,10 +2068,10 @@ $("img-form").onsubmit = async (ev) => {
       fig.append(img, cap);
       $("img-results").prepend(fig);
     }
-    $("img-hint").textContent = "Done. Right-click an image to save it.";
+    $("img-hint").textContent = tr("img.done", "Done. Right-click an image to save it.");
   } catch (e) {
     $("img-hint").textContent = "";
-    toast("error", "No image", String(e.message || e), 8000);
+    toast("error", tr("img.failed", "No image"), String(e.message || e), 8000);
   } finally {
     imageBusy = false;
     $("img-go").disabled = false;
@@ -2034,17 +2079,221 @@ $("img-form").onsubmit = async (ev) => {
   }
 };
 
-// --- Eval (50-question benchmark + Loop Transformer live control) ---
-const LOOP_PRESETS = {
-  baseline: { R: 0, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
-  loop_t2:  { R: 1, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
-  loop_t3:  { R: 2, start: 12, end: 18, alpha: 0.35, omega: 0.15, decode_only: true },
-};
-const EVAL_UPLOAD_MAX = 8 * 1024 * 1024;
+// ------------------------------------------------------------------ Main model switcher (GET /api/models/main, POST /api/models/switch)
+let mainModelsState = null;
+let mainModelSwitchBusy = false;
+
+function renderMainModelsUI() {
+  const st = mainModelsState;
+  const models = Array.isArray(st?.models) ? st.models : [];
+  const show = models.length > 0 && st?.can_switch;
+  const card = $("main-model-card");
+  const drawerField = $("drawer-model-field");
+  if (card) card.hidden = !show;
+  if (drawerField) drawerField.hidden = !show;
+  if (!show) return;
+
+  const activeId = st.active_model || models[0].id;
+  for (const selId of ["main-model-select", "drawer-main-model"]) {
+    const sel = $(selId);
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.replaceChildren(...models.map(m => new Option(m.label || m.model_name || m.id, m.id)));
+    if (mainModelSwitchBusy && prev && models.some(m => m.id === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = models.some(m => m.id === activeId) ? activeId : models[0].id;
+    }
+    sel.disabled = mainModelSwitchBusy;
+  }
+  const activeObj = models.find(m => m.id === activeId) || models[0];
+  const pickedId = $("main-model-select")?.value || activeId;
+  const pickedObj = models.find(m => m.id === pickedId) || activeObj;
+  if ($("main-model-current")) $("main-model-current").textContent = `現在: ${st.current_model_name || activeObj.model_name}`;
+  if ($("main-model-desc")) $("main-model-desc").textContent = pickedObj?.description || "";
+  if ($("o-drawer-model")) $("o-drawer-model").textContent = st.current_model_name || activeObj.model_name;
+  syncMainModelButtons();
+}
+
+function syncMainModelButtons() {
+  const st = mainModelsState;
+  const activeId = st?.active_model;
+  const aboutSel = $("main-model-select");
+  const aboutBtn = $("main-model-switch");
+  if (aboutBtn && aboutSel) {
+    aboutBtn.disabled = mainModelSwitchBusy || !aboutSel.value || aboutSel.value === activeId;
+    aboutBtn.textContent = mainModelSwitchBusy ? "切替中…" : "モデルを切り替え";
+  }
+  const drawerSel = $("drawer-main-model");
+  const drawerBtn = $("drawer-main-model-switch");
+  if (drawerBtn && drawerSel) {
+    drawerBtn.disabled = mainModelSwitchBusy || !drawerSel.value || drawerSel.value === activeId;
+    drawerBtn.textContent = mainModelSwitchBusy ? "切替中…" : "切替";
+  }
+}
+
+async function loadMainModels() {
+  try {
+    const r = await fetch("api/models/main", {headers: headers()});
+    if (!r.ok) return;
+    mainModelsState = await r.json();
+    renderMainModelsUI();
+  } catch (e) { /* ignore */ }
+}
+
+async function switchMainModel(targetId) {
+  if (mainModelSwitchBusy || !targetId) return;
+  mainModelSwitchBusy = true;
+  const setMsg = (txt) => {
+    if ($("main-model-msg")) $("main-model-msg").textContent = txt;
+    if ($("drawer-main-model-msg")) $("drawer-main-model-msg").textContent = txt;
+  };
+  const label = mainModelsState?.models?.find(m => m.id === targetId)?.label || targetId;
+  setMsg(`${label} へ切替中（VRAM 解放 → モデル起動）…`);
+  syncMainModelButtons();
+  try {
+    const r = await fetch("api/models/switch", {
+      method: "POST",
+      headers: headers(true),
+      body: JSON.stringify({id: targetId}),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) throw new Error(j.error?.message || j.error || `HTTP ${r.status}`);
+    mainModelsState = j;
+    setMsg(`切り替え完了: ${j.current_model_name || label}`);
+    toast("success", "メインモデルを切り替えました", j.current_model_name || label, 4500);
+    await loadHealth();
+    await poll();
+    renderMainModelsUI();
+    if (tab === "eval") await pollEvalStatus();
+  } catch (e) {
+    const msg = String(e.message || e);
+    setMsg(`切替失敗: ${msg}`);
+    toast("error", "モデルの切り替えに失敗しました", msg, 6000);
+    await loadMainModels();
+  } finally {
+    mainModelSwitchBusy = false;
+    syncMainModelButtons();
+  }
+}
+
+if ($("main-model-select")) {
+  $("main-model-select").onchange = () => {
+    const picked = mainModelsState?.models?.find(m => m.id === $("main-model-select").value);
+    if ($("main-model-desc")) $("main-model-desc").textContent = picked?.description || "";
+    syncMainModelButtons();
+  };
+}
+if ($("main-model-switch")) {
+  $("main-model-switch").onclick = () => switchMainModel($("main-model-select")?.value);
+}
+if ($("drawer-main-model")) {
+  $("drawer-main-model").onchange = () => syncMainModelButtons();
+}
+if ($("drawer-main-model-switch")) {
+  $("drawer-main-model-switch").onclick = () => switchMainModel($("drawer-main-model")?.value);
+}
+
+// --- Eval (Main-model benchmark) ---
+const EVAL_SET_MAX = 1024 * 1024;
+let evalSetBusy = false;
+let activeEvalSet = null;
+let evalQuestions = [];
 let evalMutation = false;
-let evalUploadBusy = false;
-let evalUploadSupported = false;
 let evalHistoryStamp = null;
+
+function setEvalNotice(message = "", error = false) {
+  const note = $("eval-set-note");
+  note.textContent = message;
+  note.hidden = !message;
+  note.dataset.error = String(error);
+}
+async function selectEvalSet(id) {
+  const {question_set, questions} = await evalRequest("api/eval/questions?preset=" + encodeURIComponent(id));
+  activeEvalSet = question_set;
+  evalQuestions = questions;
+  $("eval-question-set").value = id;
+  closeEvalModal();
+  syncEvalControls();
+  renderEvalQuestions(lastEvalStatus);
+}
+async function refreshEvalSets(preferred) {
+  const {presets} = await evalRequest("api/eval/presets");
+  const picker = $("eval-question-set");
+  const id = presets.some(p => p.id === preferred) ? preferred : "builtin";
+  picker.replaceChildren(...presets.map(p => new Option(p.builtin ? p.name : `${p.name} (${p.count}問)`, p.id)));
+  await selectEvalSet(id);
+}
+function saveEvalFile(contents, name, mime) {
+  const url = URL.createObjectURL(new Blob([contents], {type: mime}));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+function saveEvalJson(data, name) {
+  saveEvalFile(JSON.stringify(data, null, 2) + "\n", name, "application/json;charset=utf-8");
+}
+async function initEvalGenerator() {
+  const area = $("eval-generator-text");
+  const copy = $("eval-generator-copy");
+  const download = $("eval-generator-download");
+  const note = $("eval-generator-note");
+  const status = (message, error = false) => {
+    note.textContent = message;
+    note.hidden = !message;
+    note.dataset.error = String(error);
+  };
+  try {
+    const {prompt} = await evalRequest("api/eval/presets/generator");
+    if (typeof prompt !== "string" || !prompt) throw new Error("生成プロンプトが見つかりません。");
+    area.value = prompt;
+    copy.disabled = download.disabled = false;
+    status("");
+  } catch(e) {
+    status(String(e.message || e), true);
+    return;
+  }
+  copy.onclick = async () => {
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(area.value);
+        status("プロンプトをコピーしました。");
+        return;
+      } catch {}
+    }
+    area.focus();
+    area.select();
+    area.setSelectionRange(0, area.value.length);
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch {}
+    if (copied) {
+      copy.focus();
+      status("プロンプトをコピーしました。");
+    } else {
+      status("テキストを選択しました。Ctrl+C（Macは⌘C）でコピーできます。", true);
+    }
+  };
+  download.onclick = () => saveEvalFile(area.value, "strata-question-generation-prompt.txt", "text/plain;charset=utf-8");
+}
+async function editEvalSet(work) {
+  if (evalSetBusy) return;
+  evalSetBusy = true;
+  syncEvalControls();
+  renderEvalQuestions(lastEvalStatus);
+  try { await work(); }
+  catch (e) {
+    setEvalNotice(String(e.message || e), true);
+    if (activeEvalSet) $("eval-question-set").value = activeEvalSet.id;
+  } finally {
+    evalSetBusy = false;
+    syncEvalControls();
+    renderEvalQuestions(lastEvalStatus);
+  }
+}
 
 async function evalRequest(path, body) {
   const r = await fetch(path, body === undefined ? {headers: headers()} : {
@@ -2054,25 +2303,6 @@ async function evalRequest(path, body) {
   if (!r.ok || j.ok === false) throw new Error(j.error?.message || j.error || j.message || "HTTP " + r.status);
   return j;
 }
-function selectedEvalPreset() {
-  const preset = $("eval-loop-preset").value;
-  if (preset.startsWith("gloop_")) {
-    const id = $("eval-adapter").value;
-    if (!id) throw new Error("先に .gloop をアップロードして選択してください。");
-    return { preset, cfg: {...LOOP_PRESETS.loop_t2, omega: preset.endsWith("_zero") ? 0 : .15, adapter_id: id} };
-  }
-  return {preset, cfg: LOOP_PRESETS[preset] || LOOP_PRESETS.baseline};
-}
-async function refreshEvalAdapters(id) {
-  const {adapters, supported} = await evalRequest("api/eval/adapters");
-  const sel = $("eval-adapter");
-  const previous = id || sel.value || (adapters || []).at(-1)?.id;
-  sel.replaceChildren(new Option("未選択", ""), ...(adapters || []).map(x =>
-    new Option(x.name + " · " + x.id.slice(0,8), x.id)));
-  sel.value = Array.from(sel.options).some(x => x.value === previous) ? previous : "";
-  evalUploadSupported = !!supported;
-  syncEvalControls();
-}
 function evalNotice(message = "", error = false) {
   const note = $("eval-adapter-note");
   note.textContent = message;
@@ -2080,94 +2310,87 @@ function evalNotice(message = "", error = false) {
   note.dataset.error = String(error);
 }
 function showEvalError(e) { evalNotice(String(e.message || e), true); }
+
 function syncEvalControls() {
-  const custom = $("eval-loop-preset").value.startsWith("gloop_");
   const busy = !!lastEvalStatus?.running;
-  $("eval-adapter-panel").hidden = !custom;
-  $("eval-apply-loop").hidden = custom;
-  $("eval-apply-loop").disabled = busy;
-  $("eval-run-btn").disabled = busy || (custom && (evalUploadBusy || !$("eval-adapter").value));
-  $("eval-adapter-file").disabled = evalUploadBusy || !evalUploadSupported;
-  $("eval-adapter").disabled = evalUploadBusy;
-  if ($("eval-adapter-delete")) $("eval-adapter-delete").disabled = busy || evalUploadBusy || !$("eval-adapter").value;
+  $("eval-run-btn").disabled = busy || evalSetBusy || mainModelSwitchBusy || !activeEvalSet;
+  $("eval-question-set").disabled = evalSetBusy;
+  $("eval-set-file").disabled = evalSetBusy;
+  $("eval-set-delete").hidden = !activeEvalSet || activeEvalSet.builtin;
+  $("eval-set-delete").disabled = evalSetBusy || (busy && lastEvalStatus.question_set?.id === activeEvalSet?.id);
   if ($("eval-history-clear")) $("eval-history-clear").disabled = busy;
   $("eval-stop-btn").hidden = !busy;
 }
+
 async function startEval(extra, suffix) {
-  if (evalMutation) return;
+  if (evalMutation || evalSetBusy || mainModelSwitchBusy || !activeEvalSet || lastEvalStatus?.running) return;
   evalMutation = true;
   try {
-    const {preset, cfg} = selectedEvalPreset();
+    const modelName = lastEvalStatus?.model || health?.model || "model";
     if (lastEvalStatus) {
-      lastEvalStatus = { ...lastEvalStatus, running: true, current_results: [] };
+      const isSingle = Array.isArray(extra?.question_ids) && extra.question_ids.length > 0;
+      const latest = (lastEvalStatus.history || []).findLast(h =>
+        (h.question_set?.id || "builtin") === activeEvalSet.id && (!h.model_name || h.model_name === modelName)
+      );
+      const keepRows = isSingle && latest?.results?.length ? latest.results : [];
+      lastEvalStatus = { ...lastEvalStatus, running: true, question_set: activeEvalSet, current_results: keepRows };
       renderEvalQuestions(lastEvalStatus);
     }
-    await evalRequest("api/eval/run", {...extra, label: preset + suffix, loop_cfg: cfg});
+    await evalRequest("api/eval/run", {
+      ...extra,
+      label: modelName + suffix,
+      preset_id: activeEvalSet.id,
+      parallel_slots: "all",
+    });
     evalNotice();
     await pollEvalStatus();
-  } catch (e) { showEvalError(e); }
-  finally { evalMutation = false; }
+  } catch (e) {
+    await pollEvalStatus();
+    showEvalError(e);
+  } finally { evalMutation = false; }
 }
-let evalQuestions = [];
 let evalPollTimer = null;
 let evalInited = false;
 
 async function initEvalTab() {
   if (!evalInited) {
     evalInited = true;
-    $("eval-apply-loop").onclick = async () => {
-      try {
-        const { cfg } = selectedEvalPreset();
-        if (cfg.adapter_id) throw new Error("アップロードしたアダプターは評価でのみ使用できます。");
-        await evalRequest("api/loop", cfg);
-        await pollEvalStatus();
-      } catch(e) { showEvalError(e); }
+    $("eval-generator").addEventListener("toggle", () => {
+      if ($("eval-generator").open && !$("eval-generator-text").value) void initEvalGenerator();
+    });
+    $("eval-question-set").onchange = (e) => {
+      const id = e.currentTarget.value;
+      return editEvalSet(async () => { setEvalNotice(); await selectEvalSet(id); });
     };
-    $("eval-loop-preset").onchange = () => { evalNotice(); syncEvalControls(); };
-    $("eval-adapter").onchange = () => { evalNotice(); syncEvalControls(); };
-    if ($("eval-adapter-delete")) $("eval-adapter-delete").onclick = async () => {
-      const id = $("eval-adapter").value;
-      if (!id) return;
-      const label = $("eval-adapter").selectedOptions[0]?.textContent || id.slice(0, 8);
-      evalUploadBusy = true;
-      syncEvalControls();
-      try {
-        await evalRequest("api/eval/adapters/delete", {id});
-        await refreshEvalAdapters("");
-        evalNotice(label + " を削除しました。");
-      } catch (e) { showEvalError(e); }
-      finally { evalUploadBusy = false; syncEvalControls(); }
-    };
-    $("eval-adapter-file").onchange = async (e) => {
+    $("eval-set-file").onchange = (e) => {
       const input = e.currentTarget;
-      const preset = $("eval-loop-preset").value;
       const file = input.files[0];
       input.value = "";
       if (!file) return;
-      if (!/\.gloop$/i.test(file.name) || file.size === 0 || file.size > EVAL_UPLOAD_MAX) {
-        showEvalError(new Error("8 MiB以下の .gloop を選んでください。"));
-        return;
-      }
-      evalUploadBusy = true;
-      syncEvalControls();
-      evalNotice(file.name + " をアップロード中…");
-      try {
-        const dataUrl = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(new Error("ファイルを読み取れませんでした。"));
-          reader.readAsDataURL(file);
-        });
-        const {adapter} = await evalRequest("api/eval/adapters", {name: file.name, data: dataUrl.split(",",2)[1]});
-        await refreshEvalAdapters(adapter.id);
-        if ($("eval-loop-preset").value === preset) evalNotice(adapter.name + " を選択しました。");
-      } catch(e) { showEvalError(e); }
-      finally { evalUploadBusy = false; syncEvalControls(); }
+      return editEvalSet(async () => {
+        if (!file.size || file.size > EVAL_SET_MAX) throw new Error("1 MiB以下のJSONを選んでください。");
+        let body;
+        try { body = JSON.parse(await file.text()); }
+        catch { throw new Error("JSONを読み取れません。テンプレートと形式を確認してください。"); }
+        const {preset} = await evalRequest("api/eval/presets", body);
+        await refreshEvalSets(preset.id);
+        setEvalNotice(`「${preset.name}」を追加しました（${preset.count}問）。`);
+      });
     };
-    $("eval-run-btn").onclick = () => {
-      const cat = $("eval-cat-select").value;
-      return startEval({categories: cat ? [cat] : null}, cat ? "-" + cat : "-50q");
+    $("eval-set-delete").onclick = () => {
+      const set = activeEvalSet;
+      if (!set || set.builtin || !confirm(`「${set.name}」を問題セットから削除しますか？ テストレポートは残ります。`)) return;
+      return editEvalSet(async () => {
+        await evalRequest("api/eval/presets/delete", {id: set.id});
+        await refreshEvalSets("builtin");
+        setEvalNotice(`「${set.name}」を削除しました。`);
+      });
     };
+    $("eval-set-template").onclick = async () => {
+      try { saveEvalJson(await evalRequest("api/eval/presets/template"), "strata-question-set-template.json"); }
+      catch(e) { setEvalNotice(String(e.message || e), true); }
+    };
+    $("eval-run-btn").onclick = () => startEval({}, "-" + evalQuestions.length + "q");
     $("eval-stop-btn").onclick = async () => {
       try { await evalRequest("api/eval/cancel", {}); await pollEvalStatus(); }
       catch(e) { showEvalError(e); }
@@ -2180,29 +2403,29 @@ async function initEvalTab() {
         await pollEvalStatus();
       } catch(e) { showEvalError(e); }
     };
-    await refreshEvalAdapters().catch(showEvalError);
-    $("eval-cat-select").onchange = () => renderEvalQuestions(lastEvalStatus);
-    const qd = await fetch("api/eval/questions", { headers: headers() });
-    if (qd.ok) {
-      const j = await qd.json();
-      evalQuestions = j.questions || [];
-    }
+    await editEvalSet(() => refreshEvalSets(activeEvalSet?.id));
+  } else {
+    await editEvalSet(() => refreshEvalSets(activeEvalSet?.id));
   }
   await pollEvalStatus();
   if (!evalPollTimer) evalPollTimer = setInterval(() => { if (tab === "eval") pollEvalStatus(); }, 2000);
 }
 
 let lastEvalStatus = null;
+function renderEvalModelBadge(modelName) {
+  const badge = $("eval-model-badge");
+  if (!badge) return;
+  const name = modelName || health?.model || "–";
+  badge.textContent = `メインモデル: ${name}`;
+  badge.title = name;
+}
 async function pollEvalStatus() {
   try {
     const r = await fetch("api/eval/status", { headers: headers() });
     if (!r.ok) return;
     const st = await r.json();
     lastEvalStatus = st;
-    const lc = st.loop_cfg;
-    $("eval-loop-badge").textContent = lc
-      ? (lc.R > 0 ? `Loop ON: T=${lc.R + 1} L${lc.start}-${lc.end} (ω=${lc.omega}${lc.adapter ? ", .gloop" : ""})` : "Loop OFF (Baseline T=1)")
-      : "Loop: N/A";
+    renderEvalModelBadge(st.model);
     syncEvalControls();
     if (st.error) showEvalError(new Error(st.error));
     const prog = st.progress || {};
@@ -2228,19 +2451,11 @@ function downloadEvalReport(report) {
   const label = String(report.label || "benchmark").replace(/[^A-Za-z0-9_-]+/g, "-").slice(0,50);
   const date = new Date(Number(report.timestamp) * 1000);
   const stamp = (Number.isFinite(date.getTime()) ? date : new Date()).toISOString().replace(/[:.]/g, "-");
-  const blob = new Blob([JSON.stringify(report, null, 2) + "\n"], {type: "application/json;charset=utf-8"});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "strata-eval-" + label + "-" + stamp + ".json";
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  saveEvalJson(report, "strata-eval-" + label + "-" + stamp + ".json");
 }
 
 function renderEvalHistory(hist) {
-  const stamp = JSON.stringify(hist.map(h => [h.timestamp, h.label, h.results?.length]));
+  const stamp = JSON.stringify(hist.map(h => [h.timestamp, h.label, h.model_name, h.results?.length, h.total_score, h.total_elapsed_s]));
   if (stamp === evalHistoryStamp) return;
   evalHistoryStamp = stamp;
   $("eval-history-card").hidden = !hist.length;
@@ -2249,14 +2464,13 @@ function renderEvalHistory(hist) {
   latestBtn.disabled = !latest;
   latestBtn.onclick = () => downloadEvalReport(latest);
   const tb = $("eval-history-table").querySelector("tbody");
-  const labels = ["ラベル", "Loop設定", "総合点", "数学", "知識", "Agent", "長文", "コード", "速度", "時間"];
+  const labels = ["ラベル", "モデル", "総合点", "数学", "知識", "Agent", "長文", "コード", "速度", "時間"];
   tb.replaceChildren(...hist.slice().reverse().map(h => {
     const tr = document.createElement("tr");
     const catMap = Object.fromEntries((h.categories || []).map(c => [c.id, `${c.score}/${c.max_score}`]));
-    const lc = h.loop_cfg;
-    const lcTxt = lc ? (lc.R > 0 ? `T=${lc.R + 1} L${lc.start}-${lc.end} (ω=${lc.omega})${lc.adapter_label ? " · " + lc.adapter_label : ""}` : "Baseline") : "–";
+    const modelTxt = h.model_name || health?.model || "–";
     const cells = [
-      h.label, lcTxt, `${h.total_score}/${h.max_score} (${h.pct}%)`,
+      h.question_set ? `${h.question_set.name} · ${h.label}` : h.label, modelTxt, `${h.total_score}/${h.max_score} (${h.pct}%)`,
       catMap.math || "–", catMap.knowledge || "–", catMap.agent || "–",
       catMap.long_context || "–", catMap.code || "–",
       `${h.avg_tok_s} tok/s`, `${h.total_elapsed_s}s`
@@ -2481,26 +2695,20 @@ document.addEventListener("keydown", (e) => {
 });
 
 function renderEvalQuestions(st) {
-  const cat = $("eval-cat-select").value;
-  const filtered = cat ? evalQuestions.filter(q => q.category === cat) : evalQuestions;
-  $("eval-q-count").textContent = `${filtered.length}問`;
-  const resMap = {};
-  if (st && st.running) {
-    for (const r of st.current_results || []) resMap[r.id] = r;
-  } else {
-    const cur = (st && st.current_results) || [];
-    if (cur.length) {
-      for (const r of cur) resMap[r.id] = r;
-    } else {
-      const hist = (st && st.history) || [];
-      const latest = hist.length ? hist[hist.length - 1] : null;
-      for (const r of (latest && latest.results) || []) resMap[r.id] = r;
-    }
-  }
+  const filtered = evalQuestions;
+  $("eval-q-count").textContent = `${filtered.length}問 / 各2点・1問ずつテスト可能`;
+  const id = activeEvalSet?.id;
+  const curModel = st?.model || health?.model || "";
+  const latest = (st?.history || []).findLast(h =>
+    (h.question_set?.id || "builtin") === id && (!curModel || !h.model_name || h.model_name === curModel)
+  );
+  const here = (st?.question_set?.id || "builtin") === id;
+  const rows = here && (st?.running || st?.current_results?.length) ? st.current_results : latest?.results;
+  const resMap = new Map((rows || []).map(r => [r.id, r]));
   const tb = $("eval-q-table").querySelector("tbody");
   tb.replaceChildren(...filtered.map(q => {
     const tr = document.createElement("tr");
-    const r = resMap[q.id];
+    const r = resMap.get(q.id);
     const tdId = document.createElement("td"); tdId.className = "eval-td-id"; tdId.textContent = q.id;
     const tdCat = document.createElement("td"); tdCat.className = "eval-td-cat"; tdCat.textContent = q.category;
     const tdTitle = document.createElement("td"); tdTitle.className = "eval-td-title"; tdTitle.textContent = q.title;
@@ -2527,7 +2735,7 @@ function renderEvalQuestions(st) {
     btn.className = "eval-mini-btn";
     btn.type = "button";
     btn.textContent = "1問テスト";
-    btn.disabled = !!(st && st.running);
+    btn.disabled = evalSetBusy || mainModelSwitchBusy || !!st?.running;
     btn.onclick = () => startEval({question_ids: [q.id]}, "-" + q.id);
     tdAct.append(btn);
     tr.append(tdId, tdCat, tdTitle, tdDiff, tdRes, tdTime, tdAct);

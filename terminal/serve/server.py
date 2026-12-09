@@ -4613,6 +4613,12 @@ class Service:
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
+        self.main_models: list[dict] = []
+        self.active_model_id: str | None = None
+        self._switching_model: str | None = None
+        self._model_switch_lock = threading.Lock()
+        self._engine_factory_fn = None
+        self._primary_state: dict = {}
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
@@ -4725,8 +4731,11 @@ class Service:
                 else PromptEncoder(tokenizer)
 
     def set_family(self, family: str | None) -> None:
-        """The model family (None: the Qwen form this server was written for)."""
+        """The model family (None: the Qwen/XML form this server was written for)."""
         self.family = family
+        self.parser_cls = OutputParser
+        self.think_end = THINK_END
+        self._force_text = None
         if family == "hy4-flash":
             # hy4-flash writes `<think:TK>` and `<tool_call:TK>NAME<arg_key:TK>...`, and TK is set by the TEMPLATE
             # (`{%- set HYTK = ':6124c78e' %}`) rather than by the grammar - so it is read from the template
@@ -5082,8 +5091,8 @@ class Service:
             value = self.reasoning_budget_tokens
             if not value and not self.reasoning_budget_configured and getattr(self, "family", None)=="gemma4":
                 effort=(req.get("reasoning") or {}).get("effort") if isinstance(req.get("reasoning"),dict) else None
-                effort=req.get("reasoning_effort") or effort or "medium"
-                value={"minimal":48,"low":72,"medium":112,"high":200,"xhigh":256}.get(effort,112)
+                effort=str(req.get("reasoning_effort") or effort or "medium").strip().lower()
+                value={"none":0,"off":0,"disabled":0,"false":0,"minimal":512,"low":1024,"medium":2048,"high":4096,"xhigh":8192,"max":8192,"maximum":8192}.get(effort,2048)
             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
                 value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
         if isinstance(value, float) and value.is_integer():
@@ -5835,6 +5844,7 @@ class Service:
             "status": "ok",
             "max_context": self.reported_ctx(),
             "model": self.model,
+            "active_model": self.active_model_id,
             "family": self.family,
             "images": self.has_vision(),
             "api_key": bool(self.api_key),
@@ -5884,6 +5894,12 @@ class Service:
                     "prefix_vram_entries": native.get("prefix_cache_entries"),
                     "prefix_vram_mib": _mib(native.get("prefix_cache_bytes")),
                     "prefix_vram_limit_mib": _mib(native.get("prefix_cache_limit_bytes")),
+                    "prefix_ram_entries": native.get("prefix_ram_entries"),
+                    "prefix_ram_mib": _mib(native.get("prefix_ram_bytes")),
+                    "prefix_ram_limit_mib": _mib(native.get("prefix_ram_limit_bytes")),
+                    "prefix_ram_hits": native.get("prefix_ram_hits"),
+                    "prefix_nvme_hits": native.get("prefix_nvme_hits"),
+                    "prefix_ram_demotions": native.get("prefix_ram_demotions"),
                     "prefix_nvme_files": native.get("prefix_disk_files"),
                     "prefix_nvme_mib": _mib(native.get("prefix_disk_bytes")),
                     "prefix_nvme_limit_mib": _mib(native.get("prefix_disk_limit_bytes")),
@@ -5929,7 +5945,8 @@ class Service:
 
     def get_loop(self) -> dict | None:
         fn = getattr(self.engine, "get_loop", None)
-        return fn() if callable(fn) else None
+        from serve.gloop_lab import LAB
+        return LAB.public_config(fn()) if callable(fn) else None
 
     def set_loop(self, cfg: dict) -> dict:
         fn = getattr(self.engine, "set_loop", None)
@@ -5937,21 +5954,167 @@ class Service:
             raise ValueError("Current engine does not support runtime Loop Transformer control")
         return fn(cfg)
 
+    def clear_kv_cache(self) -> dict:
+        fn = getattr(self.engine, "clear_prefix_cache", None)
+        if not callable(fn):
+            raise ValueError("Current engine does not support KV cache reset")
+        return fn()
+
     def eval_manager(self):
-        mgr = getattr(self, "_eval_mgr", None)
-        if mgr is None:
-            from serve import eval_suite
-            host = getattr(self, "_bind_host", "127.0.0.1")
-            if host in ("0.0.0.0", "::", ""):
-                host = "127.0.0.1"
-            port = getattr(self, "_bind_port", 19093)
-            mgr = eval_suite.EvalManager(
-                lambda: f"http://{host}:{port}",
-                get_loop_fn=self.get_loop,
-                set_loop_fn=self.set_loop,
-            )
-            self._eval_mgr = mgr
-        return mgr
+        from serve.gloop_lab import LAB
+        with LAB.lock:
+            mgr = getattr(self, "_eval_mgr", None)
+            if mgr is None:
+                from serve import eval_suite
+                host = getattr(self, "_bind_host", "127.0.0.1")
+                if host in ("0.0.0.0", "::", ""):
+                    host = "127.0.0.1"
+                port = getattr(self, "_bind_port", 19093)
+                mgr = eval_suite.EvalManager(
+                    lambda: f"http://{host}:{port}",
+                    get_loop_fn=self.get_loop,
+                    set_loop_fn=self.set_loop,
+                    max_parallel_fn=lambda: max(1, int(getattr(getattr(self, "engine", None), "batch", 0) or getattr(self, "parallel", 0) or 1)),
+                    get_model_fn=lambda: self.model,
+                )
+                self._eval_mgr = mgr
+            return mgr
+
+    def main_models_view(self) -> dict:
+        """GET /api/models/main: configured main models and currently active selection."""
+        items = []
+        for m in self.main_models:
+            items.append({
+                "id": m["id"],
+                "label": m.get("label") or m.get("model_name") or m["id"],
+                "model_name": m.get("model_name") or m["id"],
+                "backend": m.get("backend") or "strata_gemma4",
+                "arch": m.get("arch") or "",
+                "context": m.get("context"),
+                "description": m.get("description") or "",
+                "active": m["id"] == self.active_model_id,
+            })
+        if not items:
+            items.append({
+                "id": self.active_model_id or "default",
+                "label": self.model,
+                "model_name": self.model,
+                "backend": self.model_arch or "strata",
+                "arch": self.model_arch or "",
+                "context": self.reported_ctx(),
+                "description": "",
+                "active": True,
+            })
+        return {
+            "active_model": self.active_model_id or items[0]["id"],
+            "current_model_name": self.model,
+            "switching": self._switching_model,
+            "loaded": self.loaded(),
+            "can_switch": bool(self._engine_factory_fn and len(self.main_models) > 1),
+            "models": items,
+        }
+
+    def _apply_model_profile_metadata(self, profile: dict) -> None:
+        self.model = profile.get("model_name") or profile["id"]
+        self.active_model_id = profile["id"]
+        arch = str(profile.get("arch") or self._primary_state.get("model_arch") or "gemma4")
+        rt_map = getattr(self, "_profile_runtimes", None) or {}
+        rt = rt_map.get(profile["id"])
+        if rt is not None:
+            self.tok = rt["tok"]
+            self.template = rt["template"]
+            self.stop_ids = set(rt["stop_ids"])
+            self.gemma_vision = rt.get("vision")
+            if hasattr(self.template, "allow_images"):
+                self.template.allow_images = bool(self.gemma_vision is not None)
+            self.model_arch = arch
+            self.set_family(rt.get("family"))
+            self.sampling_defaults = dict(rt.get("sampling_defaults") or {})
+        else:
+            st = self._primary_state
+            self.tok = st.get("tok", self.tok)
+            self.template = st.get("template", self.template)
+            self.stop_ids = set(st.get("stop_ids", self.stop_ids))
+            self.model_arch = arch
+            self.set_family(st.get("family") if arch == "gemma4" else None)
+            self.gemma_vision = st.get("gemma_vision") if arch == "gemma4" else None
+            if hasattr(self.template, "allow_images"):
+                self.template.allow_images = bool(self.gemma_vision is not None)
+            self.sampling_defaults = dict(profile.get("sampling") if profile.get("sampling") is not None else st.get("sampling_defaults", {}))
+        slots = int(getattr(self.engine, "batch", 0) or profile.get("parallel") or 1)
+        self.requested_slots = slots
+
+    def _persist_active_model(self, model_id: str) -> None:
+        if not self.config_path:
+            return
+        try:
+            with self.config_lock:
+                cfg = runconfig.load(self.config_path)
+                if cfg.get("active_model") == model_id:
+                    return
+                cfg["active_model"] = model_id
+                p = Path(self.config_path)
+                tmp = p.with_name(p.name + ".tmp")
+                tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(tmp, p)
+        except Exception as e:
+            print(f"[strata] warning: could not persist active_model={model_id!r}: {e}", flush=True)
+
+    def switch_main_model(self, model_id: str) -> dict:
+        """Unload the current main model engine, free VRAM, and start the selected main model."""
+        if not self._engine_factory_fn or not self.main_models:
+            raise ValueError("Main model switching is not configured on this server.")
+        target = next((m for m in self.main_models if m["id"] == model_id), None)
+        if target is None:
+            raise ValueError(f"Unknown main model id: {model_id!r}")
+        if not self._model_switch_lock.acquire(blocking=False):
+            raise ModelBusy("Another model switch is already in progress.")
+        try:
+            if self.active_model_id == target["id"] and self.loaded():
+                return self.main_models_view()
+            eval_mgr = getattr(self, "_eval_mgr", None)
+            if eval_mgr is not None and eval_mgr.status().get("running"):
+                raise ModelBusy("Benchmark is currently running; stop it before switching models.")
+            if not self.fifo.acquire(blocking=False):
+                raise ModelBusy("Inference is currently running; wait for it to finish before switching models.")
+            try:
+                with self.status_lock:
+                    if self.status.get("busy") or self.status.get("queued") or self.admission_reserved > 0:
+                        raise ModelBusy("Inference is currently running; wait for it to finish before switching models.")
+                self._switching_model = target["id"]
+                prev_profile = next((m for m in self.main_models if m["id"] == self.active_model_id), None)
+                old_engine = self.engine
+                print(f"[strata] switching main model: {self.model} -> {target.get('model_name') or target['id']}", flush=True)
+                try:
+                    if hasattr(old_engine, "close"):
+                        old_engine.close()
+                    elif hasattr(old_engine, "unload"):
+                        old_engine.unload()
+                except Exception as e:
+                    print(f"[strata] warning while unloading previous engine: {e}", flush=True)
+                self._clear_prompt_caches()
+                time.sleep(0.5)
+                try:
+                    new_engine = self._engine_factory_fn(target)
+                except Exception as exc:
+                    print(f"[strata] failed to start {target['id']}: {exc}; attempting rollback", flush=True)
+                    if prev_profile is not None:
+                        try:
+                            self.engine = self._engine_factory_fn(prev_profile)
+                            self._apply_model_profile_metadata(prev_profile)
+                        except Exception as rb_exc:
+                            print(f"[strata] rollback also failed: {rb_exc}", flush=True)
+                    raise RuntimeError(f"モデルの切り替えに失敗しました ({target.get('label') or target['id']}): {exc}") from exc
+                self.engine = new_engine
+                self._apply_model_profile_metadata(target)
+                self._persist_active_model(target["id"])
+                print(f"[strata] main model switched to {self.model} ({target['id']})", flush=True)
+                return self.main_models_view()
+            finally:
+                self._switching_model = None
+                self.fifo.release()
+        finally:
+            self._model_switch_lock.release()
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -6169,8 +6332,12 @@ class Service:
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         if getattr(self.template,"native_gemma",False):
-            from serve.gemma_dialect import wants_thinking
+            from serve.gemma_dialect import wants_thinking, apply_effort_system_prompt
             kwargs={**kwargs,"enable_thinking":wants_thinking(kwargs)}
+            messages=apply_effort_system_prompt(messages, kwargs)
+        elif getattr(self.template, "native_dense", False) and self.model_arch == "nanbeige":
+            from serve.nanbeige_template import nanbeige_wants_thinking
+            kwargs = {**kwargs, "enable_thinking": nanbeige_wants_thinking(kwargs)}
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -7150,6 +7317,11 @@ class Service:
                                 thought = 0
                                 if wraps >= 2 and not force:
                                     opener = INKLING_ANSWER_OPENER
+                            elif getattr(self, "family", None) == "gemma4" and budget and wraps < 2:
+                                # Guard against Gemma4 reopening <|channel>thought after wrap_up
+                                budget = min(budget, 256)
+                                st["thinking_budget"] = budget
+                                thought = 0
                             else:
                                 budget = st["thinking_budget"] = None
                             text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
@@ -7529,7 +7701,10 @@ def prompt_progress(svc: Service):
     `(processed-cache)/(total-cache)`).  None when there is nothing to say: no PP yet, or the line that says the prompt
     is read.  An engine too old to print RESUME gives `cache` 0, which only makes a reused prefix count as work."""
     engine = svc.engine
-    native_gemma = (getattr(engine,"info",None) or {}).get("family")=="gemma4"
+    native_gemma = (
+        (getattr(engine, "info", None) or {}).get("native_cuda") is True
+        or (getattr(engine, "info", None) or {}).get("family") == "gemma4"
+    )
     if getattr(engine, "batch", 0) and not native_gemma:  # Gemma's progress is request-thread-local
         return None
     progress = getattr(engine, "progress", None)
@@ -7868,9 +8043,11 @@ def make_handler(svc: Service):
                 if self.rfile.read(2) != b"\r\n":
                     raise BadBody(400, "malformed chunked request body")
 
-        def _body(self) -> bytes:
+        def _body(self, max_bytes=None, *, allow_large=False) -> bytes:
             self.body_read = True
             limit = body_limit()
+            if max_bytes is not None:
+                limit = max(limit, max_bytes) if allow_large else min(limit, max_bytes)
             if self._chunked():
                 return self._read_chunked(limit)
             try:
@@ -8407,6 +8584,9 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 self._json(200, svc.health())
+            elif path == "/api/models/main":
+                if not self._authorized(): return
+                self._json(200, svc.main_models_view())
             elif path == "/api/loop":
                 self._json(200, {"supported": callable(getattr(svc.engine, "set_loop", None)), "loop": svc.get_loop()})
             elif path == "/api/eval/adapters":
@@ -8414,11 +8594,34 @@ def make_handler(svc: Service):
                 from serve.gloop_lab import LAB
                 self._json(200, {"adapters": LAB.list(),
                                  "supported": callable(getattr(svc.engine, "set_loop", None))})
-            elif path == "/api/eval/questions":
+            elif path in ("/api/eval/presets", "/api/eval/presets/template", "/api/eval/presets/generator", "/api/eval/questions"):
+                if not self._authorized(): return
                 from serve import eval_suite
-                self._json(200, {"categories": eval_suite.CATEGORIES, "questions": eval_suite.get_questions_summary()})
+                from serve.eval_presets import GENERATOR_PROMPT, PRESETS, TEMPLATE
+                try:
+                    if path == "/api/eval/presets":
+                        self._json(200, {"presets": PRESETS.list()})
+                    elif path == "/api/eval/presets/template":
+                        self._json(200, TEMPLATE)
+                    elif path == "/api/eval/presets/generator":
+                        self._json(200, {"prompt": GENERATOR_PROMPT})
+                    else:
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        preset, questions = eval_suite.get_question_set(query.get("preset", ["builtin"])[0])
+                        counts = {c["id"]: 0 for c in eval_suite.CATEGORIES}
+                        for q in questions:
+                            counts[q["category"]] += 1
+                        categories = [{**c, "count": counts[c["id"]], "max_score": 2 * counts[c["id"]]}
+                                      for c in eval_suite.CATEGORIES if counts[c["id"]]]
+                        self._json(200, {"question_set": preset, "categories": categories,
+                                         "questions": eval_suite.get_questions_summary(questions)})
+                except FileNotFoundError:
+                    self._json(404, {"error": "評価セットが見つかりません。"})
+                except ValueError as e:
+                    self._json(400, {"error": str(e)})
             elif path == "/api/eval/status":
-                self._json(200, svc.eval_manager().status())
+                if self._authorized():
+                    self._json(200, svc.eval_manager().status())
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -8551,13 +8754,13 @@ def make_handler(svc: Service):
             if path == "/settings":
                 self._settings()
                 return
-            if path == "/api/eval/adapters":
+            if path in ("/api/eval/adapters", "/api/loop/upload"):
                 if not self._own_page("Loop adapter uploads"): return
                 if not callable(getattr(svc.engine, "set_loop", None)):
                     self._json(409, {"error": "This worker does not support .gloop."}); return
                 from serve.gloop_lab import LAB
                 try:
-                    body = json.loads(self._body())
+                    body = json.loads(self._body(96 << 20, allow_large=True))
                     if not isinstance(body,dict): raise ValueError("Expected an upload object.")
                     self._json(200, {"adapter": LAB.upload(body.get("name"),body.get("data"))})
                 except (ValueError, TypeError) as exc:
@@ -8565,13 +8768,18 @@ def make_handler(svc: Service):
                 return
             if path == "/api/eval/adapters/delete":
                 if not self._own_page("Loop adapter deletion"): return
-                if svc.eval_manager().status().get("running"):
-                    self._json(409, {"error": "Cannot delete an adapter while evaluation is running."}); return
                 from serve.gloop_lab import LAB
                 try:
                     body = json.loads(self._body())
                     if not isinstance(body, dict): raise ValueError("Expected a JSON object.")
-                    deleted = LAB.delete(body.get("id"))
+                    aid = body.get("id")
+                    with LAB.control:
+                        if svc.eval_manager().status().get("running"):
+                            self._json(409, {"error": "評価中はアダプターを削除できません。"}); return
+                        live = svc.get_loop() or {}
+                        if aid is not None and aid == live.get("adapter_id"):
+                            self._json(409, {"error": "通常推論で使用中です。先に別のプリセットを適用してください。"}); return
+                        deleted = LAB.delete(aid)
                     if deleted is None:
                         self._json(404, {"error": "Adapter not found."}); return
                     self._json(200, {"ok": True, "deleted": deleted, "adapters": LAB.list()})
@@ -8580,36 +8788,100 @@ def make_handler(svc: Service):
                 return
             if path == "/api/loop":
                 if not self._own_page("Loop configuration"): return
+                from serve.gloop_lab import LAB
                 try:
-                    raw = self._body()
-                    cfg = json.loads(raw.decode("utf-8")) if raw else {}
-                    from serve.gloop_lab import LAB
-                    if not isinstance(cfg,dict) or cfg.get("adapter_id") is not None:
-                        raise ValueError("Uploaded adapters are benchmark-only.")
-                    res = svc.set_loop(LAB.config(cfg))
+                    cfg = json.loads(self._body() or b"{}")
+                    with LAB.control:
+                        if svc.eval_manager().status().get("running"):
+                            self._json(409, {"ok": False, "error": "評価中は通常推論の設定を変更できません。"}); return
+                        res = LAB.public_config(svc.set_loop(LAB.config(cfg)))
                     self._json(200, {"ok": True, "loop": res})
+                except TimeoutError as e:
+                    self._json(409, {"ok": False, "error": str(e)})
                 except Exception as e:
                     self._json(400, {"ok": False, "error": str(e)})
                 return
-            if path == "/api/eval/run":
-                if not self._own_page("Evaluation"): return
+            if path == "/api/cache/reset":
+                if not self._own_page("KV cache reset"): return
+                try:
+                    res = svc.clear_kv_cache()
+                    self._json(200, {"ok": True, "cleared": res})
+                except TimeoutError as e:
+                    self._json(409, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    self._json(400, {"ok": False, "error": str(e)})
+                return
+            if path in ("/api/eval/presets", "/api/eval/presets/delete"):
+                if not self._own_page("Evaluation presets"): return
+                from serve.eval_presets import MAX_BYTES, PRESETS
+                from serve.gloop_lab import LAB
+                try:
+                    body = json.loads(self._body(MAX_BYTES))
+                    if path.endswith("/delete"):
+                        if not isinstance(body, dict) or set(body) != {"id"}:
+                            raise ValueError("削除する評価セットIDを指定してください。")
+                        with LAB.control:
+                            status = svc.eval_manager().status()
+                            if status["running"] and (status.get("question_set") or {}).get("id") == body["id"]:
+                                self._json(409, {"error": "使用中の評価セットは削除できません。"}); return
+                            PRESETS.delete(body["id"])
+                        self._json(200, {"ok": True})
+                    else:
+                        self._json(200, {"ok": True, "preset": PRESETS.add(body)})
+                except FileNotFoundError:
+                    self._json(404, {"error": "評価セットが見つかりません。"})
+                except (ValueError, RecursionError) as e:
+                    self._json(400, {"error": str(e)})
+                except OSError:
+                    self._json(500, {"error": "評価セットを保存または削除できませんでした。"})
+                return
+            if path == "/api/models/switch":
+                if not self._own_page("Main model switch"): return
                 try:
                     raw = self._body()
                     body = json.loads(raw.decode("utf-8")) if raw else {}
-                    if not callable(getattr(svc.engine, "set_loop", None)):
+                    model_id = str(body.get("id") or "").strip()
+                    if not model_id:
+                        self._json(400, {"ok": False, "error": "model id is required"}); return
+                    view = svc.switch_main_model(model_id)
+                    self._json(200, {"ok": True, **view})
+                except ModelBusy as e:
+                    self._json(409, {"ok": False, "error": str(e)})
+                except ValueError as e:
+                    self._json(400, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    self._json(500, {"ok": False, "error": str(e)})
+                return
+            if path == "/api/eval/run":
+                if not self._own_page("Evaluation"): return
+                from serve.gloop_lab import LAB
+                try:
+                    raw = self._body()
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                    req_loop_cfg = body.get("loop_cfg")
+                    req_compare = body.get("compare") is True
+                    if (req_loop_cfg is not None or req_compare) and not callable(getattr(svc.engine, "set_loop", None)):
                         self._json(409, {"error": "This worker does not support scoped Loop evaluation."}); return
-                    ok, msg = svc.eval_manager().start(
-                        question_ids=body.get("question_ids"),
-                        categories=body.get("categories"),
-                        label=str(body.get("label") or ""),
-                        max_tokens=int(body.get("max_tokens") or 1024),
-                        temperature=float(body.get("temperature") or 0.0),
-                        loop_cfg=body.get("loop_cfg"),
-                        compare=body.get("compare") is True,
-                        authorization=(self.headers.get("Authorization","") or
-                                       ("Bearer "+self.headers.get("x-api-key") if self.headers.get("x-api-key") else "")),
-                    )
+                    with LAB.control:
+                        ok, msg = svc.eval_manager().start(
+                            preset_id=body.get("preset_id", "builtin"),
+                            question_ids=body.get("question_ids"),
+                            categories=body.get("categories"),
+                            label=str(body.get("label") or ""),
+                            max_tokens=int(body.get("max_tokens") or 1024),
+                            temperature=float(body.get("temperature") or 0.0),
+                            loop_cfg=req_loop_cfg,
+                            compare=req_compare,
+                            reasoning_effort=body.get("reasoning_effort"),
+                            parallel_slots=body.get("parallel_slots"),
+                            max_slots=max(1, int(getattr(getattr(svc, "engine", None), "batch", 0) or getattr(svc, "parallel", 0) or 1)),
+                            authorization=(self.headers.get("Authorization","") or
+                                           ("Bearer "+self.headers.get("x-api-key") if self.headers.get("x-api-key") else "")),
+                            model_name=svc.model,
+                        )
                     self._json(200 if ok else 409, {"ok": ok, "message": msg})
+                except FileNotFoundError:
+                    self._json(404, {"ok": False, "error": "評価セットが見つかりません。"})
                 except Exception as e:
                     self._json(400, {"ok": False, "error": str(e)})
                 return
@@ -10532,25 +10804,126 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
+        configured_models = cfg.get("models") if isinstance(cfg.get("models"), list) else []
+        initial_profile = None
+        engine_factory_fn = None
+        profile_runtimes = {}
         if native_gemma is not None:
             if groups or split or layer_split_of(cfg) or lazy:
                 ap.error("native_gemma4 requires one eager worker on one GPU")
-            from serve.gemma_text_engine import GemmaTextEngine
-            context = native_gemma.get("context",8192)
-            slots = cfg.get("parallel",4)
+            from serve.gemma_text_engine import DenseTextEngine
+            context = native_gemma.get("context", 8192)
+            slots = cfg.get("parallel", 4)
             if type(context) is not int or type(slots) is not int:
                 ap.error("native_gemma4 context and parallel slot count must be integers")
             model_path = os.path.abspath(os.path.join(cfg.get("cwd") or ".", native_gemma["gguf"]))
+            stop_ids = tuple(t for t in (tok.eos_id, tok.eot_id, tok.special_ids.get("<|tool_response>")) if t is not None)
+
+            def _resolve_path(p_val: str | None) -> str | None:
+                if not p_val:
+                    return None
+                return p_val if os.path.isabs(p_val) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", p_val))
+
+            def _ensure_profile_runtime(profile: dict) -> dict:
+                pid = profile["id"]
+                if pid in profile_runtimes:
+                    return profile_runtimes[pid]
+                p_arch = str(profile.get("arch") or "gemma4")
+                if p_arch == "nanbeige":
+                    from serve.nanbeige_tokenizer import NanbeigeTokenizer
+                    from serve.nanbeige_template import NanbeigeTextTemplate
+                    p_tok_dir = Path(_resolve_path(profile.get("tokenizer")) or str(Path(_resolve_path(profile["gguf"])).parent / "tokenizer"))
+                    p_tok = NanbeigeTokenizer(p_tok_dir / "tokenizer.json")
+                    tpl_file = p_tok_dir / "chat_template.jinja"
+                    if not tpl_file.is_file():
+                        tcfg_p = p_tok_dir / "tokenizer_config.json"
+                        if tcfg_p.is_file():
+                            ct = json.loads(tcfg_p.read_text(encoding="utf-8")).get("chat_template") or ""
+                            if ct:
+                                tpl_file.write_text(ct, encoding="utf-8")
+                    p_tpl = NanbeigeTextTemplate(tpl_file)
+                    p_stops = tuple(t for t in (p_tok.eos_id, p_tok.eot_id) if t is not None)
+                    p_vis = None
+                    vis_proj = _resolve_path(profile.get("vision_projector"))
+                    vis_mmproj = _resolve_path(profile.get("mmproj") or native_gemma.get("mmproj"))
+                    if vis_proj and os.path.isfile(vis_proj) and vis_mmproj and os.path.isfile(vis_mmproj):
+                        from serve.gemma_vision import NanbeigeVision
+                        p_vis = NanbeigeVision(vis_mmproj, vis_proj)
+                        p_tpl.allow_images = True
+                    rt = {
+                        "tok": p_tok,
+                        "template": p_tpl,
+                        "stop_ids": p_stops,
+                        "family": None,
+                        "vision": p_vis,
+                        "sampling_defaults": dict(profile.get("sampling") or {}),
+                    }
+                    profile_runtimes[pid] = rt
+                    return rt
+                return None
+
+            def _build_profile_engine(profile: dict):
+                p_arch = str(profile.get("arch") or "gemma4")
+                p_exe = _resolve_path(profile.get("exe")) or exe
+                p_gguf = _resolve_path(profile.get("gguf")) or model_path
+                p_ctx = int(profile.get("context") or context)
+                p_slots = int(profile.get("parallel") or slots)
+                p_env = dict(env)
+                if p_arch == "nanbeige":
+                    rt = _ensure_profile_runtime(profile)
+                    df_path = _resolve_path(profile.get("dflash_gguf"))
+                    if df_path and os.path.isfile(df_path):
+                        p_env["NANBEIGE_DFLASH_GGUF"] = df_path
+                    else:
+                        p_env.pop("NANBEIGE_DFLASH_GGUF", None)
+                    p_env.pop("GEMMA_DFLASH_GGUF", None)
+                    for ek, ev in (profile.get("env") or {}).items():
+                        p_env[str(ek)] = str(ev)
+                    eng = DenseTextEngine(
+                        p_exe, p_gguf, p_ctx, p_slots, rt["stop_ids"], env=p_env,
+                        arch="nanbeige",
+                        vocab=len(rt["tok"].tokens),
+                        embed_width=3072,
+                        full_kv_budget_mib=int(profile.get("full_kv_budget_mib", 0)),
+                        prefill_chunk=int(profile.get("prefill_chunk", 512)),
+                        prefix_cache_mib=0,
+                        local_snapshot_mib=int(profile.get("local_snapshot_mib", 0)),
+                        prefix_wmma=False,
+                        pending_limit=max_queue if max_queue and max_queue > 0 else 32,
+                    )
+                    eng.silence_s = silence
+                    return eng
+                eng = DenseTextEngine(
+                    p_exe, p_gguf, p_ctx, p_slots, stop_ids, env=p_env,
+                    arch="gemma4",
+                    full_kv_budget_mib=int(profile.get("full_kv_budget_mib", native_gemma.get("full_kv_budget_mib", 0))),
+                    prefill_chunk=int(profile.get("prefill_chunk", native_gemma.get("prefill_chunk", 1))),
+                    prefix_cache_mib=int(profile.get("prefix_cache_mib", native_gemma.get("prefix_cache_mib", 0))),
+                    local_snapshot_mib=int(profile.get("local_snapshot_mib", native_gemma.get("local_snapshot_mib", 0))),
+                    prefix_wmma=bool(profile.get("prefix_wmma", native_gemma.get("prefix_wmma", False))),
+                    pending_limit=max_queue if max_queue and max_queue > 0 else 32,
+                )
+                eng.silence_s = silence
+                return eng
+
+            engine_factory_fn = _build_profile_engine
+            if configured_models:
+                wanted_id = cfg.get("active_model")
+                initial_profile = next((m for m in configured_models if m.get("id") == wanted_id), None) or configured_models[0]
+            else:
+                initial_profile = {
+                    "id": "default",
+                    "label": default_model_name(cfg),
+                    "model_name": default_model_name(cfg),
+                    "backend": "strata_dense",
+                    "arch": cfg.get("arch") or "gemma4",
+                    "context": context,
+                    "parallel": slots,
+                    "gguf": model_path,
+                }
             try:
-                stop_ids=tuple(t for t in (tok.eos_id,tok.eot_id,tok.special_ids.get("<|tool_response>")) if t is not None)
-                engine = GemmaTextEngine(exe,model_path,context,slots,stop_ids,env=env,
-                                         full_kv_budget_mib=native_gemma.get("full_kv_budget_mib", 0),
-                                         prefill_chunk=native_gemma.get("prefill_chunk", 1),
-                                         prefix_cache_mib=native_gemma.get("prefix_cache_mib",0),
-                                         local_snapshot_mib=native_gemma.get("local_snapshot_mib",0),
-                                         prefix_wmma=native_gemma.get("prefix_wmma",False),
-                                         pending_limit=max_queue if max_queue and max_queue>0 else 32)
-            except ValueError as exc:
+                engine = _build_profile_engine(initial_profile)
+            except (ValueError, RuntimeError) as exc:
                 ap.error(str(exc))
         elif groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
@@ -10635,6 +11008,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         pass
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
+        if engine_factory_fn is not None and initial_profile is not None:
+            svc._primary_state = {
+                "tok": svc.tok,
+                "template": svc.template,
+                "stop_ids": set(svc.stop_ids),
+                "model_arch": svc.model_arch,
+                "family": svc.family,
+                "gemma_vision": getattr(svc, "gemma_vision", None),
+                "allow_images": bool(getattr(svc.template, "allow_images", False)),
+                "sampling_defaults": dict(svc.sampling_defaults),
+            }
+            svc._profile_runtimes = profile_runtimes
+            svc.main_models = list(configured_models) if configured_models else [initial_profile]
+            svc._engine_factory_fn = engine_factory_fn
+            svc._apply_model_profile_metadata(initial_profile)
     svc.answer_room = cfg.get("answer_room") is not False
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg

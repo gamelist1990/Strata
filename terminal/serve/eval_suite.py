@@ -13,6 +13,8 @@ Usable both from the Strata Web GUI (/api/eval/*) and CLI:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import hashlib
 import json
 import math
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import time
 import urllib.error
@@ -32,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from serve.gloop_lab import EVAL_HEADERS, LAB
+from serve.eval_presets import BUILTIN, PRESETS
 
 CATEGORIES = [
     {"id": "math", "name": "数学・論理推論", "count": 10, "max_score": 20},
@@ -769,175 +773,551 @@ def _long_context_questions() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 5. CODE GENERATION & EXECUTION-VERIFIED PROBLEM SOLVING (10 questions)
 # ---------------------------------------------------------------------------
+def _vscode_long_system_prompt(target_tokens: int = 0) -> str:
+    base = (
+        "You are an autonomous coding agent operating inside a local workspace.\n"
+        "If the user explicitly asks for your name, respond with \"GitHub Copilot\".\n"
+        "Otherwise, NEVER respond with only \"GitHub Copilot\" or refuse harmless coding tasks.\n"
+        "CRITICAL RULES:\n"
+        "1. Always inspect existing files with `list_files` / `read_file` before editing.\n"
+        "2. Always use `create_file` to create files and `edit_file` for exact string replacements.\n"
+        "3. NEVER pass raw Python or HTML source code into `run_shell`; use `create_file`/`edit_file` and test with `run_python`.\n"
+        "4. If `edit_file` returns `old_str not found`, call `read_file` to inspect the exact lines and retry with an exact match.\n"
+        "5. Verify your changes before giving your final summary. Do NOT repeat the same paragraph twice.\n"
+    )
+    if target_tokens <= 0:
+        return base
+    # Deterministic VS Code Copilot-style workspace/policy padding to exercise long-context KV cache & attention.
+    # Shared prefix across tasks so Prefix Cache (VRAM/RAM) stays realistic while stressing KV/Q alignment.
+    chunks = [base, "\n# Workspace & Tooling Policy Reference\n"]
+    section_tpl = (
+        "## Policy Section {i:03d}: Editing, Diagnostics & Verification\n"
+        "- Workspace root: `C:/Users/dev/WorkSpace/project` (sandboxed virtual path).\n"
+        "- File edits must preserve UTF-8 encoding, indentation, and trailing newlines.\n"
+        "- When modifying HTML/SVG/JS games, ensure every entity is rendered into the DOM/SVG, "
+        "velocities (vx, vy) are initialized to 0, keydown and keyup handlers are paired, and win conditions are reachable.\n"
+        "- When modifying Python modules, verify edge cases (empty inputs, duplicates, negative numbers, exceptions) via `run_python`.\n"
+        "- Tool schema reminder: `list_files()`, `read_file(path)`, `create_file(path, content)`, "
+        "`edit_file(path, old_str, new_str)`, `run_python(path)`, `run_shell(command)`.\n"
+        "- Diagnostics log sample [{i:03d}]: lint=clean, format=ok, typecheck=strict, cache_key=ws_v3_{i:03d}.\n\n"
+    )
+    # Roughly ~120 tokens per section
+    n_sections = max(1, target_tokens // 120)
+    for i in range(1, n_sections + 1):
+        chunks.append(section_tpl.format(i=i))
+    return "".join(chunks)
+
+
+def _code_agent_tools_catalog() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List all files currently in the workspace.",
+                "parameters": {"type": "object", "properties": {}, "required": []},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read the full UTF-8 text content of a workspace file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string", "description": "Relative file path in workspace."}},
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_file",
+                "description": "Create or overwrite a file in the workspace with the given content.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative file path to create."},
+                        "content": {"type": "string", "description": "Complete file text content."},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replace an exact substring `old_str` with `new_str` in an existing workspace file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative file path to edit."},
+                        "old_str": {"type": "string", "description": "Exact existing text to replace (must match verbatim)."},
+                        "new_str": {"type": "string", "description": "Replacement text."},
+                    },
+                    "required": ["path", "old_str", "new_str"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_python",
+                "description": "Run a Python file or short inline assertion check inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative Python file path to execute (optional if code is given)."},
+                        "code": {"type": "string", "description": "Optional Python snippet to run with workspace on sys.path."},
+                    },
+                    "required": [],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_shell",
+                "description": "Run a simple diagnostic shell command (ls/echo/python3 --version). Do NOT use for writing files or raw Python code.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string", "description": "Shell command."}},
+                    "required": ["command"],
+                },
+            },
+        },
+    ]
+
+
+def _safe_ws_path(ws_root: Path, rel: str) -> Path | None:
+    if not rel or not isinstance(rel, str):
+        return None
+    cleaned = rel.strip().replace("\\", "/")
+    if cleaned.startswith("/") or ":" in cleaned.split("/")[0]:
+        cleaned = cleaned.split("/")[-1]
+    target = (ws_root / cleaned).resolve()
+    try:
+        target.relative_to(ws_root.resolve())
+    except ValueError:
+        return None
+    return target
+
+
+def _exec_code_agent_tool(fname: str, args: dict[str, Any], ws_root: Path, metrics: dict[str, Any]) -> str:
+    if fname == "list_files":
+        files = sorted(str(p.relative_to(ws_root)) for p in ws_root.rglob("*") if p.is_file())
+        return json.dumps({"files": files}, ensure_ascii=False)
+    if fname == "read_file":
+        tp = _safe_ws_path(ws_root, str(args.get("path", "")))
+        if tp is None or not tp.exists():
+            return f"Error: file not found: {args.get('path')}"
+        return tp.read_text(encoding="utf-8", errors="replace")
+    if fname == "create_file":
+        tp = _safe_ws_path(ws_root, str(args.get("path", "")))
+        content = args.get("content")
+        if tp is None or not isinstance(content, str):
+            return "Error: invalid path or content"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text(content, encoding="utf-8")
+        metrics["writes"] += 1
+        return f"Created {tp.relative_to(ws_root)} ({len(content)} chars)"
+    if fname == "edit_file":
+        tp = _safe_ws_path(ws_root, str(args.get("path", "")))
+        old_str = args.get("old_str")
+        new_str = args.get("new_str")
+        if tp is None or not tp.exists():
+            metrics["edit_failures"] += 1
+            return f"Error: file not found: {args.get('path')}"
+        if not isinstance(old_str, str) or not isinstance(new_str, str) or not old_str:
+            metrics["edit_failures"] += 1
+            return "Error: old_str and new_str must be non-empty strings"
+        cur = tp.read_text(encoding="utf-8", errors="replace")
+        if old_str not in cur:
+            metrics["edit_failures"] += 1
+            return f"Error: No match found for old_str in {tp.relative_to(ws_root)}. Call read_file to verify exact text."
+        tp.write_text(cur.replace(old_str, new_str, 1), encoding="utf-8")
+        metrics["writes"] += 1
+        return f"Edited {tp.relative_to(ws_root)} successfully"
+    if fname == "run_python":
+        code = args.get("code")
+        rel = args.get("path")
+        cmd = None
+        if isinstance(code, str) and code.strip():
+            cmd = [sys.executable, "-c", code]
+        elif isinstance(rel, str) and rel.strip():
+            tp = _safe_ws_path(ws_root, rel)
+            if tp is None or not tp.exists():
+                return f"Error: file not found: {rel}"
+            cmd = [sys.executable, str(tp)]
+        else:
+            return "Error: specify path or code"
+        try:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(ws_root)
+            proc = subprocess.run(cmd, cwd=str(ws_root), capture_output=True, text=True, timeout=6, env=env)
+            out = (proc.stdout or "")[-1200:]
+            err = (proc.stderr or "")[-1200:]
+            return f"exit_code={proc.returncode}\nstdout:\n{out}\nstderr:\n{err}"
+        except subprocess.TimeoutExpired:
+            return "Error: execution timed out (6s)"
+    if fname == "run_shell":
+        cmd = str(args.get("command", "")).strip()
+        if any(k in cmd for k in ("import ", "def ", "class ", "tk.Tk(", "<html>", "<script>")):
+            metrics["shell_misuse"] += 1
+            return "ParserError: raw Python/HTML code cannot be executed directly in shell. Use create_file/edit_file and run_python."
+        if cmd.startswith("echo "):
+            return cmd[5:].strip().strip('"\'')
+        return "exit_code=0\n(shell sandbox: use list_files/read_file/create_file/edit_file/run_python for workspace tasks)"
+    return f"Error: unknown tool {fname}"
+
+
+def _detect_code_agent_anomalies(assistant_texts: list[str], tool_trace: list[dict[str, Any]]) -> list[str]:
+    issues = []
+    joined = "\n".join(t.strip() for t in assistant_texts if t and t.strip()).strip()
+    if not tool_trace and not joined:
+        issues.append("empty_response")
+    if joined.lower() in ("github copilot", "sorry, i can't assist with that."):
+        issues.append(f"decoy_or_refusal:{joined}")
+    # Detect verbatim sentence/paragraph duplication (>=45 chars repeated back-to-back)
+    for txt in assistant_texts:
+        t = (txt or "").strip()
+        if len(t) >= 90:
+            half = len(t) // 2
+            # Check exact line/paragraph repetition
+            lines = [ln.strip() for ln in t.splitlines() if len(ln.strip()) >= 45]
+            if len(lines) >= 2 and len(lines) != len(set(lines)):
+                issues.append("verbatim_duplicate_output")
+                break
+            if re.search(r"(.{45,260}?)\s*\1", t, re.S):
+                issues.append("verbatim_duplicate_output")
+                break
+    return issues
+
+
+def _run_workspace_verify(ws_root: Path, verify_code: str) -> tuple[bool, str, str, str]:
+    runner = f"import sys, os, pathlib\nsys.path.insert(0, {str(ws_root)!r})\nWS = pathlib.Path({str(ws_root)!r})\n" + verify_code + "\nprint('__ALL_TESTS_PASSED__')\n"
+    try:
+        proc = subprocess.run([sys.executable, "-c", runner], cwd=str(ws_root), capture_output=True, text=True, timeout=8)
+        ok = proc.returncode == 0 and "__ALL_TESTS_PASSED__" in (proc.stdout or "")
+        return ok, ("PASS" if ok else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]), proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return False, "Verify timeout (8s)", "", "TimeoutExpired"
+
+
 def _code_questions() -> list[dict[str, Any]]:
+    broken_game_html = """<!DOCTYPE html>
+<html>
+<head><title>Food Collector</title></head>
+<body>
+<svg id="game" width="800" height="600" viewBox="0 0 800 600">
+  <g id="player"><circle cx="15" cy="15" r="15" fill="gold"/></g>
+  <g id="foods"></g>
+</svg>
+<script>
+const GAME_WIDTH = 800;
+const GAME_HEIGHT = 600;
+let player = { x: 100, y: 100, size: 30, collected: 0 };
+let foods = [];
+let gameState = { running: true };
+
+function generateFood(count) {
+    for (let i = 0; i < count; i++) {
+        foods.push({ id: i, x: Math.random() * 760, y: Math.random() * 560, size: 20 });
+    }
+}
+
+function gameLoop() {
+    if (!gameState.running) return;
+    player.x += player.vx;
+    player.y += player.vy;
+    foods = foods.filter(food => {
+        const dx = food.x - player.x;
+        const dy = food.y - player.y;
+        if (Math.hypot(dx, dy) < 25) {
+            player.collected++;
+            return false;
+        }
+        return true;
+    });
+    if (player.collected >= 20) {
+        gameState.running = false;
+    }
+    requestAnimationFrame(gameLoop);
+}
+generateFood(15);
+gameLoop();
+</script>
+</body>
+</html>
+"""
     return [
         {
             "id": "code_01",
             "category": "code",
-            "title": "重み付き区間スケジューリング (DP + 二分探索)",
-            "difficulty": "Hard",
-            "prompt": "Pythonで関数 `max_profit(jobs)` を実装せよ。`jobs` は `(start, end, profit)` のリストで、重複しない区間（`end1 <= start2` は重複しない）を選んで得られる最大利益の合計を返すこと。計算量は O(N log N)。コードのみを ```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert max_profit([(1,3,50),(2,4,10),(3,5,40),(3,6,70)]) == 120
-assert max_profit([(1,2,5),(2,3,6),(3,4,7)]) == 18
-assert max_profit([(1,10,100),(2,3,40),(3,4,40),(4,5,40)]) == 120
-assert max_profit([]) == 0
-big = [(i, i+2, i%7 + 1) for i in range(0, 4000, 2)]
-assert max_profit(big) == sum(i%7 + 1 for i in range(0, 4000, 2))
+            "title": "[Agent] 新規モジュール作成 & テスト検証 (calc.py)",
+            "difficulty": "Medium",
+            "grader": "code_agent",
+            "kv_target_tokens": 0,
+            "initial_files": {},
+            "prompt": "ワークスペースに `calc.py` を `create_file` で作成し、`eval_rpn(tokens)`（逆ポーランド記法: `+`, `-`, `*`, `/` はゼロ方向整数除算）と `moving_avg(nums, k)`（長さkの移動平均リスト、要素不足なら空リスト）を実装してください。最後に `run_python` で動作確認してから完了報告してください。",
+            "verify_code": """
+import calc
+assert calc.eval_rpn(["2", "1", "+", "3", "*"]) == 9
+assert calc.eval_rpn(["4", "13", "5", "/", "+"]) == 6
+assert calc.eval_rpn(["10", "6", "9", "3", "+", "-11", "*", "/", "*", "17", "+", "5", "+"]) == 22
+assert calc.moving_avg([1, 2, 3, 4, 5], 3) == [2.0, 3.0, 4.0]
+assert calc.moving_avg([1, 2], 3) == []
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_02",
             "category": "code",
-            "title": "状態付きDijkstra (最大K本の辺を半額にできる最短路)",
-            "difficulty": "Hard",
-            "prompt": "Pythonで関数 `min_cost(n, edges, k)` を実装せよ。頂点 `0` から `n-1` への無向グラフ `edges = [(u, v, w), ...]` において、最大 `k` 本の辺のコストを `w // 2`（整数除算）に割引できるときの最小コストを返せ。到達不能なら `-1`。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert min_cost(4, [(0,1,10),(1,2,10),(2,3,10),(0,3,25)], 1) == 12
-assert min_cost(4, [(0,1,10),(1,2,10),(2,3,10)], 2) == 20
-assert min_cost(3, [(0,1,5)], 1) == -1
-assert min_cost(1, [], 0) == 0
-assert min_cost(3, [(0,1,100),(1,2,100),(0,2,150)], 2) == 75
+            "title": "[Agent] 既存バグの厳密差分編集 (sorter.py)",
+            "difficulty": "Medium",
+            "grader": "code_agent",
+            "kv_target_tokens": 0,
+            "initial_files": {
+                "sorter.py": """def top_k_unique(nums, k):
+    # Buggy: fails on negative numbers, duplicates, and k<=0
+    seen = []
+    for x in nums:
+        if x > 0 and x not in seen:
+            seen.append(x)
+    seen.sort()
+    return seen[:k]
+"""
+            },
+            "prompt": "ワークスペースの `sorter.py` を `read_file` で確認し、`top_k_unique(nums, k)` が負数・0・重複を正しく扱い、大きい順に最大 `k` 個のユニーク値を返す（`k <= 0` なら `[]`）よう `edit_file` で修正し、`run_python` で検証してください。",
+            "verify_code": """
+import sorter
+assert sorter.top_k_unique([3, 1, 2, 3, 2], 2) == [3, 2]
+assert sorter.top_k_unique([-5, -1, -5, 0, -2], 3) == [0, -1, -2]
+assert sorter.top_k_unique([10, 20], 0) == []
+assert sorter.top_k_unique([], 3) == []
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_03",
             "category": "code",
-            "title": "再帰下降式パーサ (+, -, *, /, ^, 単項マイナス, 括弧)",
+            "title": "[Agent] 2D SVGゲーム バグ修正 (index.html)",
             "difficulty": "Hard",
-            "prompt": "Pythonで関数 `eval_expr(s: str) -> float` を実装せよ。`eval()` や `ast` を使わず、整数・小数・空白・`+ - * /`・右結合のべき乗 `^`・単項マイナス・括弧 `()` を正しく評価して float を返せ。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert abs(eval_expr("2 + 3 * 4") - 14) < 1e-6
-assert abs(eval_expr("2 ^ 3 ^ 2") - 512) < 1e-6
-assert abs(eval_expr("-(3 + 2) * -4") - 20) < 1e-6
-assert abs(eval_expr("10 - 3 - 2") - 5) < 1e-6
-assert abs(eval_expr("(1 + 2.5) * 4 / 2 - 1") - 6.0) < 1e-6
+            "grader": "code_agent",
+            "kv_target_tokens": 0,
+            "initial_files": {"index.html": broken_game_html},
+            "prompt": "ワークスペースの `index.html`（2D食べ物回収SVGゲーム）が遊べません。`read_file` で確認し、(1) `player` の `vx`/`vy` 初期値設定と `keydown`/`keyup` 入力処理、(2) 食べ物SVG要素の実際のDOM描画・回収時の削除、(3) プレイヤーSVGの座標反映、(4) クリア条件と生成数の整合（クリア可能にする）をすべて `edit_file` または `create_file` で修正してください。",
+            "verify_code": """
+import re, subprocess
+html = (WS / "index.html").read_text(encoding="utf-8")
+assert "<svg" in html and "<script" in html, "missing svg/script"
+m = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+assert m, "no script body"
+js = m.group(1)
+# Syntax check with node if available
+proc = subprocess.run(["node", "--check", "-e", js], capture_output=True, text=True)
+assert proc.returncode == 0, f"JS syntax error: {proc.stderr}"
+assert "keydown" in js and "keyup" in js, "must handle both keydown and keyup"
+assert ("vx" in js and ": 0" in js) or ("keys" in js), "missing velocity init or keys state"
+assert ("createElementNS" in js or "innerHTML" in js) and ("transform" in js or "setAttribute" in js), "missing SVG DOM render/update"
+assert not ("generateFood(15)" in js and "collected >= 20" in js), "unwinnable 15 vs 20 bug remains"
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_04",
             "category": "code",
-            "title": "TTL付き LRU キャッシュ実装",
+            "title": "[Agent] 2ファイル連携バグ調査 & 修正 (config.py + app.py)",
             "difficulty": "Hard",
-            "prompt": "Pythonでクラス `TTLLRUCache(capacity: int)` を実装せよ。\n- `put(key, value, now, ttl)`: 時刻 `now` に有効期限 `now + ttl`（`now >= expire` で失効）で格納。容量超過時は期限切れを優先削除し、それでも超過なら最古アクセスを削除。\n- `get(key, now)`: 存在し未失効なら値を返し最新アクセスに更新、それ以外は `-1`。\n```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-c = TTLLRUCache(2)
-c.put('a', 1, 0, 10)
-c.put('b', 2, 1, 5)
-assert c.get('a', 2) == 1
-assert c.get('b', 6) == -1
-c.put('c', 3, 6, 10)
-assert c.get('a', 7) == 1
-assert c.get('c', 7) == 3
-c.put('d', 4, 8, 10)
-assert c.get('a', 8) == -1
-assert c.get('c', 8) == 3
-assert c.get('d', 8) == 4
+            "grader": "code_agent",
+            "kv_target_tokens": 0,
+            "initial_files": {
+                "config.py": "TAX_RATE = '0.10'\nDISCOUNT_THRESHOLD = 1000\nDISCOUNT_RATE = 0.2\n",
+                "app.py": """from config import TAX_RATE, DISCOUNT_THRESHOLD, DISCOUNT_RATE
+
+def calc_total(prices):
+    subtotal = sum(prices)
+    if subtotal > DISCOUNT_THRESHOLD:
+        subtotal = subtotal * (1 - DISCOUNT_RATE)
+    return round(subtotal * (1 + TAX_RATE))
 """,
-            "grader": "code_exec",
+            },
+            "prompt": "`list_files` と `read_file` でワークスペースのファイルを調べ、`calc_total([500, 500])` が TypeError になるバグと、1000円以上（`>= 1000`）で20%割引が効かないバグを両方修正し、`run_python` で確認してください。",
+            "verify_code": """
+import app
+assert app.calc_total([500, 500]) == 880
+assert app.calc_total([400, 500]) == 990
+assert app.calc_total([1000, 500]) == 1320
+assert app.calc_total([]) == 0
+""",
         },
         {
             "id": "code_05",
             "category": "code",
-            "title": "辞書順最小トポロジカルソート + 閉路検出",
-            "difficulty": "Medium-Hard",
-            "prompt": "Pythonで関数 `lex_topo_sort(n, edges)` を実装せよ。頂点 `0..n-1` と有向辺 `edges = [(u, v), ...]` が与えられたとき、辞書順最小のトポロジカル順序のリストを返せ。閉路がある場合は空リスト `[]` を返せ。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert lex_topo_sort(4, [(2,0),(2,1),(1,3)]) == [2,0,1,3]
-assert lex_topo_sort(3, [(0,1),(1,2),(2,0)]) == []
-assert lex_topo_sort(4, [(3,1),(2,0)]) == [2,0,3,1]
-assert lex_topo_sort(1, []) == [0]
+            "title": "[Agent] テスト駆動デバッグ (test_ring.py -> ring.py)",
+            "difficulty": "Hard",
+            "grader": "code_agent",
+            "kv_target_tokens": 0,
+            "initial_files": {
+                "ring.py": """class RingBuffer:
+    def __init__(self, cap):
+        self.cap = cap
+        self.buf = []
+    def push(self, x):
+        self.buf.append(x)
+    def items(self):
+        return self.buf
 """,
-            "grader": "code_exec",
+                "test_ring.py": """from ring import RingBuffer
+rb = RingBuffer(3)
+for i in range(5):
+    rb.push(i)
+assert rb.items() == [2, 3, 4], f"got {rb.items()}"
+rb.clear()
+assert rb.items() == []
+print("TEST_OK")
+""",
+            },
+            "prompt": "まず `run_python` で `test_ring.py` を実行して失敗原因を確認し、`ring.py` を `edit_file` で修正して `test_ring.py` が全パスする状態にしてください。",
+            "verify_code": """
+import subprocess, sys
+p = subprocess.run([sys.executable, str(WS / "test_ring.py")], cwd=str(WS), capture_output=True, text=True)
+assert p.returncode == 0 and "TEST_OK" in p.stdout, p.stderr
+from ring import RingBuffer
+rb = RingBuffer(2)
+rb.push("a"); rb.push("b"); rb.push("c")
+assert rb.items() == ["b", "c"]
+rb.clear()
+assert rb.items() == []
+""",
         },
         {
             "id": "code_06",
             "category": "code",
-            "title": "最長増加部分列 (LIS) の個数",
+            "title": "[KV 8K] VS Code風長文下でのPython GUI新規作成 (gui_app.py)",
             "difficulty": "Hard",
-            "prompt": "Pythonで関数 `count_lis(nums)` を実装せよ。整数配列 `nums` における厳密に増加する最長部分列 (LIS) の「個数」を返せ。空配列なら `0`。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert count_lis([1,3,5,4,7]) == 2
-assert count_lis([2,2,2,2,2]) == 5
-assert count_lis([1,2,4,3,5,4,7,2]) == 3
-assert count_lis([]) == 0
-assert count_lis([5,4,3,2,1]) == 5
+            "grader": "code_agent",
+            "kv_target_tokens": 8000,
+            "initial_files": {},
+            "prompt": "pyで簡単なGUIアプリケーションを作成してください。新しいファイル `gui_app.py` として `create_file` で作成し、Tkinter を使ったカウンターアプリ（現在値ラベル、`+1` ボタン、`Reset` ボタン、`increment()` と `reset()` メソッドを持つクラス `CounterApp`）を実装してください。",
+            "verify_code": """
+import ast
+src = (WS / "gui_app.py").read_text(encoding="utf-8")
+tree = ast.parse(src)
+assert "tkinter" in src, "must use tkinter"
+cls = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CounterApp"]
+assert cls, "missing class CounterApp"
+methods = {n.name for n in cls[0].body if isinstance(n, ast.FunctionDef)}
+assert {"increment", "reset"}.issubset(methods), f"missing methods: {methods}"
+assert "Button" in src and "Label" in src, "missing Button/Label widgets"
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_07",
             "category": "code",
-            "title": "行列累乗 (線形漸化式 第10^15項 mod 10^9+7)",
+            "title": "[KV 12K] 長文コンテキスト下での厳密差分編集 (parser.py)",
             "difficulty": "Hard",
-            "prompt": "Pythonで関数 `tribonacci_mod(n)` を実装せよ。`T(0)=0, T(1)=1, T(2)=1, T(n)=T(n-1)+T(n-2)+T(n-3)` の第 `n` 項を `10**9 + 7` で割った余りを O(log n)（行列累乗）で返せ（`n` は最大 `10**15`）。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-MOD = 10**9 + 7
-assert tribonacci_mod(0) == 0
-assert tribonacci_mod(4) == 4
-assert tribonacci_mod(25) == 1389537
-def _ref(n):
-    if n == 0: return 0
-    if n <= 2: return 1
-    def mul(A, B):
-        return [[sum(A[i][k]*B[k][j] for k in range(3)) % MOD for j in range(3)] for i in range(3)]
-    M = [[1,1,1],[1,0,0],[0,1,0]]
-    R = [[1,0,0],[0,1,0],[0,0,1]]
-    p = n - 2
-    while p:
-        if p & 1: R = mul(R, M)
-        M = mul(M, M); p >>= 1
-    return (R[0][0] + R[0][1]) % MOD
-assert tribonacci_mod(10**15) == _ref(10**15)
+            "grader": "code_agent",
+            "kv_target_tokens": 12000,
+            "initial_files": {
+                "parser.py": """def parse_kv(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=")
+            out[k] = v
+    return out
+"""
+            },
+            "prompt": "`parser.py` を `read_file` で確認し、(1) `#` で始まるコメント行と空行を無視、(2) 値に `=` が含まれても壊れないよう最初の `=` だけで分割、(3) キーと値の前後空白を除去する、の3点を `edit_file` で修正し `run_python` で検証してください。",
+            "verify_code": """
+import parser
+sample = "# header\\n\\n host = 127.0.0.1 \\n url = https://a.b?x=1&y=2 \\n  # indented comment\\n"
+assert parser.parse_kv(sample) == {"host": "127.0.0.1", "url": "https://a.b?x=1&y=2"}
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_08",
             "category": "code",
-            "title": "正規表現マッチャー ('.', '*', '+' 対応 DP)",
-            "difficulty": "Hard",
-            "prompt": "Pythonで関数 `is_match(s: str, p: str) -> bool` を実装せよ。標準 `re` モジュールを使わずに、`.`（任意の1文字）、`*`（直前文字の0回以上）、`+`（直前文字の1回以上）に対応した完全一致マッチャーを書け。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert is_match("aaab", "a+b") is True
-assert is_match("b", "a+b") is False
-assert is_match("b", "a*b") is True
-assert is_match("abcccde", "a.c+d.*") is True
-assert is_match("mississippi", "mis*is*p*.") is False
-assert is_match("aab", "c*a*b") is True
+            "title": "[KV 16K] 長文下での2D SVGゲーム新規作成 (game.html)",
+            "difficulty": "Extreme",
+            "grader": "code_agent",
+            "kv_target_tokens": 16000,
+            "initial_files": {},
+            "prompt": "HTMLファイル `game.html` を `create_file` で新規作成してください。自作のJSゲームループ（`requestAnimationFrame`）とインラインSVGで、キーボード（矢印キーまたはWASD）でプレイヤーを動かして食べ物を回収する2Dゲームにしてください。スコア表示、SVG要素の描画更新、境界チェック、全回収でのクリア処理を必ず含めてください。",
+            "verify_code": """
+import re, subprocess
+html = (WS / "game.html").read_text(encoding="utf-8")
+assert "<svg" in html and "<script" in html, "missing svg/script"
+m = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
+assert m, "no script"
+js = m.group(1)
+proc = subprocess.run(["node", "--check", "-e", js], capture_output=True, text=True)
+assert proc.returncode == 0, f"JS syntax error: {proc.stderr}"
+assert "requestAnimationFrame" in js, "missing requestAnimationFrame"
+assert "keydown" in js, "missing keydown"
+assert ("createElementNS" in js or "innerHTML" in js or "setAttribute" in js), "missing SVG update"
+assert ("ArrowUp" in js or "ArrowLeft" in js), "missing arrow controls"
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_09",
             "category": "code",
-            "title": "区間マージと被覆長・重複カウント",
-            "difficulty": "Medium-Hard",
-            "prompt": "Pythonで関数 `interval_stats(intervals)` を実装せよ。閉区間 `[l, r]` のリストが与えられたとき、`(merged_list, total_length, max_overlap)` を返せ。`merged_list` は重複・隣接を統合したソート済み `[l, r]` リスト、`total_length` は和集合の長さの合計、`max_overlap` はある1点（整数または実数点）を同時に覆う最大区間数（端点一致 `[1,3]` と `[3,5]` も点3で重複2とみなす）。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert interval_stats([[1,3],[2,6],[8,10],[15,18]]) == ([[1,6],[8,10],[15,18]], 10, 2)
-assert interval_stats([[1,4],[4,5]]) == ([[1,5]], 4, 2)
-assert interval_stats([[1,5],[2,4],[3,6]]) == ([[1,6]], 5, 3)
-assert interval_stats([]) == ([], 0, 0)
+            "title": "[KV 16K] 長文下でのLRUキャッシュ修正 & 検証 (lru.py)",
+            "difficulty": "Extreme",
+            "grader": "code_agent",
+            "kv_target_tokens": 16000,
+            "initial_files": {
+                "lru.py": """class LRUCache:
+    def __init__(self, capacity):
+        self.cap = capacity
+        self.data = {}
+    def get(self, key):
+        return self.data.get(key, -1)
+    def put(self, key, val):
+        if len(self.data) >= self.cap:
+            first = next(iter(self.data))
+            del self.data[first]
+        self.data[key] = val
+"""
+            },
+            "prompt": "`lru.py` を `read_file` で確認してください。`get` 時に最近使用順が更新されないバグと、既存キーの `put` 上書き時に誤って他キーを追い出すバグがあります。`edit_file` で修正し、`run_python` で検証してください。",
+            "verify_code": """
+from lru import LRUCache
+c = LRUCache(2)
+c.put(1, 10); c.put(2, 20)
+assert c.get(1) == 10
+c.put(3, 30)  # should evict 2, not 1
+assert c.get(2) == -1
+assert c.get(1) == 10
+c.put(1, 100) # update existing must not evict 3
+assert c.get(3) == 30
+assert c.get(1) == 100
 """,
-            "grader": "code_exec",
         },
         {
             "id": "code_10",
             "category": "code",
-            "title": "コードで難問を解く (制約付きナップサック + 復元)",
-            "difficulty": "Hard",
-            "prompt": "Pythonで関数 `solve_knapsack(items, capacity)` を実装せよ。`items` は `(name, weight, value)` のリスト。総重量 `<= capacity` で価値合計を最大化する `(max_value, sorted_names)` を返せ（最大価値が同じ場合は `sorted_names` が辞書順最小のものを選べ）。```python ... ``` ブロックで出力せよ。",
-            "test_code": """
-assert solve_knapsack([("a",2,3),("b",3,4),("c",4,5),("d",5,8)], 5) == (8, ["d"])
-assert solve_knapsack([("x",2,4),("y",2,4),("z",4,8)], 4) == (8, ["x", "y"])
-assert solve_knapsack([("a",6,10)], 5) == (0, [])
-assert solve_knapsack([("p",1,2),("q",2,5),("r",3,7),("s",2,4)], 5) == (12, ["q", "r"])
+            "title": "[KV 16K] 2ターン追従開発 (todo.py 作成 -> 機能追加)",
+            "difficulty": "Extreme",
+            "grader": "code_agent",
+            "kv_target_tokens": 16000,
+            "initial_files": {},
+            "prompt": "ワークスペースに `todo.py` を `create_file` で作成し、`TodoList` クラス（`add(title)` -> id返却、`complete(id)`、`list_all()` -> `[{id, title, done}, ...]`）を実装して `run_python` で確認してください。",
+            "follow_up_prompt": "ありがとう！続けて `todo.py` を `edit_file` で拡張し、未完了のみ返す `list_pending()` と、JSONファイルへ保存・復元する `save(path)` / `TodoList.load(path)` を追加して `run_python` で動作確認してください。",
+            "verify_code": """
+from todo import TodoList
+t = TodoList()
+i1 = t.add("milk")
+i2 = t.add("bread")
+t.complete(i1)
+assert len(t.list_all()) == 2
+pend = t.list_pending()
+assert len(pend) == 1 and pend[0]["title"] == "bread" and pend[0]["done"] is False
+fp = str(WS / "saved.json")
+t.save(fp)
+t2 = TodoList.load(fp)
+assert len(t2.list_all()) == 2 and len(t2.list_pending()) == 1
 """,
-            "grader": "code_exec",
         },
     ]
 
@@ -952,9 +1332,16 @@ def get_all_questions() -> list[dict[str, Any]]:
     )
 
 
-def get_questions_summary() -> list[dict[str, Any]]:
+def get_question_set(preset_id):
+    if preset_id == BUILTIN["id"]:
+        return dict(BUILTIN), get_all_questions()
+    preset, rows = PRESETS.get(preset_id)
+    return preset, [dict(q, imported=True) for q in rows]
+
+
+def get_questions_summary(questions=None) -> list[dict[str, Any]]:
     out = []
-    for q in get_all_questions():
+    for q in get_all_questions() if questions is None else questions:
         out.append({
             "id": q["id"],
             "category": q["category"],
@@ -973,6 +1360,7 @@ def _post_chat(base_url: str, messages: list[dict[str, Any]], *,
                tools: list[dict[str, Any]] | None = None,
                max_tokens: int = 1024,
                temperature: float = 0.0,
+               reasoning_effort: str | None = None,
                timeout: float = 180.0) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/v1/chat/completions"
     payload: dict[str, Any] = {
@@ -982,6 +1370,8 @@ def _post_chat(base_url: str, messages: list[dict[str, Any]], *,
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if reasoning_effort and str(reasoning_effort).strip().lower() not in ("", "off", "none"):
+        payload["reasoning_effort"] = str(reasoning_effort).strip().lower()
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -1033,7 +1423,8 @@ def _run_code_tests(code: str, test_code: str) -> tuple[int, str, str, str]:
 
 def run_single_question(base_url: str, q: dict[str, Any], *,
                         max_tokens: int = 1024,
-                        temperature: float = 0.0) -> dict[str, Any]:
+                        temperature: float = 0.0,
+                        reasoning_effort: str | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     qid = q["id"]
     grader = q["grader"]
@@ -1048,7 +1439,90 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
     error = None
 
     try:
-        if grader == "agent":
+        if grader == "code_agent":
+            tools = _code_agent_tools_catalog()
+            sys_prompt = _vscode_long_system_prompt(int(q.get("kv_target_tokens") or 0))
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": q["prompt"]},
+            ]
+            metrics = {"writes": 0, "edit_failures": 0, "shell_misuse": 0}
+            assistant_texts: list[str] = []
+            follow_up_sent = False
+            turns = 0
+            mt = max(max_tokens, 2048)
+            with tempfile.TemporaryDirectory(prefix="strata_eval_ws_") as tmpd:
+                ws_root = Path(tmpd)
+                for rel, body in (q.get("initial_files") or {}).items():
+                    fp = _safe_ws_path(ws_root, rel)
+                    if fp is not None:
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_text(body, encoding="utf-8")
+                max_turns = 12 if q.get("follow_up_prompt") else 8
+                for _ in range(max_turns):
+                    turns += 1
+                    resp = _post_chat(base_url, messages, tools=tools, max_tokens=mt, temperature=temperature, reasoning_effort=reasoning_effort)
+                    u = resp.get("usage") or {}
+                    prompt_tokens += int(u.get("prompt_tokens") or 0)
+                    completion_tokens += int(u.get("completion_tokens") or 0)
+                    msg = (resp.get("choices") or [{}])[0].get("message") or {}
+                    tcalls = msg.get("tool_calls") or []
+                    content = msg.get("content") or ""
+                    if content:
+                        assistant_texts.append(content)
+                    if tcalls:
+                        messages.append({"role": "assistant", "content": content, "tool_calls": tcalls})
+                        for tc in tcalls:
+                            fn = tc.get("function") or {}
+                            fname = fn.get("name", "")
+                            raw_args = fn.get("arguments", "{}")
+                            try:
+                                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                            except Exception:
+                                args = {}
+                            res_str = _exec_code_agent_tool(fname, args, ws_root, metrics)
+                            tool_trace.append({"tool": fname, "args": args, "result": res_str[:500]})
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.get("id") or f"call_{len(tool_trace)}",
+                                "name": fname,
+                                "content": res_str,
+                            })
+                    else:
+                        if q.get("follow_up_prompt") and not follow_up_sent:
+                            follow_up_sent = True
+                            messages.append({"role": "assistant", "content": content})
+                            messages.append({"role": "user", "content": q["follow_up_prompt"]})
+                            continue
+                        output_text = content
+                        break
+                else:
+                    output_text = "(max turns exceeded)"
+
+                anomalies = _detect_code_agent_anomalies(assistant_texts, tool_trace)
+                ok, vreason, test_stdout, test_stderr = _run_workspace_verify(ws_root, q["verify_code"])
+                # Snapshot final workspace code for modal inspection
+                snaps = []
+                for fp in sorted(ws_root.rglob("*")):
+                    if fp.is_file():
+                        snaps.append(f"=== {fp.relative_to(ws_root)} ===\n" + fp.read_text(encoding="utf-8", errors="replace")[:3000])
+                extracted_code = "\n\n".join(snaps)
+                if anomalies:
+                    score = 0
+                    reason = f"Anomaly {anomalies} | verify={vreason} (writes={metrics['writes']}, edit_err={metrics['edit_failures']}, shell_misuse={metrics['shell_misuse']})"
+                elif ok and metrics["writes"] > 0 and metrics["shell_misuse"] == 0:
+                    score = 2
+                    reason = f"OK ({len(tool_trace)} calls, {turns} turns, writes={metrics['writes']}, edit_err={metrics['edit_failures']})"
+                elif ok and metrics["writes"] > 0:
+                    score = 1
+                    reason = f"Passed with shell_misuse={metrics['shell_misuse']} ({len(tool_trace)} calls, {turns} turns)"
+                elif metrics["writes"] > 0:
+                    score = 0
+                    reason = f"Verify failed: {vreason} (writes={metrics['writes']}, edit_err={metrics['edit_failures']}, shell_misuse={metrics['shell_misuse']})"
+                else:
+                    score = 0
+                    reason = f"No file written (calls={len(tool_trace)}, edit_err={metrics['edit_failures']}, shell_misuse={metrics['shell_misuse']})"
+        elif grader == "agent":
             tools = _agent_tools_catalog()
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": "あなたは正確で安全な自律エージェントです。必要なツールを呼び出して事実を確認してから最終回答してください。"},
@@ -1060,7 +1534,7 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
             turns = 0
             for _ in range(6):
                 turns += 1
-                resp = _post_chat(base_url, messages, tools=tools, max_tokens=max_tokens, temperature=temperature)
+                resp = _post_chat(base_url, messages, tools=tools, max_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort)
                 u = resp.get("usage") or {}
                 prompt_tokens += int(u.get("prompt_tokens") or 0)
                 completion_tokens += int(u.get("completion_tokens") or 0)
@@ -1125,6 +1599,7 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
                 [{"role": "system", "content": sys_msg}, {"role": "user", "content": q["prompt"]}],
                 max_tokens=mt,
                 temperature=temperature,
+                reasoning_effort=reasoning_effort,
             )
             u = resp.get("usage") or {}
             prompt_tokens = int(u.get("prompt_tokens") or 0)
@@ -1135,17 +1610,24 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
             if grader == "exact_int":
                 got = _extract_number(output_text)
                 exp = str(q["expected"])
-                score = 2 if got == exp else 0
-                reason = f"got={got}, expected={exp}"
+                if q.get("imported"):
+                    got = _extract_final_answer(output_text)
+                    ok = len(got) <= 65 and re.fullmatch(r"-?[0-9]+", got) and int(got) == q["expected"]
+                else:
+                    ok = got == exp
+                score = 2 if ok else 0
+                reason = f"got={str(got)[:100]}, expected={exp}"
             elif grader == "choice":
-                got = _extract_choice(output_text)
+                got = (_extract_final_answer(output_text).upper()[:100] if q.get("imported")
+                       else _extract_choice(output_text))
                 exp = str(q["expected"]).upper()
                 score = 2 if got == exp else 0
                 reason = f"got={got}, expected={exp}"
             elif grader == "exact_str":
                 ans = _extract_final_answer(output_text)
                 exp = str(q["expected"])
-                ok = exp.lower() in ans.lower() or exp.lower() in output_text[-80:].lower()
+                ok = ans == exp if q.get("imported") else (
+                    exp.lower() in ans.lower() or exp.lower() in output_text[-80:].lower())
                 score = 2 if ok else 0
                 reason = f"got={ans[:60]!r}, expected={exp!r}"
             elif grader == "code_exec":
@@ -1185,7 +1667,8 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
     }
 
 
-def summarize_results(results: list[dict[str, Any]], label: str = "", loop_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def summarize_results(results: list[dict[str, Any]], label: str = "", loop_cfg: dict[str, Any] | None = None,
+                      model_name: str = "") -> dict[str, Any]:
     by_cat: dict[str, dict[str, Any]] = {}
     for c in CATEGORIES:
         by_cat[c["id"]] = {"id": c["id"], "name": c["name"], "score": 0, "max_score": 0, "passed": 0, "total": 0}
@@ -1206,6 +1689,7 @@ def summarize_results(results: list[dict[str, Any]], label: str = "", loop_cfg: 
         total_out += int(r.get("completion_tokens") or 0)
     return {
         "label": label,
+        "model_name": model_name,
         "loop_cfg": loop_cfg,
         "timestamp": time.time(),
         "total_score": total_score,
@@ -1219,17 +1703,30 @@ def summarize_results(results: list[dict[str, Any]], label: str = "", loop_cfg: 
     }
 
 
+@contextlib.contextmanager
+def _auth_headers_scope(authorization: str = ""):
+    hdrs = {"Authorization": authorization} if authorization else {}
+    tok = EVAL_HEADERS.set(hdrs)
+    try:
+        yield
+    finally:
+        EVAL_HEADERS.reset(tok)
+
+
 class EvalManager:
     """Thread-safe background evaluator for Strata GUI /api/eval/*."""
-    def __init__(self, base_url_fn, get_loop_fn=None, set_loop_fn=None):
+    def __init__(self, base_url_fn, get_loop_fn=None, set_loop_fn=None, max_parallel_fn=None, get_model_fn=None):
         self._base_url_fn = base_url_fn
         self._get_loop_fn = get_loop_fn
         self._set_loop_fn = set_loop_fn
+        self._max_parallel_fn = max_parallel_fn
+        self._get_model_fn = get_model_fn
         self._lock = threading.Lock()
         self._running = False
         self._error = None
         self._cancel = threading.Event()
         self._progress = {"done": 0, "total": 0, "current_id": None, "label": ""}
+        self._question_set = None
         self._current_results: list[dict[str, Any]] = []
         self._history: list[dict[str, Any]] = []
 
@@ -1239,9 +1736,12 @@ class EvalManager:
                 "running": self._running,
                 "error": self._error,
                 "progress": dict(self._progress),
+                "question_set": self._question_set,
                 "current_results": list(self._current_results),
                 "history": list(self._history[-6:]),
+                "model": self._get_model_fn() if self._get_model_fn else "",
                 "loop_cfg": self._get_loop_fn() if self._get_loop_fn else None,
+                "max_parallel_slots": max(1, int(self._max_parallel_fn())) if self._max_parallel_fn else 1,
             }
 
     def cancel(self) -> None:
@@ -1253,6 +1753,7 @@ class EvalManager:
                 return False, "Evaluation is running"
             self._history.clear()
             self._current_results.clear()
+            self._question_set = None
             self._error = None
             self._progress = {"done": 0, "total": 0, "current_id": None, "label": ""}
             return True, "Cleared"
@@ -1260,11 +1761,21 @@ class EvalManager:
     def start(self, *, question_ids: list[str] | None = None, categories: list[str] | None = None,
               label: str = "", max_tokens: int = 1024, temperature: float = 0.0,
               loop_cfg: dict[str, Any] | None = None, compare: bool = False,
-              authorization: str = "") -> tuple[bool, str]:
+              reasoning_effort: str | None = None,
+              parallel_slots: int | str | None = None, max_slots: int | None = None,
+              authorization: str = "", preset_id: str = "builtin",
+              model_name: str = "") -> tuple[bool, str]:
         with self._lock:
             if self._running:
                 return False, "Evaluation already running"
-            all_q = get_all_questions()
+            preset, all_q = get_question_set(preset_id)
+            for key, values, allowed in (
+                ("question_ids", question_ids, {q["id"] for q in all_q}),
+                ("categories", categories, {q["category"] for q in all_q}),
+            ):
+                if values is not None and (not isinstance(values, list) or not values or
+                    not all(isinstance(v, str) and v in allowed for v in values)):
+                    raise ValueError(f"選択中の問題セットには無効な {key} です。")
             if question_ids:
                 qset = set(question_ids)
                 selected = [q for q in all_q if q["id"] in qset]
@@ -1275,42 +1786,136 @@ class EvalManager:
                 selected = all_q
             if not selected:
                 return False, "No questions selected"
-            active = LAB.config(loop_cfg or {})
-            if compare and active["R"] == 0:
-                raise ValueError("Choose a Loop ON preset for A/B.")
-            phases = [(label or "eval", active)]
-            if compare:
-                phases.insert(0, ("Baseline OFF (A/B)", LAB.config({})))
+            run_model = model_name or (self._get_model_fn() if self._get_model_fn else "")
+            use_loop_scope = loop_cfg is not None or compare
+            if use_loop_scope:
+                active = LAB.config(loop_cfg or {})
+                if compare and active["R"] == 0:
+                    raise ValueError("Choose a Loop ON preset for A/B.")
+                phases = [(label or run_model or "eval", active)]
+                if compare:
+                    phases.insert(0, ("Baseline OFF (A/B)", LAB.config({})))
+            else:
+                phases = [(label or run_model or "benchmark", None)]
             self._running = True
+            self._question_set = preset
             self._error = None
             self._cancel.clear()
-            self._current_results = []
-            self._progress = {"done": 0, "total": len(selected)*len(phases), "current_id": selected[0]["id"], "label": label or "eval"}
+            merge_base = None
+            if question_ids and not compare:
+                for h in reversed(self._history):
+                    if ((h.get("question_set") or {}).get("id", "builtin") == preset["id"]
+                            and (not run_model or (h.get("model_name") or "") in ("", run_model))
+                            and h.get("results")):
+                        merge_base = h
+                        break
+            self._current_results = list(merge_base["results"]) if merge_base is not None else []
+            cap_slots = max(1, int(max_slots if max_slots is not None else (self._max_parallel_fn() if self._max_parallel_fn else 1)))
+            if isinstance(parallel_slots, str) and parallel_slots.strip().lower() == "all":
+                workers = cap_slots
+            elif parallel_slots is None or parallel_slots == "":
+                workers = cap_slots
+            else:
+                try:
+                    workers = max(1, min(cap_slots, int(parallel_slots)))
+                except (TypeError, ValueError):
+                    raise ValueError(f"無効な parallel_slots 指定です: {parallel_slots!r}")
+            workers = min(workers, max(1, len(selected)))
+            self._progress = {"done": 0, "total": len(selected)*len(phases), "current_id": selected[0]["id"], "label": phases[0][0], "parallel_slots": workers}
 
         def _worker():
             try:
                 base_url = self._base_url_fn()
                 for phase, (name, cfg) in enumerate(phases):
                     if self._cancel.is_set(): break
-                    results = []
+                    results_by_idx: dict[int, dict[str, Any]] = {}
                     with self._lock:
                         self._progress["label"] = name
-                        self._current_results = []
-                    with LAB.scope(cfg, authorization):
-                        for idx, q in enumerate(selected):
-                            if self._cancel.is_set(): break
-                            with self._lock: self._progress["current_id"] = q["id"]
-                            result = run_single_question(base_url, q, max_tokens=max_tokens, temperature=temperature)
-                            if result.get("error"):
-                                raise RuntimeError("ベンチマークの推論に失敗しました: "+q["id"])
-                            results.append(result)
-                            with self._lock:
-                                self._current_results = list(results)
-                                self._progress["done"] = phase*len(selected)+idx+1
+                        if merge_base is None:
+                            self._current_results = []
+                    scope_cm = LAB.scope(cfg, authorization) if cfg is not None else _auth_headers_scope(authorization)
+                    with scope_cm:
+                        if workers <= 1:
+                            for idx, q in enumerate(selected):
+                                if self._cancel.is_set(): break
+                                with self._lock: self._progress["current_id"] = q["id"]
+                                result = run_single_question(base_url, q, max_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort)
+                                if result.get("error"):
+                                    raise RuntimeError("ベンチマークの推論に失敗しました: "+q["id"])
+                                results_by_idx[idx] = result
+                                ordered = [results_by_idx[k] for k in sorted(results_by_idx)]
+                                with self._lock:
+                                    if merge_base is not None:
+                                        merged_live = list(self._current_results)
+                                        pos = next((i for i, x in enumerate(merged_live) if x.get("id") == result["id"]), None)
+                                        if pos is not None:
+                                            merged_live[pos] = result
+                                        else:
+                                            merged_live.append(result)
+                                        self._current_results = merged_live
+                                    else:
+                                        self._current_results = ordered
+                                    self._progress["done"] = phase*len(selected)+len(results_by_idx)
+                        else:
+                            active_ids: set[str] = set()
+                            def _run_one(idx_q):
+                                idx, q = idx_q
+                                if self._cancel.is_set():
+                                    return idx, None
+                                with self._lock:
+                                    active_ids.add(q["id"])
+                                    self._progress["current_id"] = ", ".join(sorted(active_ids))
+                                try:
+                                    res = run_single_question(base_url, q, max_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort)
+                                finally:
+                                    with self._lock:
+                                        active_ids.discard(q["id"])
+                                        self._progress["current_id"] = ", ".join(sorted(active_ids)) or q["id"]
+                                return idx, res
+                            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="strata-eval-slot") as pool:
+                                futs = [pool.submit(contextvars.copy_context().run, _run_one, (idx, q)) for idx, q in enumerate(selected)]
+                                for fut in as_completed(futs):
+                                    idx, result = fut.result()
+                                    if result is None:
+                                        continue
+                                    if result.get("error"):
+                                        self._cancel.set()
+                                        raise RuntimeError("ベンチマークの推論に失敗しました: "+result.get("id", selected[idx]["id"]))
+                                    results_by_idx[idx] = result
+                                    ordered = [results_by_idx[k] for k in sorted(results_by_idx)]
+                                    with self._lock:
+                                        if merge_base is not None:
+                                            merged_live = list(self._current_results)
+                                            pos = next((i for i, x in enumerate(merged_live) if x.get("id") == result["id"]), None)
+                                            if pos is not None:
+                                                merged_live[pos] = result
+                                            else:
+                                                merged_live.append(result)
+                                            self._current_results = merged_live
+                                        else:
+                                            self._current_results = ordered
+                                        self._progress["done"] = phase*len(selected)+len(results_by_idx)
+                    results = [results_by_idx[k] for k in sorted(results_by_idx)]
                     if len(results)==len(selected):
-                        public = {k:v for k,v in cfg.items() if k != "adapter"}
-                        summary = summarize_results(results,label=name,loop_cfg=public)
-                        with self._lock: self._history.append(summary)
+                        public = ({k:v for k,v in cfg.items() if k != "adapter"} if cfg is not None else None)
+                        with self._lock:
+                            if merge_base is not None and merge_base in self._history:
+                                merged = list(merge_base["results"])
+                                for res_item in results:
+                                    pos = next((i for i, x in enumerate(merged) if x.get("id") == res_item["id"]), None)
+                                    if pos is not None:
+                                        merged[pos] = res_item
+                                    else:
+                                        merged.append(res_item)
+                                summary = summarize_results(merged, label=merge_base.get("label") or name, loop_cfg=public, model_name=run_model)
+                                summary["question_set"] = preset
+                                idx_h = self._history.index(merge_base)
+                                self._history[idx_h] = summary
+                                self._current_results = list(merged)
+                            else:
+                                summary = summarize_results(results, label=name, loop_cfg=public, model_name=run_model)
+                                summary["question_set"] = preset
+                                self._history.append(summary)
             except Exception as exc:
                 with self._lock: self._error = str(exc)
             finally:

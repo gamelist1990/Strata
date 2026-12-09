@@ -17,8 +17,56 @@ _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 _MAX = 32768
 
 
+EFFORT_MAP = {
+    "none": "off", "off": "off", "minimal": "off", "disabled": "off", "false": "off",
+    "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh",
+}
+
+
+def normalize_effort(kwargs):
+    """Return canonical effort ('off', 'low', 'high', 'xhigh') when explicitly requested, else None."""
+    if not kwargs:
+        return None
+    if kwargs.get("enable_thinking") is False:
+        return "off"
+    raw = kwargs.get("reasoning_effort")
+    if raw is None or raw == "":
+        return None
+    return EFFORT_MAP.get(str(raw).strip().lower())
+
+
 def wants_thinking(kwargs):
-    return kwargs.get("enable_thinking", bool(kwargs.get("reasoning_effort"))) is True
+    eff = normalize_effort(kwargs)
+    if eff == "off":
+        return False
+    if eff in ("low", "high", "xhigh"):
+        return True
+    return kwargs.get("enable_thinking", False) is True
+
+
+def apply_effort_system_prompt(messages, kwargs):
+    """Model-side Qwen4-style reasoning effort template header for Gemma 4 / Bolt."""
+    eff = normalize_effort(kwargs)
+    if eff not in ("low", "high", "xhigh"):
+        return messages
+    header = (
+        "Reasoning effort is set to low. Keep thinking brief and direct."
+        if eff == "low"
+        else f"Reasoning effort is set to {eff}."
+    )
+    out = [dict(m) for m in messages]
+    if out and out[0].get("role") == "system":
+        content = out[0].get("content", "")
+        if isinstance(content, str):
+            if "Reasoning effort is set to" not in content:
+                out[0]["content"] = f"{header}\n{content}" if content.strip() else header
+        elif isinstance(content, list):
+            has_hdr = any(isinstance(p, dict) and "Reasoning effort is set to" in str(p.get("text", "")) for p in content)
+            if not has_hdr:
+                out[0]["content"] = [{"type": "text", "text": header}] + list(content)
+    else:
+        out.insert(0, {"role": "system", "content": header})
+    return out
 
 
 def force_text(force):
@@ -90,6 +138,7 @@ class _Args:
                 out[k]=self.value(depth+1)
                 if self.eat("}"): return out
                 self.need(",")
+                if self.eat("}"): return out
         if self.eat("["):
             out=[]
             if self.eat("]"):
@@ -98,6 +147,7 @@ class _Args:
                 out.append(self.value(depth+1))
                 if self.eat("]"):return out
                 self.need(",")
+                if self.eat("]"):return out
         for key,val in (("true",True),("false",False),("null",None)):
             if self.eat(key):return val
         number=json.loads(self.word(_NUMBER))
@@ -106,7 +156,7 @@ class _Args:
         return number
 
 
-def parse_call(body,declared):
+def parse_call(body,declared,*,strict_required=True):
     if len(body)>_MAX:
         return None
     try:
@@ -119,9 +169,10 @@ def parse_call(body,declared):
         p.space()
         if p.i!=len(body) or not isinstance(args,dict):
             return None
-        required=(declared[name].get("parameters") or {}).get("required") or []
-        if not all(key in args for key in required):
-            return None
+        if strict_required:
+            required=(declared[name].get("parameters") or {}).get("required") or []
+            if not all(key in args for key in required):
+                return None
         return ToolCall(name,args)
     except (ValueError,TypeError,RecursionError):
         return None
@@ -143,8 +194,8 @@ class GemmaOutputParser:
         self.stray_think=0
         self.unread=0
         self._dialect="gemma4"
-        self.wrap_up="\n\nI have thought about this long enough; time to give my answer.\n"+CLOSE_CHANNEL+"\n"
-        self.wrap_up_short="\n"+CLOSE_CHANNEL+"\n"
+        self.wrap_up="\n\nI have thought about this long enough; time to give my answer.\n"+CLOSE_CHANNEL
+        self.wrap_up_short="\n"+CLOSE_CHANNEL
 
     def feed(self,text):
         self.buf+=text
@@ -155,16 +206,31 @@ class GemmaOutputParser:
                 # call boundary. Use the grammar to test possible endings.
                 pos=0
                 processed=False
+                relaxed=None
+                first_end=-1
                 while (end:=self.buf.find(CALL_END,pos))>=0:
-                    call=parse_call(self.buf[:end],self.declared)
+                    if first_end<0: first_end=end
+                    call=parse_call(self.buf[:end],self.declared,strict_required=True)
                     if call is not None:
                         out.append(Event("tool_call",call=call))
                         self.buf=self.buf[end+len(CALL_END):]
                         self.state="content"
                         processed=True
                         break
+                    if relaxed is None:
+                        rc=parse_call(self.buf[:end],self.declared,strict_required=False)
+                        if rc is not None:
+                            relaxed=(end,rc)
                     pos=end+len(CALL_END)
                 if processed:continue
+                if relaxed is not None:
+                    end,rc=relaxed
+                    out.append(Event("tool_call",call=rc))
+                    self.buf=self.buf[end+len(CALL_END):]
+                    self.state="content"
+                    self.rescued+=1
+                    continue
+
                 if len(self.buf)>_MAX:
                     self.buf=""
                     self.state="discard"
@@ -200,8 +266,20 @@ class GemmaOutputParser:
         return out
 
     def finish(self,_reason="stop"):
-        if self.state=="call":self.unread+=1
+        out=[]
+        if self.state=="call":
+            end=self.buf.find(CALL_END)
+            if end>=0:
+                raw_block=self.buf[:end].strip()
+                after=self.buf[end+len(CALL_END):]
+                self.unread+=1
+                if raw_block:
+                    self.refused.append(raw_block[:256])
+                if after.strip():
+                    out.append(Event("content",after))
+            else:
+                self.unread+=1
         self.buf=""
         self.pending=False
         self.clean=True
-        return []
+        return out

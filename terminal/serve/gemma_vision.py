@@ -110,18 +110,6 @@ class GemmaVision:
             raise ValueError('overlapping tensors in Gemma vision projector')
         self._lock = threading.Lock()
 
-    def encode_rgb(self, rgb):
-        """Return a contiguous [soft_tokens,2560] F32 matrix for a bounded RGB raster."""
-        if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
-            raise ValueError('expected H x W x 3 uint8 RGB')
-        height, width = rgb.shape[:2]
-        step = PATCH*MERGE
-        if (height < step or width < step or height % step or width % step
-                or height//step * (width//step) > MAX_SOFT_TOKENS):
-            raise ValueError('unsupported Gemma image grid')
-        with self._lock:
-            return self._encode(rgb, height//PATCH, width//PATCH)
-
     def _encode(self, rgb, ny, nx):
         w = self._weights
         def linear(tag, x):
@@ -155,10 +143,84 @@ class GemmaVision:
         if self.std:
             bias, scale = self.std
             x = (x-bias)*scale
-        out = _rms(x) @ self.proj.astype(np.float32).T
+        return _rms(x)
+
+    def encode_features_rgb(self, rgb):
+        """Return contiguous [soft_tokens, 768] F32 normalized SigLIP features (model-agnostic)."""
+        if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise ValueError('expected H x W x 3 uint8 RGB')
+        height, width = rgb.shape[:2]
+        step = PATCH*MERGE
+        if (height < step or width < step or height % step or width % step
+                or height//step * (width//step) > MAX_SOFT_TOKENS):
+            raise ValueError('unsupported vision image grid')
+        with self._lock:
+            feat = self._encode(rgb, height//PATCH, width//PATCH)
+        return np.ascontiguousarray(feat, dtype='<f4')
+
+    def encode_rgb(self, rgb):
+        """Return a contiguous [soft_tokens,2560] F32 matrix for a bounded RGB raster."""
+        feat = self.encode_features_rgb(rgb)
+        out = feat @ self.proj.astype(np.float32).T
         if not np.isfinite(out).all():
             raise ValueError('non-finite Gemma image embedding')
         return np.ascontiguousarray(out, dtype='<f4')
+
+
+class NanbeigeVision:
+    """Reuses the frozen SigLIP vision tower (0 MB VRAM CPU encode) + trained MLP projector for Nanbeige4.3-3B."""
+
+    MAGIC = b"NBVP0001"
+
+    def __init__(self, mmproj_path, projector_path):
+        import struct
+        self._tower = GemmaVision(mmproj_path)
+        raw = Path(projector_path).read_bytes()
+        if len(raw) < 24 or raw[:8] != self.MAGIC:
+            raise ValueError("invalid Nanbeige vision projector header")
+        in_dim, hidden_dim, out_dim, flags = struct.unpack("<IIII", raw[8:24])
+        if in_dim != WIDTH or out_dim != 3072 or hidden_dim < 256 or hidden_dim > 16384:
+            raise ValueError(f"unexpected Nanbeige vision projector dims: {in_dim}->{hidden_dim}->{out_dim}")
+        off = 24
+        def take(shape, dtype=np.float32):
+            nonlocal off
+            n = 1
+            for s in shape:
+                n *= s
+            sz = n * np.dtype(dtype).itemsize
+            if off + sz > len(raw):
+                raise ValueError("truncated Nanbeige vision projector weights")
+            arr = np.frombuffer(raw, dtype=dtype, count=n, offset=off).reshape(shape).astype(np.float32)
+            off += sz
+            return arr
+        # flags bit 0: FP16 weight storage for linear layers (biases/norms/boundaries always FP32)
+        w_dt = np.float16 if (flags & 1) else np.float32
+        self.w1 = take((hidden_dim, in_dim), w_dt)
+        self.b1 = take((hidden_dim,), np.float32)
+        self.w2 = take((out_dim, hidden_dim), w_dt)
+        self.b2 = take((out_dim,), np.float32)
+        self.ln_w = take((out_dim,), np.float32)
+        self.ln_b = take((out_dim,), np.float32)
+        self.img_start = take((1, out_dim), np.float32)
+        self.img_end = take((1, out_dim), np.float32)
+        self.out_dim = out_dim
+
+    def encode_rgb(self, rgb):
+        feat = self._tower.encode_features_rgb(rgb)  # [N, 768]
+        h = feat @ self.w1.T + self.b1
+        # Exact GELU (tanh approx matching PyTorch nn.GELU(approximate="tanh"))
+        h = (h * np.float32(0.5)) * (
+            np.float32(1.0) + np.tanh(np.float32(0.7978845608028654) * (h + np.float32(0.044715) * h * h * h))
+        )
+        y = h @ self.w2.T + self.b2
+        # LayerNorm matching PyTorch nn.LayerNorm(out_dim, eps=1e-5)
+        mean = y.mean(axis=-1, keepdims=True)
+        var = ((y - mean) ** 2).mean(axis=-1, keepdims=True)
+        y = (y - mean) / np.sqrt(var + np.float32(1e-5)) * self.ln_w + self.ln_b
+        out = np.concatenate([self.img_start, y, self.img_end], axis=0)
+        if not np.isfinite(out).all():
+            raise ValueError("non-finite Nanbeige image embedding")
+        return np.ascontiguousarray(out, dtype="<f4")
 
 
 def decode_image(source):
@@ -190,9 +252,11 @@ def decode_image(source):
 
 def splice_soft_tokens(ids, tok, encoded):
     marker = tok.special_ids["<|image|>"]
-    begin, end = tok.special_ids["<|image>"], tok.special_ids["<image|>"]
+    has_bounds = ("<|image>" in tok.special_ids and "<image|>" in tok.special_ids)
+    begin = tok.special_ids.get("<|image>")
+    end = tok.special_ids.get("<image|>")
     if ids.count(marker) != len(encoded):
-        raise ValueError("Gemma image marker count does not match the attachments")
+        raise ValueError("image marker count does not match the attachments")
     out, embeddings = [], {}
     source = iter(encoded)
     for i in ids:
@@ -200,9 +264,11 @@ def splice_soft_tokens(ids, tok, encoded):
             out.append(i)
             continue
         image = next(source)
-        out.append(begin)
+        if has_bounds:
+            out.append(begin)
         for row in image:
             embeddings[len(out)] = row.tobytes()
             out.append(0)
-        out.append(end)
+        if has_bounds:
+            out.append(end)
     return out, embeddings
