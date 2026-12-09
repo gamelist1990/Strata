@@ -198,10 +198,22 @@ int main(int argc,char** argv) {
                 }
                 if(op=="SET_LOOP") {
                     int R=0, ls=12, le=18, dec_only=1;
-                    float alpha=0.35f, omega=0.15f;
-                    if(!(in>>R>>ls>>le>>alpha>>omega>>dec_only) || in>>extra)
-                        throw std::invalid_argument("SET_LOOP R start end alpha omega decode_only");
-                    engine.set_loop(R,ls,le,alpha,omega,dec_only!=0);
+                    float alpha=0.35f, omega=0.15f, margin_thr=0.0f;
+                    if(!(in>>R>>ls>>le>>alpha>>omega>>dec_only))
+                        throw std::invalid_argument("SET_LOOP R start end alpha omega decode_only [margin_threshold]");
+                    if(in>>margin_thr) {
+                        if(in>>extra) throw std::invalid_argument("SET_LOOP too many args");
+                    }
+                    engine.set_loop(R,ls,le,alpha,omega,dec_only!=0,margin_thr);
+                    std::cout<<"OK\n"<<std::flush;
+                    continue;
+                }
+                if(op=="SET_SLOT_LOOP") {
+                    unsigned slot=0;
+                    int R=-1;
+                    if(!(in>>slot>>R) || in>>extra)
+                        throw std::invalid_argument("SET_SLOT_LOOP slot R");
+                    engine.set_slot_loop(slot,R);
                     std::cout<<"OK\n"<<std::flush;
                     continue;
                 }

@@ -96,6 +96,8 @@ class DevicePrefixState {
         size_t bytes=0;
         std::vector<std::vector<PagedCache::Page>> pages;
         std::vector<Local> local;
+        std::vector<std::vector<PagedCache::Page>> loop_pages;
+        std::vector<Local> loop_local;
     };
     struct PersistHeader {
         char magic[4];
@@ -116,7 +118,9 @@ public:
     size_t local_bytes()const{return used_;}
     uint64_t save(const std::vector<std::unique_ptr<Cache>>& local,
                   const std::vector<std::unique_ptr<PagedCache>>& full,
-                  unsigned slot,unsigned pos,cudaStream_t stream) {
+                  unsigned slot,unsigned pos,cudaStream_t stream,
+                  const std::vector<std::unique_ptr<Cache>>* loop_local=nullptr,
+                  const std::vector<std::unique_ptr<PagedCache>>* loop_full=nullptr) {
         if(!limit_ || !stream || !pos || pos%kv_page_tokens || entries_.size()>=64)
             return 0;
         Snapshot candidate;
@@ -127,24 +131,40 @@ public:
         for(size_t j=0;j<full.size();++j) if(full[j]) {
             paged=true;
             const auto& owned=full[j]->pages.at(slot);
-            // Only the current complete page boundary can be captured.
-            // Copying an earlier boundary would snapshot the wrong ring.
             if(owned.size()!=pos/kv_page_tokens) return 0;
             candidate.pages[j]=owned;
         }
         if(!paged || serial_==std::numeric_limits<uint64_t>::max()) return 0;
+        if(loop_full && !loop_full->empty()) {
+            candidate.loop_pages.resize(loop_full->size());
+            for(size_t j=0;j<loop_full->size();++j) if((*loop_full)[j]) {
+                const auto& owned=(*loop_full)[j]->pages.at(slot);
+                if(owned.size()!=pos/kv_page_tokens) return 0;
+                candidate.loop_pages[j]=owned;
+            }
+        }
         for(size_t j=0;j<local.size();++j) if(local[j]) {
             const auto& c=*local[j];
             if(slot>=static_cast<unsigned>(c.batch) || c.capacity>gemma_sliding_window+gemma_prefill_columns-1)
                 throw std::invalid_argument("Gemma4: invalid prefix local cache");
-            // Don't copy unused GPU rows that may have stale data.
             const auto keep=std::min(pos,static_cast<unsigned>(c.capacity));
             const size_t bytes=static_cast<size_t>(keep)*2*c.width*sizeof(float);
             candidate.local[j].bytes_per_side=bytes;
             candidate.bytes+=2*bytes;
         }
+        if(loop_local && !loop_local->empty()) {
+            candidate.loop_local.resize(loop_local->size());
+            for(size_t j=0;j<loop_local->size();++j) if((*loop_local)[j]) {
+                const auto& c=*(*loop_local)[j];
+                const auto keep=std::min(pos,static_cast<unsigned>(c.capacity));
+                const size_t bytes=static_cast<size_t>(keep)*2*c.width*sizeof(float);
+                candidate.loop_local[j].bytes_per_side=bytes;
+                candidate.bytes+=2*bytes;
+            }
+        }
         if(candidate.bytes>limit_-used_) return 0;
         for(auto& l:candidate.local) if(l.bytes_per_side) l.kv.resize(2*l.bytes_per_side);
+        for(auto& l:candidate.loop_local) if(l.bytes_per_side) l.kv.resize(2*l.bytes_per_side);
         try {
             for(size_t j=0;j<local.size();++j) if(local[j]) {
                 const auto& c=*local[j]; auto& data=candidate.local[j];
@@ -153,6 +173,16 @@ public:
                 check(cudaMemcpyAsync(data.kv.data()+data.bytes_per_side,
                                       static_cast<const float*>(c.v.p)+slot*c.stride,
                                       data.bytes_per_side,cudaMemcpyDeviceToHost,stream));
+            }
+            if(loop_local && !loop_local->empty()) {
+                for(size_t j=0;j<loop_local->size();++j) if((*loop_local)[j]) {
+                    const auto& c=*(*loop_local)[j]; auto& data=candidate.loop_local[j];
+                    check(cudaMemcpyAsync(data.kv.data(),static_cast<const float*>(c.k.p)+slot*c.stride,
+                                          data.bytes_per_side,cudaMemcpyDeviceToHost,stream));
+                    check(cudaMemcpyAsync(data.kv.data()+data.bytes_per_side,
+                                          static_cast<const float*>(c.v.p)+slot*c.stride,
+                                          data.bytes_per_side,cudaMemcpyDeviceToHost,stream));
+                }
             }
             check(cudaStreamSynchronize(stream));
         } catch(...) { cudaStreamSynchronize(stream);throw; }
@@ -163,12 +193,15 @@ public:
     }
 
     unsigned restore(uint64_t handle,const std::vector<std::unique_ptr<Cache>>& local,
-                     const std::vector<std::unique_ptr<PagedCache>>& full,unsigned slot,cudaStream_t stream) {
+                     const std::vector<std::unique_ptr<PagedCache>>& full,unsigned slot,cudaStream_t stream,
+                     const std::vector<std::unique_ptr<Cache>>* loop_local=nullptr,
+                     const std::vector<std::unique_ptr<PagedCache>>* loop_full=nullptr,
+                     bool* restored_loop_out=nullptr) {
+        if(restored_loop_out) *restored_loop_out=false;
         auto found=entries_.find(handle);
         if(found==entries_.end() || !stream) return 0;
         const auto& snap=found->second;
         if(snap.local.size()!=local.size() || snap.pages.size()!=full.size()) return 0;
-        // Prepare and validate the entire table before modifying a slot.
         auto pages=snap.pages;
         std::vector<std::vector<void*>> addresses(full.size());
         for(size_t j=0;j<full.size();++j) {
@@ -183,6 +216,22 @@ public:
             if(slot>=static_cast<unsigned>(local[j]->batch) ||
                snap.local[j].bytes_per_side>local[j]->stride*sizeof(float)) return 0;
         }
+        const bool has_loop_snap = loop_full && loop_local &&
+            snap.loop_pages.size()==loop_full->size() && snap.loop_local.size()==loop_local->size();
+        auto lpages = has_loop_snap ? snap.loop_pages : std::vector<std::vector<PagedCache::Page>>{};
+        std::vector<std::vector<void*>> laddresses(has_loop_snap ? loop_full->size() : 0);
+        bool loop_ok = has_loop_snap;
+        if(loop_ok) {
+            for(size_t j=0;j<loop_full->size();++j) {
+                if(bool((*loop_full)[j])!=!lpages[j].empty()) { loop_ok=false; break; }
+                if(!(*loop_full)[j]) continue;
+                if(lpages[j].size()>(*loop_full)[j]->table_stride) { loop_ok=false; break; }
+                for(const auto& page:lpages[j]) laddresses[j].push_back(page->p);
+            }
+            for(size_t j=0;loop_ok && j<loop_local->size();++j) {
+                if(bool((*loop_local)[j])!=!snap.loop_local[j].kv.empty()) { loop_ok=false; break; }
+            }
+        }
         try {
             for(size_t j=0;j<full.size();++j) if(full[j])
                 check(cudaMemcpyAsync(full[j]->table(slot),addresses[j].data(),
@@ -194,9 +243,25 @@ public:
                 check(cudaMemcpyAsync(c.v.f()+slot*c.stride,data.kv.data()+data.bytes_per_side,
                                       data.bytes_per_side,cudaMemcpyHostToDevice,stream));
             }
+            if(loop_ok) {
+                for(size_t j=0;j<loop_full->size();++j) if((*loop_full)[j])
+                    check(cudaMemcpyAsync((*loop_full)[j]->table(slot),laddresses[j].data(),
+                                          laddresses[j].size()*sizeof(void*),cudaMemcpyHostToDevice,stream));
+                for(size_t j=0;j<loop_local->size();++j) if((*loop_local)[j]) {
+                    auto& c=*(*loop_local)[j];const auto& data=snap.loop_local[j];
+                    check(cudaMemcpyAsync(c.k.f()+slot*c.stride,data.kv.data(),
+                                          data.bytes_per_side,cudaMemcpyHostToDevice,stream));
+                    check(cudaMemcpyAsync(c.v.f()+slot*c.stride,data.kv.data()+data.bytes_per_side,
+                                          data.bytes_per_side,cudaMemcpyHostToDevice,stream));
+                }
+            }
             check(cudaStreamSynchronize(stream));
         } catch(...) {cudaStreamSynchronize(stream);throw;}
         for(size_t j=0;j<full.size();++j) if(full[j]) full[j]->pages[slot]=std::move(pages[j]);
+        if(loop_ok) {
+            for(size_t j=0;j<loop_full->size();++j) if((*loop_full)[j]) (*loop_full)[j]->pages[slot]=std::move(lpages[j]);
+            if(restored_loop_out) *restored_loop_out=true;
+        }
         return snap.pos;
     }
 
@@ -204,6 +269,7 @@ public:
         auto found=entries_.find(handle);
         if(found==entries_.end() || !stream || path.empty()) return false;
         const auto& snap=found->second;
+        if(!snap.loop_pages.empty()) return false;
         const size_t pbytes=kv_page_f16_bytes(512);
         uint32_t n_full=0, n_pages=0, n_local=0;
         for(const auto& vp:snap.pages) if(!vp.empty()) { ++n_full; n_pages=static_cast<uint32_t>(vp.size()); }

@@ -579,6 +579,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(strata-gemma4-worker PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(strata-gemma4-worker PRIVATE
       strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+    add_executable(strata-dense-worker EXCLUDE_FROM_ALL
+      src/program/dense_worker.cpp ${_gemma4_dense_cuda_sources}
+      src/kernels/cuda/nanbeige_cuda_ops.cu
+      src/kernels/cuda/nanbeige_dflash2.cu)
+    target_include_directories(strata-dense-worker PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata-dense-worker PRIVATE
+      strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
     add_executable(gemma4_prefix_snapshot_test EXCLUDE_FROM_ALL
       tests/cuda/gemma4_prefix_snapshot_test.cpp src/kernels/cuda/gemma4_dense_ops.cu)
     target_include_directories(gemma4_prefix_snapshot_test PRIVATE

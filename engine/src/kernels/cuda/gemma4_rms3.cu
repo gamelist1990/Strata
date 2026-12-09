@@ -1,6 +1,7 @@
 #include "strata/core/gemma4_rms3.hpp"
 #include <cfloat>
 #include <cmath>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -332,6 +333,70 @@ __global__ void loop_ws_apply_b_kernel(float* x,const float* anchor,const float*
     const float zscale=s1[0];
     for(int i=tid;i<width;i+=blockDim.x) xr[i]*=zscale;
 }
+__global__ void loop_add_bias_kernel(float* __restrict__ x,const float* __restrict__ bias,int width) {
+    const int row=blockIdx.x;
+    float* xr=x+size_t(row)*width;
+    for(int i=threadIdx.x;i<width;i+=blockDim.x) xr[i]+=bias[i];
+}
+__global__ void lora_proj_a_f16_kernel(const float* __restrict__ in,const __half* __restrict__ w_a,
+                                       float* __restrict__ scratch,int in_dim,int rank) {
+    const int row=blockIdx.y;
+    const int r=blockIdx.x;
+    const int tid=threadIdx.x;
+    const float* x=in+size_t(row)*in_dim;
+    const __half* wa=w_a+size_t(r)*in_dim;
+    float acc=0.f;
+    for(int i=tid;i<in_dim;i+=blockDim.x) acc=fmaf(x[i],__half2float(wa[i]),acc);
+    acc=warp_sum3(acc);
+    __shared__ float s[8];
+    if((tid&31)==0) s[tid>>5]=acc;
+    __syncthreads();
+    if(tid<8) {
+        float v=s[tid];
+        for(int off=4;off;off>>=1) v+=__shfl_down_sync(0xff,v,off);
+        if(tid==0) scratch[size_t(row)*rank+r]=v;
+    }
+}
+__global__ void lora_proj_b_f16_kernel(float* __restrict__ out,const __half* __restrict__ w_b,
+                                       const float* __restrict__ scratch,int out_dim,int rank) {
+    const int row=blockIdx.y;
+    const int o=blockIdx.x*blockDim.x+threadIdx.x;
+    if(o>=out_dim) return;
+    const float* h=scratch+size_t(row)*rank;
+    const __half* wb=w_b+size_t(o)*rank;
+    float acc=0.f;
+    for(int r=0;r<rank;++r) acc=fmaf(__half2float(wb[r]),h[r],acc);
+    out[size_t(row)*out_dim+o]+=acc;
+}
+__global__ void logits_top1_top2_margin_kernel(const float* __restrict__ logits,int vocab,float* __restrict__ margins) {
+    const int row=blockIdx.x;
+    const int tid=threadIdx.x;
+    const float* lr=logits+size_t(row)*vocab;
+    float m1=-FLT_MAX, m2=-FLT_MAX;
+    for(int i=tid;i<vocab;i+=256) {
+        const float v=lr[i];
+        if(v>m1) { m2=m1; m1=v; }
+        else if(v>m2) { m2=v; }
+    }
+    for(int off=16;off;off>>=1) {
+        const float o1=__shfl_down_sync(0xffffffff,m1,off);
+        const float o2=__shfl_down_sync(0xffffffff,m2,off);
+        if(o1>m1) { m2=fmaxf(m1,o2); m1=o1; }
+        else if(o1>m2) { m2=o1; }
+    }
+    __shared__ float sm1[8], sm2[8];
+    if((tid&31)==0) { sm1[tid>>5]=m1; sm2[tid>>5]=m2; }
+    __syncthreads();
+    if(tid==0) {
+        float b1=-FLT_MAX, b2=-FLT_MAX;
+        for(int w=0;w<8;++w) {
+            const float o1=sm1[w], o2=sm2[w];
+            if(o1>b1) { b2=fmaxf(b1,o2); b1=o1; }
+            else if(o1>b2) { b2=o1; }
+        }
+        margins[row]=(isfinite(b1) && isfinite(b2)) ? (b1-b2) : 0.f;
+    }
+}
 __global__ void rms_add_rms_kernel(float* __restrict__ x,float* __restrict__ y,
                                    const float* __restrict__ w_post,const float* __restrict__ w_next,
                                    int width,float eps) {
@@ -537,6 +602,31 @@ void loop_workspace_entry(float* x,const float* anchor,const float* w_a,const fl
     dim3 grid_a(rank, rows);
     loop_ws_proj_a_kernel<<<grid_a,256,0,s>>>(x,anchor,w_a,scratch,width,rank);
     loop_ws_apply_b_kernel<<<rows,256,0,s>>>(x,anchor,w_b,scratch,g_state,g_mix,width,rank);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void loop_add_bias(float* x,const float* bias,int rows,int width,void* stream) {
+    if(!x || !bias || !stream || rows<1 || width<1) throw std::invalid_argument("Gemma4: invalid loop_add_bias");
+    loop_add_bias_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,bias,width);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void lora_add_f16(const float* in,float* out,const void* w_a_f16,const void* w_b_f16,
+                  int rows,int in_dim,int out_dim,int rank,float* scratch,void* stream) {
+    if(!in || !out || !w_a_f16 || !w_b_f16 || !scratch || !stream || rows<1 || in_dim<1 || out_dim<1 || rank<1)
+        throw std::invalid_argument("Gemma4: invalid lora_add_f16");
+    auto s=static_cast<cudaStream_t>(stream);
+    dim3 ga(rank,rows);
+    lora_proj_a_f16_kernel<<<ga,256,0,s>>>(in,static_cast<const __half*>(w_a_f16),scratch,in_dim,rank);
+    dim3 gb((out_dim+255)/256,rows);
+    lora_proj_b_f16_kernel<<<gb,256,0,s>>>(out,static_cast<const __half*>(w_b_f16),scratch,out_dim,rank);
+    const auto rc=cudaGetLastError();
+    if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+void logits_top1_top2_margin(const float* logits,int rows,int vocab,float* d_margins,void* stream) {
+    if(!logits || !d_margins || !stream || rows<1 || vocab<2)
+        throw std::invalid_argument("Gemma4: invalid logits_top1_top2_margin");
+    logits_top1_top2_margin_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(logits,vocab,d_margins);
     const auto rc=cudaGetLastError();
     if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }

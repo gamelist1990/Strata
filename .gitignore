@@ -124,3 +124,13 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# Model weights, Loop/Vision adapters, backups, and relay secrets (never commit)
+adapters/
+*.gguf
+*.gloop
+*.safetensors
+*.pt
+*.bak*
+*relay.key
+nanbeige_vision_proj*.bin
