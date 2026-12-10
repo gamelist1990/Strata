@@ -1371,13 +1371,55 @@ function renderMcp() {
 // A few documented keys of the run config (strata-<model>.json), for every client, from the next start on.  The
 // server lists them, checks every value and keeps every other key of the file as it is.
 let cfgKeys = [];
+let cfgPresets = [];
+function updateCfgPresetHighlight() {
+  const box = $("cfg-profile");
+  if (!box) return;
+  box.querySelectorAll(".cfg-preset").forEach((btn) => {
+    const p = cfgPresets.find((x) => x.id === btn.dataset.preset);
+    if (!p) return;
+    const match = Object.entries(p.values || {}).every(([k, want]) => {
+      const idx = cfgKeys.findIndex((x) => x.key === k);
+      if (idx < 0) return true;
+      const cur = configValue(cfgKeys[idx], $(`cfg-${idx}`));
+      return JSON.stringify(cur) === JSON.stringify(want ?? null);
+    });
+    btn.classList.toggle("is-active", match);
+  });
+}
 async function loadConfig() {
   let r;
   try { r = await fetch("config", {headers: headers()}); } catch (e) { return; }
   if (!r.ok) { $("cfg-card").hidden = true; return; }       // no run config, an older server, or no key yet
   const c = await r.json();
   cfgKeys = c.keys || [];
+  cfgPresets = c.presets || [];
   $("cfg-file").textContent = c.file || "";
+  const profEl = $("cfg-profile");
+  if (profEl) {
+    if (c.model) {
+      const ctxTxt = c.model.context ? `${Math.round(c.model.context / 1024)}K ctx` : "";
+      const parTxt = c.model.parallel ? `並列 ${c.model.parallel}` : "";
+      const meta = [ctxTxt, parTxt].filter(Boolean).join(" · ");
+      const presetsHtml = cfgPresets.length
+        ? `<div class="cfg-presets"><span class="muted small">速度維持プリセット:</span>` +
+          cfgPresets.map((p) => `<button type="button" class="cfg-preset" data-preset="${esc(p.id)}" title="${esc(p.desc || "")}">${esc(p.label)}</button>`).join("") +
+          `</div>`
+        : "";
+      profEl.innerHTML =
+        `<div class="cfg-profile__head">` +
+          `<span class="cfg-profile__name">${esc(c.model.name || c.model.id)}</span>` +
+          `<span class="st-badge st-badge--ok">${esc(c.model.badge || "速度最適化ロック済み")}</span>` +
+          (meta ? `<span class="cfg-profile__meta">${esc(meta)}</span>` : "") +
+        `</div>` +
+        (c.model.summary ? `<div class="cfg-profile__summary">${esc(c.model.summary)}</div>` : "") +
+        presetsHtml;
+      profEl.hidden = false;
+    } else {
+      profEl.innerHTML = "";
+      profEl.hidden = true;
+    }
+  }
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
     const id = `cfg-${i}`, v = k.value;
     let input;
@@ -1393,6 +1435,26 @@ async function loadConfig() {
     }
     return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}<code>${esc(k.key)}</code></label>${input}`;
   }).join("");
+  if (profEl && cfgPresets.length) {
+    profEl.querySelectorAll(".cfg-preset").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = cfgPresets.find((x) => x.id === btn.dataset.preset);
+        if (!p) return;
+        Object.entries(p.values || {}).forEach(([k, val]) => {
+          const idx = cfgKeys.findIndex((x) => x.key === k);
+          if (idx < 0) return;
+          const el = $(`cfg-${idx}`);
+          if (!el) return;
+          el.value = val == null ? "" : String(val);
+        });
+        updateCfgPresetHighlight();
+        $("cfg-msg").textContent = `「${p.label}」をフォームに反映しました。「保存」で設定ファイルに書き込まれます。`;
+      });
+    });
+    $("cfg-form").addEventListener("input", updateCfgPresetHighlight);
+    $("cfg-form").addEventListener("change", updateCfgPresetHighlight);
+    updateCfgPresetHighlight();
+  }
   $("cfg-card").hidden = false;
 }
 function configValue(k, el) {
@@ -2540,6 +2602,7 @@ async function switchMainModel(targetId, targetParallel) {
     await loadHealth();
     await poll();
     renderMainModelsUI();
+    await loadConfig();
     if (tab === "eval") await pollEvalStatus();
   } catch (e) {
     const msg = String(e.message || e);
