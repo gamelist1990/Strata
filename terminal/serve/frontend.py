@@ -2514,19 +2514,13 @@ class OutputParser:
                 self.sp += len(rest) - len(stripped)
                 got = None
                 if self.recover and stripped.startswith("{") and not self.sset:
-                    # #6022: `<function=T>{"k": v}</function>`: the JSON object is the call's arguments (as parse_tool_call reads it), held until whole
-                    props = self._schema_props(self.scall.name)
-                    whole = json_args(ARGS_START + stripped, props)
-                    if whole is None:
-                        return out
-                    tail = stripped[whole[1] - len(ARGS_START):].strip()
-                    if tail == "" or tail.startswith(FUNC_END) or FUNC_END.startswith(tail):
-                        for k, v in whole[0].items():
-                            self.sheld.pop(k, None)
-                            self.sheld[k] = v
-                            self.sset.add(k)
-                        self.sp += whole[1] - len(ARGS_START)
-                        continue
+                    # #6022 + live streaming: `<function=T>{"k": v}</function>` streams JSON deltas live instead of buffering
+                    self.sp += 1                      # opening '{' was already emitted by tool_start
+                    self.ss = "json_obj"
+                    self._jdepth = 1
+                    self._jin_str = False
+                    self._jesc = False
+                    continue
                 if self.recover and (stripped.startswith(ARGS_START) or (stripped and ARGS_START.startswith(stripped))):
                     # #6032 R3: the arguments as one JSON object: held until it is whole, then sent with the call's
                     # other non-string values when it closes (as parse_tool_call reads it); a cut one sends nothing
@@ -2692,6 +2686,40 @@ class OutputParser:
                     self.sset.add(self.sraw_pname)
                 self.sp += end + close_len(rest, end, self.scloser)
                 self.ss = "between"
+            elif self.ss == "json_obj":
+                if not rest:
+                    return out
+                emit_end = 0
+                closed = False
+                for idx_c, ch in enumerate(rest):
+                    if self._jin_str:
+                        if self._jesc:
+                            self._jesc = False
+                        elif ch == "\\":
+                            self._jesc = True
+                        elif ch == '"':
+                            self._jin_str = False
+                    else:
+                        if ch == '"':
+                            self._jin_str = True
+                        elif ch == "{":
+                            self._jdepth += 1
+                        elif ch == "}":
+                            self._jdepth -= 1
+                            if self._jdepth == 0:
+                                emit_end = idx_c      # do not emit final '}' here; _close_scan appends '}'
+                                closed = True
+                                break
+                    emit_end = idx_c + 1
+                if emit_end > 0:
+                    args(rest[:emit_end])
+                    self.sp += emit_end
+                    self.sfirst = False
+                if closed:
+                    self.sp += 1                      # consume closing '}'
+                    self.ss = "between"
+                    continue
+                return out
             else:
                 return out
 

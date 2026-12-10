@@ -133,6 +133,55 @@ class ToolDeltaStreamingTests(unittest.TestCase):
         self.assertGreater(len(chunks2), 20)
         self.assertEqual(json.loads("".join(chunks2)), {"patch": PATCH, "dry_run": True, "meta": {"k": 1}})
 
+    def test_responses_function_json_object_streams_live_before_close(self):
+        req = {
+            "model": "m",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "create",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                }
+            ],
+        }
+        tools, names, _ = R.request_tools(req)
+        parser = OutputParser(thinking=True, tools=tools, stream_tools=True, recover=True)
+        asm = R.Assembler(req, "m", 10, names, False)
+        body = '{"path": "config.js", "content": "export const VERSION = 1;\\nexport const DEBUG = false;\\n"}'
+        raw_head = f"</think>\n\n<tool_call>\n<function=create>\n{body}"
+        deltas = []
+        done_args = None
+        for ch in raw_head:
+            for ev in parser.feed(ch):
+                for re in asm.feed(ev):
+                    if re["type"] == "response.function_call_arguments.delta":
+                        deltas.append(re["delta"])
+                    elif re["type"] == "response.function_call_arguments.done":
+                        done_args = re["arguments"]
+        self.assertGreater(len(deltas), 10, "JSON-object tool args must stream live before </function>")
+        for ch in "\n</function>\n</tool_call>":
+            for ev in parser.feed(ch):
+                for re in asm.feed(ev):
+                    if re["type"] == "response.function_call_arguments.delta":
+                        deltas.append(re["delta"])
+                    elif re["type"] == "response.function_call_arguments.done":
+                        done_args = re["arguments"]
+        for ev in parser.finish():
+            for re in asm.feed(ev):
+                if re["type"] == "response.function_call_arguments.delta":
+                    deltas.append(re["delta"])
+                elif re["type"] == "response.function_call_arguments.done":
+                    done_args = re["arguments"]
+        expected = json.loads(body)
+        self.assertEqual(json.loads("".join(deltas)), expected)
+        self.assertEqual(json.loads(done_args), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -572,8 +572,9 @@ function hwSample(win, last, now, hw, working) {
   const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
   if (!working || !w) return win;
   const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
-  if (!g.length && hw.gpu_power == null) return win;
-  win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
+  const pVal = hw.system_power != null ? hw.system_power : hw.gpu_power;
+  if (!g.length && pVal == null) return win;
+  win.push({w, t: g.map((x) => x.temp), p: pVal, names: g.map((x) => x.name)});
   return win.length > 21600 ? win.slice(-18000) : win;
 }
 const spanText = (s) => (s < 90 ? `${fmt(s)} s` : s < 5400 ? `${fmt(s / 60)} min` : `${fmt(s / 3600, 1)} h`);
@@ -1029,12 +1030,18 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
             multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : unread(hw.gpu_temp) ? "not available" : "",
             unread(hw.gpu_temp) ? st.gpu_note : "");
   spark("sp-temp", h.gpu_temp, 90);
-  setMetric("power", hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
-            multi ? per((g) => (g.power == null ? "–" : `${fmt(g.power)} W` +
-                                             (g.power_limit ? ` of ${fmt(g.power_limit)} W limit` : "")))
-                  : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit` : unread(hw.gpu_power) ? "not available" : "",
-            unread(hw.gpu_power) ? st.gpu_note : "");
-  spark("sp-power", h.gpu_power, hw.gpu_power_limit);
+  const sysP = hw.system_power != null ? hw.system_power : hw.gpu_power;
+  const estTag = hw.gpu_power_estimated ? " (推定)" : "";
+  const pSub = multi
+    ? per((g) => (g.power == null ? "–" : `${fmt(g.power)} W` + (g.power_limit ? ` of ${fmt(g.power_limit)} W limit` : "")))
+    : (hw.apu_power != null && hw.gpu_power != null)
+      ? `GPU ${fmt(hw.gpu_power)} W${estTag} · MiniPC ${fmt(hw.apu_power)} W`
+      : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit${estTag}`
+      : unread(hw.gpu_power) ? "not available" : "";
+  setMetric("power", sysP == null ? null : fmt(sysP), "W", pSub, unread(hw.gpu_power) ? st.gpu_note : "");
+  const pSeries = (h.system_power && h.system_power.some((v) => v != null)) ? h.system_power : h.gpu_power;
+  const pCap = (hw.gpu_power_limit || 180) + (hw.apu_power != null ? 65 : 0);
+  spark("sp-power", pSeries, pCap);
   // each card trains its own link: with several cards the big number is the weakest card's and the line under it
   // names every card, because one card's "Gen5 x8" said nothing about a second card trained down to x4
   // (the per-card words follow the big number's rule: the link the card trained, not the lower one it idles at)

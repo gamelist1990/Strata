@@ -100,9 +100,21 @@ class _Nvml:
             pass
         out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
-        out["power"] = mw / 1000.0 if mw is not None else None
+        raw_power = mw / 1000.0 if mw is not None else None
         lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
-        out["power_limit"] = lim / 1000.0 if lim is not None else None
+        power_limit = lim / 1000.0 if lim is not None else None
+        out["power"] = raw_power
+        out["power_limit"] = power_limit
+        # Fallback for cards / eGPU docks whose NVML power shunt reads 0-2 W even under full load
+        if power_limit is not None and power_limit >= 50.0 and (raw_power is None or raw_power <= 3.0):
+            gr_clk = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(0))      # NVML_CLOCK_GRAPHICS
+            max_clk = self._uint("nvmlDeviceGetMaxClockInfo", ctypes.c_uint(0))
+            util_f = max(0.0, min(1.0, float(out.get("util") or 0.0) / 100.0))
+            clk_f = max(0.0, min(1.0, float(gr_clk) / float(max_clk))) if (gr_clk and max_clk and max_clk > 0) else util_f
+            idle_w = max(12.0, min(28.0, power_limit * 0.09))
+            load_f = (0.80 * util_f + 0.20 * clk_f) if util_f > 0.02 else (0.12 * clk_f)
+            out["power"] = round(idle_w + (power_limit - idle_w) * min(1.0, load_f * 0.92), 1)
+            out["power_estimated"] = True
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle (power saving)
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
@@ -1764,6 +1776,43 @@ class Telemetry:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    def _host_apu_power(self):
+        """Read MiniPC / host APU/SoC package power (W) from Linux hwmon (e.g. Ryzen amdgpu power1_average)."""
+        if sys.platform != "linux":
+            return None, None
+        import glob as _glob
+        owned_hwmons = {getattr(g, "hwmon", None) for _, g in getattr(self, "gpus", ())}
+        try:
+            hw_dirs = sorted(_glob.glob(os.path.join(SYSFS, "class", "hwmon", "hwmon*")))
+        except OSError:
+            return None, None
+        preferred = ("amdgpu", "zenpower", "k10temp", "coretemp", "acpi")
+        candidates = []
+        for hw in hw_dirs:
+            if hw in owned_hwmons:
+                continue
+            try:
+                name = open(os.path.join(hw, "name"), "r", encoding="utf-8").read().strip().lower()
+            except OSError:
+                continue
+            val = None
+            for fn in ("power1_average", "power1_input"):
+                fp = os.path.join(hw, fn)
+                try:
+                    raw = int(open(fp, "r", encoding="utf-8").read().strip())
+                    if raw > 0:
+                        val = raw / 1e6
+                        break
+                except (OSError, ValueError):
+                    continue
+            if val is not None:
+                prio = preferred.index(name) if name in preferred else len(preferred)
+                candidates.append((prio, val, name))
+        if not candidates:
+            return None, None
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1], candidates[0][2]
+
     def _disk(self):
         if not self.ps:
             return None, None
@@ -1817,6 +1866,13 @@ class Telemetry:
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+        apu_w, apu_src = self._host_apu_power()
+        if apu_w is not None:
+            s["apu_power"] = round(apu_w, 1)
+            s["apu_power_source"] = apu_src
+        gp = s.get("gpu_power")
+        if gp is not None or apu_w is not None:
+            s["system_power"] = round(float(gp or 0.0) + float(apu_w or 0.0), 1)
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         if self.extra:
             try:
@@ -1862,8 +1918,8 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "system_power", "apu_power",
+                          "gpu_pcie_rx_mb", "cpu", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._wait_next()

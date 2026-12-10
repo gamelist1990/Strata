@@ -939,6 +939,7 @@ class StrataEngine:
         self.prefill_combo = None        # COMBO: live RTX + iGPU/AVX-512 work-stealing telemetry (both single & parallel)
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
+        self._pp_ts = 0.0                # monotonic timestamp of last PP update (for smooth COMBO interpolation)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
         self.last_err = None
@@ -1373,6 +1374,47 @@ class StrataEngine:
         status = engine_exit_words(rc) if rc is not None else "process exited; status unavailable"
         tail = self._crash_tail()
         return EngineDied(f"the engine stopped unexpectedly ({status})" + (f": {tail}" if tail else ""))
+
+    def clear_prefix_cache(self) -> dict:
+        """Reset live KV state, checkpoints, and parked conversation caches without restarting the engine."""
+        if self.proc is None or self.ended or self.proc.poll() is not None:
+            self.reused = 0
+            self.progress = None
+            self.prefill_combo = None
+            return {"live_tokens": 0, "checkpoints": 0, "parked": 0, "status": "idle"}
+        with self._exclusive_control():
+            if self.proc is None or self.ended or self.proc.poll() is not None:
+                return {"live_tokens": 0, "checkpoints": 0, "parked": 0, "status": "idle"}
+            try:
+                self.proc.stdin.write("CLEAR_KV\n")
+                self.proc.stdin.flush()
+            except OSError:
+                raise self._engine_died() from None
+            deadline = time.monotonic() + 15.0
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("KV cache reset timed out waiting for engine")
+                try:
+                    line = self.lines.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("KV cache reset timed out waiting for engine") from None
+                if line is None:
+                    raise self._engine_died()
+                f = line.split()
+                head = f[0] if f else ""
+                if head == "CLEARED" and len(f) >= 4:
+                    self.reused = 0
+                    self.progress = None
+                    self.prefill_combo = None
+                    return {"live_tokens": int(f[1]), "checkpoints": int(f[2]), "parked": int(f[3]), "status": "cleared"}
+                if head == "ERR":
+                    # Older binary without CLEAR_KV support: gracefully unload so next request starts with clean KV
+                    self.unload()
+                    self.reused = 0
+                    self.progress = None
+                    self.prefill_combo = None
+                    return {"live_tokens": 0, "checkpoints": 0, "parked": 0, "status": "restarted"}
 
     def unload(self):
         """Release GPU/RAM between requests, retaining the spawn config for automatic reloading."""
@@ -1867,6 +1909,7 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
+                    self._pp_ts = time.monotonic()
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                 if not stopped and cancel.is_set():
@@ -3124,6 +3167,7 @@ class StrataEngine:
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
+                        self._pp_ts = time.monotonic()
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
@@ -6422,8 +6466,23 @@ class Service:
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
-        if state == "reading" and progress:
-            live["prompt_read"], live["prompt_total"] = progress
+        if state == "reading":
+            combo = live.get("prefill_combo")
+            pp_ts = float(getattr(self.engine, "_pp_ts", 0.0) or 0.0)
+            p_read, p_total = progress if progress else (int(live.get("reused") or 0), int(s.get("prompt_tokens") or 0))
+            if (isinstance(combo, dict) and combo.get("active")
+                    and combo.get("total_layers", 0) > 0
+                    and combo.get("ts", 0.0) >= pp_ts):
+                c_tok = int(combo.get("tokens") or 0)
+                if p_total <= 0 and c_tok > 0:
+                    p_total = c_tok
+                c_frac = min(1.0, max(0.0, float(combo.get("layer", 0)) / float(combo["total_layers"])))
+                if c_tok > 0 and p_total > 0 and p_read < p_total:
+                    p_read = min(p_total, max(p_read, p_read + int(round(c_tok * c_frac))))
+                if combo.get("tok_s") and combo["tok_s"] > 0:
+                    live["prefill_tok_s_mean"] = round(float(combo["tok_s"]), 1)
+            if p_total > 0:
+                live["prompt_read"], live["prompt_total"] = p_read, p_total
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -10132,6 +10191,10 @@ def make_handler(svc: Service):
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             if limits:
                 try:
                     self.connection.settimeout(min(limits))
