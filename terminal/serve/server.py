@@ -936,6 +936,7 @@ class StrataEngine:
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
+        self.prefill_combo = None        # COMBO: live RTX + iGPU/AVX-512 work-stealing telemetry (both single & parallel)
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
@@ -980,6 +981,9 @@ class StrataEngine:
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
+        env = dict(env) if env is not None else os.environ.copy()
+        env.setdefault("STRATA_LM_COMBO", "1")
+        env.setdefault("STRATA_COMBO_TELEMETRY", "1")
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
@@ -1227,6 +1231,10 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("COMBO "):
+                if self.proc is proc:
+                    self._parse_combo(line)
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -1852,6 +1860,9 @@ class StrataEngine:
                     send_stop()
                     stopped = True
                 yield False                              # a token is pending (not a heartbeat)
+            elif line.startswith("COMBO "):
+                self._parse_combo(line)
+                yield None
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -1896,6 +1907,40 @@ class StrataEngine:
         it used to end as a successful reply with the tokens so far (none, while its prompt was read) and "length"."""
         if finish == "cancel" and getattr(self, "closing", False) and not cancel.is_set():
             raise EngineClosing("this instance is draining; retry against the next instance")
+
+    def _parse_combo(self, line: str) -> None:
+        """Parse a live `COMBO key=val ...` line emitted by lm_experts work-stealing."""
+        kv: dict[str, str] = {}
+        for tok in line.split()[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
+        try:
+            rtx_res = int(kv.get("rtx_res", "0"))
+            rtx_stream = int(kv.get("rtx_stream", "0"))
+            helper = int(kv.get("helper", "0"))
+            stolen = int(kv.get("stolen", "0"))
+            total_ex = max(0, rtx_res + rtx_stream + helper)
+            self.prefill_combo = {
+                "backend": kv.get("backend", "RTX+AVX512"),
+                "rtx_res": rtx_res,
+                "rtx_stream": rtx_stream,
+                "rtx_total": rtx_res + rtx_stream,
+                "helper": helper,
+                "stolen": stolen,
+                "total_experts": total_ex,
+                "rtx_pct": round(100.0 * (rtx_res + rtx_stream) / total_ex, 1) if total_ex > 0 else 100.0,
+                "helper_pct": round(100.0 * helper / total_ex, 1) if total_ex > 0 else 0.0,
+                "layer": int(kv.get("layer", "0")),
+                "total_layers": int(kv.get("total_layers", "0")),
+                "active": kv.get("active", "0") == "1",
+                "ms": float(kv.get("ms", "0")),
+                "tok_s": float(kv.get("tok_s", "0")),
+                "tokens": int(kv.get("tokens", "0")),
+                "ts": time.time(),
+            }
+        except (ValueError, TypeError):
+            pass
 
     def _done_finish(self) -> str | None:
         """The finish field of the DONE line the control lines read last (None: none since it was cleared)."""
@@ -3072,6 +3117,9 @@ class StrataEngine:
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
                     yield t
+                elif line.startswith("COMBO "):
+                    self._parse_combo(line)
+                    yield None
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -4987,6 +5035,8 @@ _MOE_BATCH_PARALLEL_ENV = {
     "STRATA_PREFILL_LM_MARGIN_MIB": "48",
     "STRATA_MMQ_TIER_SORT": "1",
     "STRATA_PREFILL_CPU_SHARE_BATCH": "1",
+    "STRATA_LM_COMBO": "1",
+    "STRATA_COMBO_TELEMETRY": "1",
 }
 _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_VERIFY_DEVICE_HITS": "1",
@@ -5003,6 +5053,8 @@ _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_PREFILL_LM_TOKENS": "24576",
     "STRATA_PREFILL_LM_MARGIN_MIB": "48",
     "STRATA_MMQ_TIER_SORT": "1",
+    "STRATA_LM_COMBO": "1",
+    "STRATA_COMBO_TELEMETRY": "1",
 }
 
 
@@ -6366,6 +6418,7 @@ class Service:
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
+                "prefill_combo": getattr(self.engine, "prefill_combo", None),
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}

@@ -175,17 +175,24 @@ const METRICS = [
    hint: tr("metric.kvCacheHint", "Prompt KV cache hit rate on the latest request (read vs newly written tokens) and overall conversation cache utilization.")},
   {key: "experts", label: tr("metric.expertHit", "Expert hit"), icon: "experts", unit: "%", max: 100,
    hint: tr("metric.expertHitHint", "Share of routed MoE experts served directly from VRAM cache (higher means less PCIe/CPU fallback).")},
+  {key: "combo", label: tr("metric.prefillCombo", "Prefill Combo"), icon: "bolt", unit: "t/s", tone: "info",
+   hint: tr("metric.prefillComboHint", "Dynamic RTX + CPU/iGPU work-stealing prefill (always active for both single and parallel requests).")},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}" id="mc-${m.key}"${m.key === "experts" ? " hidden" : ""}><div class="st-metric">
-    <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
+  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}${m.key === "combo" ? " combo-card" : ""}" id="mc-${m.key}"${m.key === "experts" ? " hidden" : ""}><div class="st-metric">
+    <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}${m.key === "combo" ? `<span class="combo-badge" id="cb-combo"></span>` : ""}</span>
     ${m.key === "speed" ? `<div class="speed-values">
       <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span><span class="st-metric__sub speed-range" id="sr-speed"></span></div>
       <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
     </div>` : m.key === "model" ? `<span class="st-metric__value model-card__name" id="mv-model">–</span>
     <span class="st-metric__sub" id="ms-model"></span>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
-    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" || m.key === "experts" || m.key === "kvcache" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
-    ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
+    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" || m.key === "experts" || m.key === "kvcache" || m.key === "combo" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
+    ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : m.key === "combo" ? `<div class="combo-bar" id="bar-combo" aria-label="RTX vs Helper split">
+      <div class="combo-bar__seg combo-bar__seg--res" id="bar-combo-res" style="width:50%"></div>
+      <div class="combo-bar__seg combo-bar__seg--stream" id="bar-combo-stream" style="width:35%"></div>
+      <div class="combo-bar__seg combo-bar__seg--helper" id="bar-combo-helper" style="width:15%"></div>
+    </div>
+    <div class="combo-legend" id="leg-combo"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
       <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
       ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
@@ -1141,6 +1148,58 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     const hitSeries = hitReqs.map((r) => r.hit_rate * 100);
     if (hitSeries.length === 1) hitSeries.push(hitSeries[0]);
     spark("sp-experts", hitSeries, 100);
+  }
+  // Prefill Combo (RTX + iGPU/AVX-512 dynamic work-stealing, always active for single & parallel)
+  {
+    const c = live.prefill_combo || null;
+    const readingNow = live.state === "reading" || (c && c.active);
+    const latestPfReq = requests.find((r) => r.prefill_tok_s != null && r.prefill_tok_s > 0);
+    const livePfSpeed = (readingNow && live.prefill_tok_s_mean > 0)
+      ? live.prefill_tok_s_mean
+      : (c && c.tok_s > 0 ? c.tok_s : (latestPfReq ? latestPfReq.prefill_tok_s : null));
+    const badge = $("cb-combo");
+    if (badge) {
+      badge.textContent = readingNow ? tr("combo.active", "ACTIVE") : tr("combo.ready", "READY");
+      badge.className = "combo-badge " + (readingNow ? "combo-badge--active" : "combo-badge--idle");
+    }
+    const backendLabel = (c && c.backend) ? c.backend.replace("RTX+AVX512", "RTX + AVX-512") : "RTX + AVX-512";
+    const modeNote = tr("combo.alwaysOn", "単発/並列 常時有効");
+    const layerNote = (c && c.total_layers > 0) ? `Layer ${c.layer}/${c.total_layers}` : "";
+    const subLine = [backendLabel, layerNote || modeNote].filter(Boolean).join(" · ");
+    setMetric("combo", livePfSpeed == null ? null : fmt(livePfSpeed, livePfSpeed >= 100 ? 0 : 1), "t/s", subLine,
+              tr("metric.prefillComboHint", "Dynamic RTX + CPU/iGPU work-stealing prefill (always active for both single and parallel requests)."));
+    const srCombo = $("sr-combo");
+    const legCombo = $("leg-combo");
+    const bRes = $("bar-combo-res"), bStr = $("bar-combo-stream"), bHlp = $("bar-combo-helper");
+    if (c && c.total_experts > 0) {
+      const tot = c.total_experts;
+      const pRes = (100 * c.rtx_res) / tot;
+      const pStr = (100 * c.rtx_stream) / tot;
+      const pHlp = (100 * c.helper) / tot;
+      if (bRes) bRes.style.width = `${pRes.toFixed(1)}%`;
+      if (bStr) bStr.style.width = `${pStr.toFixed(1)}%`;
+      if (bHlp) bHlp.style.width = `${pHlp.toFixed(1)}%`;
+      if (srCombo) {
+        srCombo.textContent = `RTX ${fmt(c.rtx_pct, 1)}% · Helper ${fmt(c.helper_pct, 1)}% · ${modeNote}`;
+      }
+      if (legCombo) {
+        legCombo.innerHTML =
+          `<span class="combo-dot combo-dot--res"></span>VRAM ${fmt(c.rtx_res)}` +
+          `<span class="combo-dot combo-dot--stream"></span>PCIe ${fmt(c.rtx_stream)}` +
+          `<span class="combo-dot combo-dot--helper"></span>CPU/iGPU ${fmt(c.helper)}`;
+      }
+    } else {
+      if (bRes) bRes.style.width = "45%";
+      if (bStr) bStr.style.width = "35%";
+      if (bHlp) bHlp.style.width = "20%";
+      if (srCombo) srCombo.textContent = modeNote;
+      if (legCombo) {
+        legCombo.innerHTML =
+          `<span class="combo-dot combo-dot--res"></span>VRAM` +
+          `<span class="combo-dot combo-dot--stream"></span>PCIe` +
+          `<span class="combo-dot combo-dot--helper"></span>CPU/iGPU`;
+      }
+    }
   }
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
   sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);

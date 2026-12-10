@@ -533,5 +533,10 @@
   "tool.writing": "Writing",
   "totals.atSpeed": " at {speed} tok/s",
   "totals.summary": "Since {since}: {requests} requests · {read} prompt tokens read{pSpeed} ({reused} reused) · {written} written{oSpeed}",
-  "undo": "Undo"
+  "undo": "Undo",
+  "metric.prefillCombo": "Prefill Combo",
+  "metric.prefillComboHint": "Dynamic RTX + CPU/iGPU work-stealing prefill (always active for both single and parallel requests).",
+  "combo.active": "ACTIVE",
+  "combo.ready": "READY",
+  "combo.alwaysOn": "Single & Parallel Always-On"
 }

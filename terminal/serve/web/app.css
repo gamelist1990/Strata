@@ -159,6 +159,55 @@ main { flex: 1; min-height: 0; display: flex; }
 .speed-values > div { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .speed-values > div:last-child { text-align: right; }
 .speed-values .st-metric__value { font-size: clamp(20px, 2.2vw, var(--st-fs-stat)); }
+.combo-badge {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.combo-badge--active {
+  background: color-mix(in srgb, var(--st-accent, #10b981) 18%, transparent);
+  color: var(--st-accent, #10b981);
+}
+.combo-badge--idle {
+  background: color-mix(in srgb, var(--st-muted, #6b7280) 14%, transparent);
+  color: var(--st-muted, #6b7280);
+}
+.combo-bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--st-border, #e5e7eb) 60%, transparent);
+  margin-top: 8px;
+}
+.combo-bar__seg { height: 100%; transition: width 0.25s ease; }
+.combo-bar__seg--res { background: #10b981; }
+.combo-bar__seg--stream { background: #3b82f6; }
+.combo-bar__seg--helper { background: #8b5cf6; }
+.combo-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--st-muted, #6b7280);
+}
+.combo-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 3px;
+  vertical-align: middle;
+}
+.combo-dot--res { background: #10b981; }
+.combo-dot--stream { background: #3b82f6; }
+.combo-dot--helper { background: #8b5cf6; }
 .speed-range { margin-top: -6px; }                      /* the min and max belong under their number, not in a third row of their own */
 .st-metric__spark .speed-prefill { color: color-mix(in srgb, var(--st-accent) 65%, black); }
 .st-metric__spark[data-tone="warn"] { color: var(--st-warn); }

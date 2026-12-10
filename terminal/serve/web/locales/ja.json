@@ -569,5 +569,10 @@
   "tool.writing": "書き込み中",
   "totals.atSpeed": " ({speed} tok/s)",
   "totals.summary": "{since} 以降: {requests} リクエスト · {read} プロンプトトークン読込{pSpeed} ({reused} 再利用) · {written} トークン出力{oSpeed}",
-  "undo": "元に戻す"
+  "undo": "元に戻す",
+  "metric.prefillCombo": "Prefill 協調",
+  "metric.prefillComboHint": "RTX + CPU/iGPU 動的ワークスティーリングによるプリフィル協調（単発・並列に関わらず常時稼働）。",
+  "combo.active": "処理中",
+  "combo.ready": "待機中",
+  "combo.alwaysOn": "単発/並列 常時有効"
 }
