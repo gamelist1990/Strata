@@ -107,7 +107,7 @@
         "--expert-cache",
         "auto",
         "--vram-reserve-mib",
-        "1050",
+        "512",
         "--resident-experts",
         "--ram-keep-gib",
         "2",
@@ -130,24 +130,25 @@
         "--lookup-chain",
         "4",
         "--prompt-cache",
-        "8",
+        "4",
         "--prompt-cache-every",
         "2048",
         "--prompt-cache-tail",
         "--prompt-cache-spread",
         "--conversation-cache-mib",
-        "1024",
+        "2048",
         "--conversation-cache-min-free-mib",
-        "1024",
-        "--adapt-async",
-        "1",
+        "512",
         "--conversation-spill-dir",
         "/home/pexserver-home/WorkSpace/AI-Inference/models/qwen4-35b-a3b/conv-spill",
         "--conversation-spill-mib",
         "8192",
         "--conversation-spill-persist",
         "--conversation-cache-min-tokens",
-        "2048"
+        "2048",
+        "--vision",
+        "--expert-profile-save",
+        "/home/pexserver-home/WorkSpace/AI-Inference/models/qwen4-35b-a3b/qwen4-ja-code-profile-learned.bin"
       ],
       "env": {
         "STRATA_ARENA_RAM_WAIT_S": "0",
@@ -160,7 +161,7 @@
         "STRATA_PREFILL_LM_MARGIN_MIB": "48",
         "STRATA_BF16_TC": "1",
         "STRATA_ADAPT_LAG": "2",
-        "STRATA_ADAPT_OVERLAP": "1",
+        "STRATA_ADAPT_OVERLAP": "0",
         "STRATA_ADAPT_NOWAIT": "1",
         "STRATA_SIDE_MIXER": "2",
         "STRATA_DEQUANT_SIDE": "1",
@@ -191,7 +192,14 @@
         "STRATA_VERIFY_ASYNC_LAUNCH": "1",
         "STRATA_SELECT_LONG": "1",
         "STRATA_ROUTE_TAIL_SKIP": "7",
-        "STRATA_ROUTE_TAIL_RENORM": "1"
+        "STRATA_ROUTE_TAIL_RENORM": "1",
+        "OMP_NUM_THREADS": "8",
+        "STRATA_ADAPT_OVERLAP_RESIDENT": "0",
+        "STRATA_ADAPT_FETCH": "2",
+        "STRATA_ROUTE_PRIOR": "1.2",
+        "STRATA_ROUTE_PRIOR_LOCK": "2",
+        "STRATA_ENGINE_NICE": "0",
+        "STRATA_KV_GROW_HOLD": "1"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",
@@ -205,7 +213,9 @@
         "top_p": 0.95,
         "top_k": 20
       },
-      "description": "Strata 0.1.77-sm75-kvgrow-demote MoE · GSQ-RCO IQ2_S · 256K動的伸縮KV+VRAM→RAM自動降格(114K時+35%/読込-62%) · NVMe 8GB会話KV退避(短文割込でのKV消失防止) · Turing Turbo+(SM75_PERF+SELECT_SIMT=2+BF16_TC+int8 KV+TAIL_SKIP=7) · DFlash2 · NVMe N-gram · Q5_0日本語LoRA融合 · Vision"
+      "description": "Strata 0.1.77-sm75-kvgrow-demote MoE · GSQ-RCO IQ2_S · 256K動的伸縮KV+VRAM→RAM自動降格(114K時+35%/読込-62%) · NVMe 8GB会話KV退避(短文割込でのKV消失防止) · Turing Turbo+(SM75_PERF+SELECT_SIMT=2+BF16_TC+int8 KV+TAIL_SKIP=7) · DFlash2 · NVMe N-gram · Q5_0日本語LoRA融合 · Vision",
+      "log": "/home/pexserver-home/.cache/strata-engine.log"
     }
-  ]
+  ],
+  "log": "/home/pexserver-home/.cache/strata-engine.log"
 }
