@@ -173,6 +173,39 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_TOPK_SAMPLE", "1"},
             {"STRATA_SELECT_LONG", "1"},
         };
+    } else if (mj == 7 && mn == 5) {
+        // Turing (GeForce RTX 20 / Quadro RTX, sm_75): measured on RTX 2080 SUPER 8 GB (USB4 eGPU) with Qwen4-35B-A3B
+        // GSQ-RCO IQ2_S + DFlash2 + --kv int8 + Layer-Major (R in VRAM). Unlocks FP16 TensorCore BF16 path
+        // (STRATA_BF16_TC=1) and bit-exact/async-overlap decode kernels (+2.74x cold prefill to 1,769-1,820 tok/s,
+        // decode step latency -23.6%, code decode up to 94.0 tok/s). STRATA_QFUSE=1 is intentionally omitted because
+        // it overrides STRATA_GR_UP75=1 and regresses partial-VRAM decode (#6583).
+        // STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026 leave the table out.
+        if (off("STRATA_SM75_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_BF16_TC", "1"},
+            {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_ADAPT_OVERLAP", "1"},
+            {"STRATA_ADAPT_NOWAIT", "1"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_PLE_COMPACT", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_TSUM", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_SH_STREAM", "1"},
+        };
     } else if (mj == 6 && mn == 0) {
         if (off("STRATA_SM60_PERF")) return t;
         t = {

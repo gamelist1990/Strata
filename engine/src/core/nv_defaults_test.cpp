@@ -210,9 +210,16 @@ int main() {
     CHECK(strata::cc_of(7, 0, true) == 70);
     CHECK(strata::cc_of(8, 6, true) == 86);
     CHECK(strata::cc_of(12, 0, true) == 120);
-    // sm_100 and the older cards get nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
+    // sm_100 gets nothing from this file; sm_75 gets the Turing Turbo table (off under 026 or STRATA_SM75_PERF=0)
     CHECK(nv_default_env(10, 0, false).empty());
-    CHECK(nv_default_env(7, 5, false).empty());
+    {
+        const auto t75 = nv_default_env(7, 5, false);
+        CHECK(!t75.empty());
+        CHECK(find(t75, "STRATA_BF16_TC") && *find(t75, "STRATA_BF16_TC") == "1");
+        CHECK(find(t75, "STRATA_GR_UP75") && *find(t75, "STRATA_GR_UP75") == "1");
+        CHECK(!find(t75, "STRATA_QFUSE"));
+        CHECK(nv_default_env(7, 5, true).empty());
+    }
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
         CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the 2026-10 sm_86 table
