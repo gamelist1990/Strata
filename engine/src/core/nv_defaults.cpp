@@ -183,6 +183,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (off("STRATA_SM75_PERF") || defaults026) return t;
         t = {
             {"STRATA_BF16_TC", "1"},
+            {"STRATA_SM75_PERF", "1"},
+            {"STRATA_SELECT_SIMT", "2"},
             {"STRATA_ADAPT_LAG", "2"},
             {"STRATA_ADAPT_OVERLAP", "1"},
             {"STRATA_ADAPT_NOWAIT", "1"},

@@ -73,7 +73,7 @@
     },
     {
       "id": "qwen4-35b-a3b",
-      "label": "Qwen4-35B-A3B MoE (GSQ-RCO IQ2_S · Turing Turbo 1.8K Prefill & 94+ Decode)",
+      "label": "Qwen4-35B-A3B MoE (GSQ-RCO IQ2_S · Turing Turbo+ 1.82K Prefill & 95-131 Decode)",
       "model_name": "Qwen4-35B-A3B",
       "backend": "strata_qwen4",
       "arch": "qwen4exp",
@@ -173,7 +173,9 @@
         "STRATA_SPEC_COST": "1",
         "STRATA_TSUM": "1",
         "STRATA_GDN_SPLIT": "1",
-        "STRATA_SH_STREAM": "1"
+        "STRATA_SH_STREAM": "1",
+        "STRATA_SM75_PERF": "1",
+        "STRATA_SELECT_SIMT": "2"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",
@@ -187,7 +189,7 @@
         "top_p": 0.95,
         "top_k": 20
       },
-      "description": "Strata 0.1.77 MoE · GSQ-RCO IQ2_S · Turing Turbo(BF16_TC + int8 KV TC + 22x sm_75最適化 + Layer-Major R in VRAM, 14-26K Cold 1,810+ tok/s) · DFlash2(94+ tok/s) · NVMe N-gram · Q5_0日本語LoRA融合 · 64K int8 KV + ThinkTemp(0.9→0.6) + Vision"
+      "description": "Strata 0.1.77 MoE · GSQ-RCO IQ2_S · Turing Turbo+(STRATA_SM75_PERF + SELECT_SIMT=2 + BF16_TC + int8 KV TC + 22x sm_75最適化 + Layer-Major R in VRAM, 14K Cold 1,821+ tok/s) · DFlash2(95-131 tok/s) · NVMe N-gram · Q5_0日本語LoRA融合 · 64K int8 KV + ThinkTemp(0.9→0.6) + Vision"
     }
   ]
 }
