@@ -689,6 +689,10 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
+    # Strata Qwen4/MoE SSD spill tier (--conversation-spill-dir / --conversation-spill-mib)
+    SSD_ON = re.compile(r"conversation cache: SSD tier in .*?, up to (\d+) MiB(?:.*?\((\d+) on disk, (\d+) MiB\))?")
+    SSD_WRITE = re.compile(r"conversation cache: spilled (\d+) tokens to the SSD tier .*?; on SSD (\d+), (\d+) MiB")
+    SSD_READ = re.compile(r"conversation cache: read (\d+) tokens back from the SSD tier")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -799,6 +803,32 @@ class ConvCacheLog:
             m = self.DROPPED.search(line)
             if m:
                 self.state["parked"] = int(m.group(1))
+                continue
+            m = self.SSD_ON.search(line)
+            if m:
+                st = self.state
+                st["disk_on"] = True
+                st["disk_cap_mib"] = float(m.group(1))
+                if m.group(2) is not None:
+                    st["disk_files"] = int(m.group(2))
+                    st["disk_mib"] = float(m.group(3))
+                continue
+            m = self.SSD_WRITE.search(line)
+            if m:
+                st = self.state
+                st["disk_on"] = True
+                st["disk_files"] = int(m.group(2))
+                st["disk_mib"] = float(m.group(3))
+                st["disk_writes"] += 1
+                st["last_event"], st["last_tokens"], st["last_at"] = "parked (SSD)", int(m.group(1)), now
+                continue
+            m = self.SSD_READ.search(line)
+            if m:
+                st = self.state
+                st["disk_on"] = True
+                st["disk_reads"] += 1
+                st["restores"] += 1
+                st["last_event"], st["last_tokens"], st["last_at"] = "restored from SSD", int(m.group(1)), now
                 continue
             m = self.SKIP.search(line)
             if m:
@@ -8923,13 +8953,16 @@ def make_handler(svc: Service):
                     req_compare = body.get("compare") is True
                     if (req_loop_cfg is not None or req_compare) and not callable(getattr(svc.engine, "set_loop", None)):
                         self._json(409, {"error": "This worker does not support scoped Loop evaluation."}); return
+                    raw_mt = body.get("max_tokens")
+                    unlimited = bool(body.get("unlimited")) or (raw_mt is not None and int(raw_mt) <= 0)
+                    eff_mt = 0 if unlimited else int(raw_mt or 1024)
                     with LAB.control:
                         ok, msg = svc.eval_manager().start(
                             preset_id=body.get("preset_id", "builtin"),
                             question_ids=body.get("question_ids"),
                             categories=body.get("categories"),
                             label=str(body.get("label") or ""),
-                            max_tokens=int(body.get("max_tokens") or 1024),
+                            max_tokens=eff_mt,
                             temperature=float(body.get("temperature") or 0.0),
                             loop_cfg=req_loop_cfg,
                             compare=req_compare,

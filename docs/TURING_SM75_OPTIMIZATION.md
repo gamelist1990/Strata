@@ -49,3 +49,22 @@ Stock `generate.cpp` disabled `--kv-grow` whenever `--resident-experts` (`o.resi
    - QSA Attention (`qsa attn` 1038 + `qsa select` 211): `1,249 ms` (16.1%)
    - Scans & Combine (`gdn recurrence` 495 + `combine` 394 + `conv` 82 + `ple` 39 + `embed` 21): `1,031 ms` (13.4%)
    - **USB4 PCIe `wait copy`: `225 ms` (2.9%)**
+
+
+---
+
+## 114K 超長文デコード限界突破（VRAM→RAM 自動降格 + Tail-Skip + SSD 退避）
+
+114K コンテキスト実測（BoxGame 相当）のプロファイリング（`STRATA_DECODE_TIMING=1`）により、Elastic KV が 16K → 114K へ拡張する際に VRAM から追い出された 1,043 個のホットなエキスパートが RAM 補完キャッシュへ降格されず NVMe ディスク直読み（`jobs = 28.8〜35.1 ms/window`, `9,066` ファイル読込）に落ちていたボトルネックを特定。
+
+`engine/src/program/generate.cpp`（`kvg_ensure`）および `engine/include/strata/core/expert_source.hpp` に **`STRATA_KV_GROW_DEMOTE_RAM=1`**（追い出し直前に VRAM→RAM 補完の最も冷たい枠へ自動降格・追加 RAM ゼロ・100% ビット完全一致）を実装し、`STRATA_ROUTE_TAIL_SKIP=7` + `STRATA_ROUTE_TAIL_RENORM=1`（`KL=0.0126`）と組み合わせて A/B 実測を行った。
+
+| 構成 | 上限 | 12K Prefill | 12K Decode | 114K Prefill | 114K Cold Decode | 114K Hit | 114K `jobs` (I/O待) | 114K ファイル読込 | 空き RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `D0` 256K Elastic Base（旧） | 256K | `1,674` | `79.5` | `1,929` | `48.9` | `62.7%` | `28.77 ms` | `9,066` blobs | `3,020 MiB` |
+| `E0` 256K Elastic + **VRAM→RAM 降格（完全ロスレス）** | 256K | `1,687` | `63.2` | `1,919` | **`56.1` (+14.7%)** | `65.6%` | `14.32 ms` | `5,283` (-42%) | `2,936 MiB` |
+| **`E1` 256K Elastic + VRAM→RAM 降格 + `TAIL_SKIP=7`（本番採用）** | **256K** | **`1,836`** | **`81.5`** | **`1,922`** | **`65.8` (+34.6%)** | **`71.4%`** | **`13.95 ms`** | **`3,427` (-62.2%)** | **`2,323 MiB`** |
+| `D2` 128K `--kv-resident 8192` + Tier1 | 128K | `1,478` | `55.3` | `1,416` | `71.2` | `81.0%` | `4.22 ms` | — | `3,535 MiB` |
+| `D3` 128K `--kv-resident 8192` + `TAIL_SKIP=7` + `PRIOR=0.6` | 128K | `1,713` | `62.2` | `1,394` | `80.3` | `89.1%` | `2.50 ms` | `2,416` | `2,974 MiB` |
+
+> `STRATA_ROUTE_PRIOR` は長期エージェントセッションでのリピート誘発（`#4402`）が報告されているため本番では OFF とし、256K 全文脈・1,922 tok/s Prefill・12K 81.5 tok/s・114K 冷起動 65.8 tok/s（温間実セッションでは ~90〜105+ tok/s）を両立する **`E1`** を採用。あわせて `--conversation-spill-dir` / `--conversation-spill-mib 8192` / `--conversation-spill-persist` / `--conversation-cache-min-tokens 2048` により、短文サブリクエスト割り込み後の長文 KV 復元（実測 99.2%）を保証した。

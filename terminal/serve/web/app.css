@@ -733,3 +733,27 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .drawer-model-row { display: flex; gap: 8px; align-items: center; }
 .drawer-model-row select { flex: 1; min-width: 0; }
 .drawer-model-row .st-btn { flex-shrink: 0; }
+
+/* Benchmark Options & Live Status Dashboard */
+.eval-opts { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 4px; padding: 12px 14px; border-radius: 12px; background: var(--st-surface-2, rgba(127,127,127,0.06)); border: 1px solid var(--st-border); }
+.eval-opt-group { display: flex; flex-direction: column; gap: 6px; }
+.eval-opt-label { font-size: 12px; font-weight: 600; color: var(--st-ink-muted); }
+.eval-cat-checks { display: flex; flex-wrap: wrap; gap: 8px; }
+.eval-opt-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.eval-opt-field { display: flex; flex-direction: column; gap: 4px; min-width: 140px; }
+.eval-num-input { width: 130px; }
+.eval-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 13px; border: 1px solid var(--st-border); background: var(--st-surface, transparent); cursor: pointer; user-select: none; }
+.eval-chip input { margin: 0; accent-color: var(--st-accent, #0ab887); }
+.eval-unlimited-chip { height: 36px; border-color: var(--st-accent, #0ab887); font-weight: 600; }
+.eval-live-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 10px; }
+.eval-kpi { padding: 8px 10px; border-radius: 10px; border: 1px solid var(--st-border); background: var(--st-surface, transparent); display: flex; flex-direction: column; gap: 2px; }
+.eval-kpi__k { font-size: 11px; color: var(--st-ink-muted); }
+.eval-kpi__v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.eval-live-log { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.eval-log-row { display: grid; grid-template-columns: 44px 96px 155px 1fr; gap: 8px; align-items: center; padding: 4px 8px; border-radius: 8px; background: var(--st-surface-2, rgba(127,127,127,0.05)); }
+.eval-log-badge { text-align: center; padding: 1px 6px; border-radius: 6px; font-weight: 700; font-size: 11px; }
+.eval-log-pass { background: rgba(16,185,129,0.16); color: #059669; }
+.eval-log-part { background: rgba(245,158,11,0.18); color: #b45309; }
+.eval-log-fail { background: rgba(239,68,68,0.16); color: #dc2626; }
+.eval-log-id { font-weight: 600; }
+.eval-log-meta, .eval-log-reason { color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

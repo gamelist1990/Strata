@@ -1358,26 +1358,30 @@ def get_questions_summary(questions=None) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def _post_chat(base_url: str, messages: list[dict[str, Any]], *,
                tools: list[dict[str, Any]] | None = None,
-               max_tokens: int = 1024,
+               max_tokens: int | None = 1024,
                temperature: float = 0.0,
                reasoning_effort: str | None = None,
-               timeout: float = 180.0) -> dict[str, Any]:
+               timeout: float | None = None) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/v1/chat/completions"
+    unlimited = max_tokens is None or int(max_tokens) <= 0
     payload: dict[str, Any] = {
         "model": "default",
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": max_tokens,
         "stream": False,
     }
-    if reasoning_effort and str(reasoning_effort).strip().lower() not in ("", "off", "none"):
-        payload["reasoning_effort"] = str(reasoning_effort).strip().lower()
+    if not unlimited:
+        payload["max_tokens"] = int(max_tokens)
+    eff = str(reasoning_effort or "").strip().lower()
+    if eff and eff != "default":
+        payload["reasoning_effort"] = "none" if eff == "off" else eff
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
+    req_timeout = timeout if timeout is not None else (600.0 if unlimited else 240.0)
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **EVAL_HEADERS.get()}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=req_timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -1450,7 +1454,7 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
             assistant_texts: list[str] = []
             follow_up_sent = False
             turns = 0
-            mt = max(max_tokens, 2048)
+            mt = 0 if (max_tokens is None or int(max_tokens) <= 0) else max(int(max_tokens), 2048)
             with tempfile.TemporaryDirectory(prefix="strata_eval_ws_") as tmpd:
                 ws_root = Path(tmpd)
                 for rel, body in (q.get("initial_files") or {}).items():
@@ -1593,7 +1597,7 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
                 if grader != "code_exec"
                 else "You are an expert Python engineer. Return clean, bug-free, self-contained Python code inside a ```python ... ``` block."
             )
-            mt = max_tokens if grader != "code_exec" else max(max_tokens, 2560)
+            mt = 0 if (max_tokens is None or int(max_tokens) <= 0) else int(max_tokens)
             resp = _post_chat(
                 base_url,
                 [{"role": "system", "content": sys_msg}, {"role": "user", "content": q["prompt"]}],
@@ -1831,6 +1835,10 @@ class EvalManager:
                     results_by_idx: dict[int, dict[str, Any]] = {}
                     with self._lock:
                         self._progress["label"] = name
+                        self._progress["started_at"] = time.time()
+                        self._progress["unlimited"] = (max_tokens is None or int(max_tokens) <= 0)
+                        self._progress["max_tokens"] = 0 if (max_tokens is None or int(max_tokens) <= 0) else int(max_tokens)
+                        self._progress["reasoning_effort"] = reasoning_effort or "default"
                         if merge_base is None:
                             self._current_results = []
                     scope_cm = LAB.scope(cfg, authorization) if cfg is not None else _auth_headers_scope(authorization)

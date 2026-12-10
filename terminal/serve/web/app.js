@@ -891,7 +891,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
               hw.disk_write_mb == null ? "" : tr("disk.write", "write {rate} MB/s", {rate: fmt(hw.disk_write_mb, 1)}));
   }
   spark("sp-disk", h.disk_read_mb);
-  // KV / Prompt cache card (single-request hit rate + Read/Write + conversation cache utilization, shown for all models)
+  // KV / Prompt cache card (overall weighted average as headline + latest single-request read/write + RAM/SSD spill)
   {
     const activePt = live.state && live.state !== "idle" && live.state !== "unloaded" && live.prompt_tokens > 0 ? live.prompt_tokens : null;
     const activeReused = activePt != null ? Math.min(live.reused || 0, activePt) : null;
@@ -900,22 +900,29 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     const curReused = activePt != null ? activeReused : (lastReq ? Math.min(lastReq.reused || 0, curPt || 0) : (convCache && convCache.last_reused != null ? convCache.last_reused : null));
     const curWrite = curPt != null && curReused != null ? Math.max(0, curPt - curReused) : null;
     const curHitPct = curPt > 0 && curReused != null ? (100 * curReused) / curPt : null;
+    const totPct = totals && totals.prompt_tokens > 0 ? (100 * (totals.reused || 0)) / totals.prompt_tokens : curHitPct;
     const subKv = curPt != null
-      ? tr("kv.rw", "read {read} · write {write} tok", {read: fmt(curReused || 0), write: fmt(curWrite || 0)})
+      ? tr("kv.lastRw", "{tag} {pct}% · 読込 {read} / 書込 {write}", {
+          tag: activePt != null ? tr("kv.now", "処理中") : tr("kv.last", "直近"),
+          pct: curHitPct == null ? "–" : fmt(curHitPct, 1),
+          read: fmt(curReused || 0),
+          write: fmt(curWrite || 0),
+        })
       : tr("kv.waiting", "Waiting for first request");
-    setMetric("kvcache", curHitPct == null ? null : fmt(curHitPct, 1), "%", subKv,
-              tr("metric.kvCacheHint", "Prompt KV cache hit rate on the latest request (read vs newly written tokens) and overall conversation cache utilization."));
+    setMetric("kvcache", totPct == null ? null : fmt(totPct, 1), "%", subKv,
+              tr("metric.kvCacheHint", "Overall prompt KV cache reuse rate (headline), latest single-request hit/read/write, and RAM/SSD conversation cache utilization."));
     const srKv = $("sr-kvcache");
     if (srKv) {
       const parts = [];
-      if (totals && totals.prompt_tokens > 0) {
-        const totPct = (100 * (totals.reused || 0)) / totals.prompt_tokens;
-        const hitN = convCache && convCache.requests ? ` (${fmt(convCache.requests_reused || 0)}/${fmt(convCache.requests)})` : "";
-        parts.push(tr("kv.total", "avg {pct}%{n}", {pct: fmt(totPct, 1), n: hitN}));
+      if (convCache && convCache.requests) {
+        parts.push(tr("kv.hitCount", "ヒット {hit}/{tot}回", {hit: fmt(convCache.requests_reused || 0), tot: fmt(convCache.requests)}));
       }
       if (convCache && convCache.enabled) {
         const budget = (convCache.budget_mib || 0) * 1048576;
-        parts.push(tr("kv.conv", "parked {p}/{s} ({used}/{tot} GB)", {p: fmt(convCache.parked || 0), s: fmt(convCache.slots || 0), used: gb(convCache.bytes || 0, 1), tot: gb(budget, 1)}));
+        parts.push(tr("kv.conv", "退避 {p}/{s}枠 ({used}/{tot} GB)", {p: fmt(convCache.parked || 0), s: fmt(convCache.slots || 0), used: gb(convCache.bytes || 0, 1), tot: gb(budget, 1)}));
+      }
+      if (convCache && convCache.disk_on) {
+        parts.push(`SSD ${fmt(convCache.disk_files || 0)}件 (${fmt((convCache.disk_mib || 0) / 1024, 1)} GB)`);
       }
       srKv.textContent = parts.join(" · ");
     }
@@ -2392,9 +2399,41 @@ function evalNotice(message = "", error = false) {
 }
 function showEvalError(e) { evalNotice(String(e.message || e), true); }
 
+function selectedEvalCategories() {
+  const box = $("eval-cat-checks");
+  if (!box) return null;
+  const checked = [...box.querySelectorAll('input[type="checkbox"]:checked')].map(el => el.value);
+  return checked;
+}
+
+function getEvalRunOptions() {
+  const cats = selectedEvalCategories();
+  const effort = $("eval-effort") ? $("eval-effort").value : "default";
+  const unlimited = !!($("eval-unlimited") && $("eval-unlimited").checked);
+  const mtRaw = $("eval-max-tokens") ? Number($("eval-max-tokens").value) : 2048;
+  const max_tokens = unlimited ? 0 : (Number.isFinite(mtRaw) && mtRaw >= 128 ? Math.round(mtRaw) : 2048);
+  const opts = { unlimited, max_tokens };
+  if (effort && effort !== "default") opts.reasoning_effort = effort;
+  if (cats && cats.length > 0 && cats.length < 5) opts.categories = cats;
+  return opts;
+}
+
 function syncEvalControls() {
   const busy = !!lastEvalStatus?.running;
-  $("eval-run-btn").disabled = busy || evalSetBusy || mainModelSwitchBusy || !activeEvalSet;
+  const cats = selectedEvalCategories();
+  const noCat = cats !== null && cats.length === 0;
+  const unlimited = !!($("eval-unlimited") && $("eval-unlimited").checked);
+  $("eval-run-btn").disabled = busy || evalSetBusy || mainModelSwitchBusy || !activeEvalSet || noCat;
+  if (cats && activeEvalSet && evalQuestions.length) {
+    const cnt = evalQuestions.filter(q => cats.includes(q.category)).length;
+    $("eval-run-btn").textContent = cnt ? `ベンチマークを実行 (${cnt}問)` : "カテゴリを選択してください";
+  }
+  if ($("eval-effort")) $("eval-effort").disabled = busy;
+  if ($("eval-unlimited")) $("eval-unlimited").disabled = busy;
+  if ($("eval-max-tokens")) $("eval-max-tokens").disabled = busy || unlimited;
+  if ($("eval-cat-checks")) {
+    for (const el of $("eval-cat-checks").querySelectorAll('input[type="checkbox"]')) el.disabled = busy;
+  }
   $("eval-question-set").disabled = evalSetBusy;
   $("eval-set-file").disabled = evalSetBusy;
   $("eval-set-delete").hidden = !activeEvalSet || activeEvalSet.builtin;
@@ -2408,8 +2447,17 @@ async function startEval(extra, suffix) {
   evalMutation = true;
   try {
     const modelName = lastEvalStatus?.model || health?.model || "model";
+    const opts = getEvalRunOptions();
+    const isSingle = Array.isArray(extra?.question_ids) && extra.question_ids.length > 0;
+    const payload = {
+      ...opts,
+      ...extra,
+      label: modelName + suffix + (opts.unlimited ? "-unlim" : "") + (opts.reasoning_effort ? "-" + opts.reasoning_effort : ""),
+      preset_id: activeEvalSet.id,
+      parallel_slots: "all",
+    };
+    if (isSingle) delete payload.categories;
     if (lastEvalStatus) {
-      const isSingle = Array.isArray(extra?.question_ids) && extra.question_ids.length > 0;
       const latest = (lastEvalStatus.history || []).findLast(h =>
         (h.question_set?.id || "builtin") === activeEvalSet.id && (!h.model_name || h.model_name === modelName)
       );
@@ -2417,12 +2465,7 @@ async function startEval(extra, suffix) {
       lastEvalStatus = { ...lastEvalStatus, running: true, question_set: activeEvalSet, current_results: keepRows };
       renderEvalQuestions(lastEvalStatus);
     }
-    await evalRequest("api/eval/run", {
-      ...extra,
-      label: modelName + suffix,
-      preset_id: activeEvalSet.id,
-      parallel_slots: "all",
-    });
+    await evalRequest("api/eval/run", payload);
     evalNotice();
     await pollEvalStatus();
   } catch (e) {
@@ -2471,7 +2514,13 @@ async function initEvalTab() {
       try { saveEvalJson(await evalRequest("api/eval/presets/template"), "strata-question-set-template.json"); }
       catch(e) { setEvalNotice(String(e.message || e), true); }
     };
-    $("eval-run-btn").onclick = () => startEval({}, "-" + evalQuestions.length + "q");
+    if ($("eval-unlimited")) $("eval-unlimited").onchange = () => syncEvalControls();
+    if ($("eval-cat-checks")) $("eval-cat-checks").onchange = () => syncEvalControls();
+    $("eval-run-btn").onclick = () => {
+      const cats = selectedEvalCategories();
+      const cnt = cats ? evalQuestions.filter(q => cats.includes(q.category)).length : evalQuestions.length;
+      return startEval({}, "-" + cnt + "q");
+    };
     $("eval-stop-btn").onclick = async () => {
       try { await evalRequest("api/eval/cancel", {}); await pollEvalStatus(); }
       catch(e) { showEvalError(e); }
@@ -2514,13 +2563,58 @@ async function pollEvalStatus() {
     $("eval-progress").hidden = !showProg;
     if (showProg) {
       const done = prog.done || 0, tot = prog.total || 1;
-      const curScore = (st.current_results || []).reduce((a, x) => a + (x.score || 0), 0);
-      const curMax = (st.current_results || []).reduce((a, x) => a + (x.max_score || 2), 0);
+      const curRows = st.current_results || [];
+      const curScore = curRows.reduce((a, x) => a + (x.score || 0), 0);
+      const curMax = curRows.reduce((a, x) => a + (x.max_score || 2), 0);
+      const pctScore = curMax > 0 ? Math.round(1000 * curScore / curMax) / 10 : 0;
       $("eval-prog-text").textContent = st.running
-        ? `実行中 [${prog.label}]: ${done}/${tot} (現在: ${prog.current_id || "…"})`
-        : `${st.error ? "失敗" : done < tot ? "停止" : "完了"} [${prog.label}]: ${done}/${tot}`;
-      $("eval-prog-score").textContent = `${curScore} / ${curMax} 点`;
+        ? `実行中 [${prog.label}]: ${done}/${tot} 問 (現在: ${prog.current_id || "…"})`
+        : `${st.error ? "失敗" : done < tot ? "停止" : "完了"} [${prog.label}]: ${done}/${tot} 問`;
+      $("eval-prog-score").textContent = `${curScore} / ${curMax} 点 (${pctScore}%)`;
       $("eval-prog-fill").style.width = `${Math.round(100 * done / tot)}%`;
+      // Live benchmark status dashboard (integrates live /metrics telemetry + recent question outcomes)
+      const lm = lastMetrics || {};
+      const lv = lm.live || {};
+      const hw = lm.hardware || {};
+      const req0 = (lm.requests || [])[0];
+      if ($("ek-state")) {
+        const phaseMap = { reading: "Prefill読込中", generating: "生成中", thinking: "思考中", idle: "待機中" };
+        const stTxt = st.running
+          ? `${phaseMap[lv.phase || lv.state] || lv.state || "実行中"} · ${prog.current_id || "…"}`
+          : (st.error ? "エラー終了" : done < tot ? "キャンセル" : "完了");
+        $("ek-state").textContent = stTxt;
+      }
+      if ($("ek-speed")) {
+        const liveTps = lv.tok_s != null && st.running ? `${fmt(lv.tok_s, 1)} t/s` : null;
+        const totOut = curRows.reduce((a, x) => a + (x.completion_tokens || 0), 0);
+        const totSec = curRows.reduce((a, x) => a + (x.elapsed_s || 0), 0);
+        const avgTps = totSec > 0 && totOut > 0 ? `${fmt(totOut / totSec, 1)} t/s` : "–";
+        $("ek-speed").textContent = liveTps ? `現在 ${liveTps} · 平均 ${avgTps}` : `平均 ${avgTps}`;
+      }
+      if ($("ek-elapsed")) {
+        const elS = prog.started_at ? Math.max(0, Date.now() / 1000 - prog.started_at) : curRows.reduce((a, x) => a + (x.elapsed_s || 0), 0);
+        const mm = Math.floor(elS / 60), ss = Math.floor(elS % 60);
+        const limTxt = prog.unlimited ? "無制限" : (prog.max_tokens ? `${prog.max_tokens}tok` : "既定");
+        const effTxt = prog.reasoning_effort && prog.reasoning_effort !== "default" ? ` · ${prog.reasoning_effort}` : "";
+        $("ek-elapsed").textContent = `${mm}m ${String(ss).padStart(2, "0")}s · ${limTxt}${effTxt}`;
+      }
+      if ($("ek-hw")) {
+        const gpuTxt = hw.gpu_util != null ? `GPU ${fmt(hw.gpu_util)}%` : "GPU –";
+        const hitTxt = req0 && req0.hit_rate != null ? ` · Exp ${fmt(req0.hit_rate * 100, 1)}%` : "";
+        $("ek-hw").textContent = `${gpuTxt}${hitTxt}`;
+      }
+      if ($("eval-live-log")) {
+        const recent = curRows.slice(-6).reverse();
+        $("eval-live-log").innerHTML = recent.map((x) => {
+          const ok = x.score === (x.max_score || 2);
+          const part = !ok && x.score > 0;
+          const bcls = ok ? "eval-log-pass" : part ? "eval-log-part" : "eval-log-fail";
+          const tps = x.elapsed_s > 0 && x.completion_tokens ? `${fmt(x.completion_tokens / x.elapsed_s, 1)} t/s` : "–";
+          return `<div class="eval-log-row"><span class="eval-log-badge ${bcls}">${x.score}/${x.max_score || 2}</span>` +
+            `<span class="eval-log-id">${esc(x.id)}</span><span class="eval-log-meta">${fmt(x.completion_tokens || 0)}tok · ${tps} · ${fmt(x.elapsed_s || 0, 1)}s</span>` +
+            `<span class="eval-log-reason">${esc((x.reason || "").slice(0, 90))}</span></div>`;
+        }).join("");
+      }
     }
     renderEvalHistory(st.history || []);
     renderEvalQuestions(st);

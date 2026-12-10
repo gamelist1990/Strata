@@ -33,11 +33,12 @@ Web UI のモデル切替（`/api/models/main`・`/api/models/switch`）から 1
     - **`STRATA_SELECT_SIMT=2`**：32×128 レジスタパイプライン FP32 タイル版 QSA ブロックスコアラー（`qsa select` **1.85〜3× 高速化**）
     - `STRATA_ADAPT_LAG=2`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_SIDE_MIXER=2`, `STRATA_DEQUANT_SIDE=1`, `STRATA_HC_UPMIX=1`, `STRATA_LFUSE=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_Q80_ROWS1=1`, `STRATA_B6_MMVQ_ROWS=1`, `STRATA_EXP_MODE=8`, `STRATA_ATTN_DAILY=1`, `STRATA_GR_UP75=1`, `STRATA_GU_SWIGLU=1`, `STRATA_QSA_ROWS=1`, `STRATA_SMALL_UNR=3`, `STRATA_CPU_IQ_ALL_EXACT1=1`, `STRATA_SPEC_COST=1`, `STRATA_TSUM=1`, `STRATA_GDN_SPLIT=1`, `STRATA_SH_STREAM=1`
     - ※ `STRATA_QFUSE=1` は `STRATA_GR_UP75=1` を上書きして部分 VRAM 環境の Decode を低下させるため意図的に除外（`#6583`）
-- **KV キャッシュ TensorCore 化＋CUDA VMM 動的伸縮 256K KV（`--kv int8 --kv-grow` + `STRATA_KV_GROW_RESIDENT=1`）**
-  - [`engine/src/program/generate.cpp`](engine/src/program/generate.cpp) を改造し、14 GiB 省 RAM 用の `--resident-experts` 環境でも CUDA VMM による動的伸縮 KV（`--kv-grow`）を有効化。
+- **KV キャッシュ TensorCore 化＋CUDA VMM 動的伸縮 256K KV＋VRAM→RAM 自動降格（`--kv int8 --kv-grow` + `STRATA_KV_GROW_RESIDENT=1` + `STRATA_KV_GROW_DEMOTE_RAM=1`）**
+  - [`engine/src/program/generate.cpp`](engine/src/program/generate.cpp) / [`engine/include/strata/core/expert_source.hpp`](engine/include/strata/core/expert_source.hpp) を改造し、14 GiB 省 RAM 用の `--resident-experts` 環境でも CUDA VMM による動的伸縮 KV（`--kv-grow`）を有効化。さらに KV 拡張時に VRAM から追い出されたホットなエキスパートを NVMe へ落とさず RAM 補完キャッシュの最も冷たい枠へ自動降格（`STRATA_KV_GROW_DEMOTE_RAM=1`、完全ロスレス・追加 RAM 0）する機構を実装。
   - **起動時は 16K 分（わずか `0.20 GiB`）のみ物理マップ**し、余剰 VRAM をすべてエキスパートキャッシュへ配分（**256K 上限でも `2,786` スロット常駐**、従来の 64K 固定 `2,592` スロットより **+194 スロット増加**）。
-  - 16K を超える長文時のみ 16K 刻みで自動拡張（実機で **114K 冷起動 `1,951.9 tok/s`** 完走）し、短文に戻ると 1 秒未満で 16K へ自動縮小してホットなエキスパートを VRAM へ再充填。
-  - 128K 設定（`--max-context 131072`）では **2,997 スロット常駐 / 12.4K Decode `101.2 tok/s` / 61K Cold `1,998.3 tok/s`** を記録。
+  - 114K 拡張時、ファイル読込を **62.2% 削減**（`9,066 → 3,427` blobs）し、`STRATA_ROUTE_TAIL_SKIP=7`（`KL=0.0126`）併用で **114K 冷起動 Decode を `48.9 → 65.8 tok/s`（+34.6%）**、**12K 冷起動 Decode を `81.5 tok/s`（12K Prefill `1,836 tok/s` / 114K Prefill `1,922 tok/s`）** へ引き上げ。短文に戻ると 1 秒未満で 16K へ自動縮小してホットなエキスパートを再充填。
+- **NVMe 8 GB 会話 KV 退避（`--conversation-spill-dir` / `--conversation-spill-mib 8192` / `--conversation-cache-min-tokens 2048`）**
+  - OpenCode 等の短文サブリクエスト（タイトル生成・要約など）割り込み時に 68K〜114K の長文セッション KV が消失（再利用 0%）する問題を根本解消（実機テストで割り込み後の次ターン **99.2% KV 復元**を確認）。
 - **Layer-Major Prefill（`R in VRAM`）による USB4 通信の極小化**
   - `STRATA_PREFILL_LAYER_MAJOR=1` / `STRATA_PREFILL_LM_TOKENS=16384` / `STRATA_PREFILL_LM_R=vram` により、14K〜26.5K Cold Prefill 時の **USB4 PCIe 待ち時間を 2.9〜3.2%（225〜456 ms）** まで圧縮。
 - **DFlash2 省 VRAM 投機デコード（`dflash2-q4-selq4.pack`, 213 MiB）**
@@ -109,8 +110,12 @@ Web UI のモデル切替（`/api/models/main`・`/api/models/switch`）から 1
   - MoE モデル稼働時のみ自動表示（Dense モデル時は自動非表示）。
   - 直近リクエスト命中率・起動以降の加重平均命中率・PCIe フォールバック率・最小/最大・VRAM 常駐スロット比率（`2,592 / 10,240`）・推移スパークラインを表示。
   - `/metrics` の `totals` に累計 `expert_hits` / `expert_lookups` / `expert_offloaded` を追加。
-- **メインモデル標準ベンチマーク UI**
-  - 現行アクティブモデルに対して 50 問評価を実行可能。
+- **KV キャッシュモニター（総平均表示＋SSD 退避状態）＆キャッシュ書込 API**
+  - モニター `KV cache` カードの見出しを**起動以降の加重総平均**に統一し、サブ行に直近 1 リクエストの命中率・読込/書込トークン数・RAM/SSD 退避状況を表示。
+  - `/v1/chat/completions` と `/v1/responses` の `usage` に `cache_write_tokens` / `cache_creation_tokens` / `cache_creation_input_tokens` / `cache_read_input_tokens` を追加。
+- **高機能ベンチマーク UI & 実行中ライブステータス**
+  - カテゴリ選択（数学・専門知識・エージェント・長文・コード）、思考レベル選択（`default / low / medium / high / none`）、最大出力トークン数指定、**制限なし（無制限モード）** に対応。
+  - 実行中はリアルタイムの生成速度（`/metrics`）・平均速度・経過時間・GPU 負荷・エキスパート命中率・直近問題の正誤ログをライブ表示。
 
 ---
 

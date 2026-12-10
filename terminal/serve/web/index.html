@@ -7,7 +7,7 @@
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
-<link rel="stylesheet" href="web/app.css?v=main-model-v1">
+<link rel="stylesheet" href="web/app.css?v=kv-cache-v2">
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
@@ -237,6 +237,38 @@
           <span class="eval-badge" id="eval-model-badge">メインモデル: –</span>
         </div>
         <p class="eval-help">現在稼働中のメインモデルに対してベンチマークを実行します。モデルの変更は設定から行えます。</p>
+        <div class="eval-opts" id="eval-opts">
+          <div class="eval-opt-group">
+            <span class="eval-opt-label">対象カテゴリ</span>
+            <div class="eval-cat-checks" id="eval-cat-checks">
+              <label class="eval-chip"><input type="checkbox" value="math" checked>数学・論理</label>
+              <label class="eval-chip"><input type="checkbox" value="knowledge" checked>専門知識</label>
+              <label class="eval-chip"><input type="checkbox" value="agent" checked>エージェント</label>
+              <label class="eval-chip"><input type="checkbox" value="long_context" checked>長文</label>
+              <label class="eval-chip"><input type="checkbox" value="code" checked>コード</label>
+            </div>
+          </div>
+          <div class="eval-opt-row">
+            <label class="eval-opt-field">
+              <span class="eval-opt-label">思考レベル</span>
+              <select class="st-select" id="eval-effort">
+                <option value="default">モデル既定</option>
+                <option value="low">low（軽量）</option>
+                <option value="medium">medium（標準）</option>
+                <option value="high">high（深い思考）</option>
+                <option value="none">none（思考OFF）</option>
+              </select>
+            </label>
+            <label class="eval-opt-field">
+              <span class="eval-opt-label">トークン上限</span>
+              <input class="st-input eval-num-input" id="eval-max-tokens" type="number" min="128" max="262144" step="256" value="2048">
+            </label>
+            <label class="eval-chip eval-unlimited-chip">
+              <input type="checkbox" id="eval-unlimited">
+              <span>制限なし（無制限モード）</span>
+            </label>
+          </div>
+        </div>
         <div class="eval-footer">
           <p class="eval-help eval-notice" id="eval-adapter-note" role="status" aria-live="polite" hidden></p>
           <div class="eval-run-actions">
@@ -250,6 +282,13 @@
             <strong id="eval-prog-score">0 / 0</strong>
           </div>
           <div class="nslot-bar"><div class="nslot-bar__gen" id="eval-prog-fill" style="width:0%"></div></div>
+          <div class="eval-live-kpis" id="eval-live-kpis">
+            <div class="eval-kpi"><span class="eval-kpi__k">現在の状態</span><strong class="eval-kpi__v" id="ek-state">待機中</strong></div>
+            <div class="eval-kpi"><span class="eval-kpi__k">ライブ速度</span><strong class="eval-kpi__v" id="ek-speed">–</strong></div>
+            <div class="eval-kpi"><span class="eval-kpi__k">経過時間 / 設定</span><strong class="eval-kpi__v" id="ek-elapsed">–</strong></div>
+            <div class="eval-kpi"><span class="eval-kpi__k">GPU / エキスパート</span><strong class="eval-kpi__v" id="ek-hw">–</strong></div>
+          </div>
+          <div class="eval-live-log" id="eval-live-log"></div>
         </div>
       </div>
 
@@ -476,7 +515,7 @@
 </div>
 
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
-<script src="web/i18n.js?v=kv-cache-v1"></script>
+<script src="web/i18n.js?v=kv-cache-v2"></script>
 <script src="web/preview.js"></script>
 <script src="web/math.js"></script>
 <script src="web/math-adapter.js"></script>
@@ -485,6 +524,6 @@
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
-<script src="web/app.js?v=kv-cache-v1"></script>
+<script src="web/app.js?v=kv-cache-v2"></script>
 </body>
 </html>

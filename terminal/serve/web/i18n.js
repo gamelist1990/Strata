@@ -63,7 +63,7 @@
     let next = null;
     if (code !== "en") {
       try {
-        const r = await root.fetch(`web/locales/${code}.json?v=kv-cache-v1`);
+        const r = await root.fetch(`web/locales/${code}.json?v=kv-cache-v2`);
         const j = r.ok ? await r.json() : null;
         if (j && typeof j === "object" && !Array.isArray(j)) next = j;
       } catch (e) { /* the English text stays */ }

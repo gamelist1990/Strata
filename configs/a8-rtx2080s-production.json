@@ -73,7 +73,7 @@
     },
     {
       "id": "qwen4-35b-a3b",
-      "label": "Qwen4-35B-A3B MoE (GSQ-RCO IQ2_S · 256K Elastic KV · 1.9K Prefill & 96+ Decode)",
+      "label": "Qwen4-35B-A3B MoE (GSQ-RCO IQ2_S · 256K Elastic+RAM降格 · SSD退避8GB · 1.9K/100+)",
       "model_name": "Qwen4-35B-A3B",
       "backend": "strata_qwen4",
       "arch": "qwen4exp",
@@ -140,7 +140,14 @@
         "--conversation-cache-min-free-mib",
         "1024",
         "--adapt-async",
-        "1"
+        "1",
+        "--conversation-spill-dir",
+        "/home/pexserver-home/WorkSpace/AI-Inference/models/qwen4-35b-a3b/conv-spill",
+        "--conversation-spill-mib",
+        "8192",
+        "--conversation-spill-persist",
+        "--conversation-cache-min-tokens",
+        "2048"
       ],
       "env": {
         "STRATA_ARENA_RAM_WAIT_S": "0",
@@ -179,7 +186,12 @@
         "STRATA_KV_GROW_RESIDENT": "1",
         "STRATA_KV_GROW_INIT": "16384",
         "STRATA_KV_GROW_STEP": "16384",
-        "STRATA_KV_GROW_FLOOR": "512"
+        "STRATA_KV_GROW_FLOOR": "512",
+        "STRATA_KV_GROW_DEMOTE_RAM": "1",
+        "STRATA_VERIFY_ASYNC_LAUNCH": "1",
+        "STRATA_SELECT_LONG": "1",
+        "STRATA_ROUTE_TAIL_SKIP": "7",
+        "STRATA_ROUTE_TAIL_RENORM": "1"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",
@@ -193,7 +205,7 @@
         "top_p": 0.95,
         "top_k": 20
       },
-      "description": "Strata 0.1.77-sm75-kvgrow MoE · GSQ-RCO IQ2_S · 256K動的伸縮KV(初期16K=0.20GB→2,786常駐, 114K拡張1,952 tok/s→終了後自動縮小) · Turing Turbo+(SM75_PERF+SELECT_SIMT=2+BF16_TC+int8 KV+Layer-Major) · DFlash2(96+ tok/s) · NVMe N-gram · Q5_0日本語LoRA融合 · Vision"
+      "description": "Strata 0.1.77-sm75-kvgrow-demote MoE · GSQ-RCO IQ2_S · 256K動的伸縮KV+VRAM→RAM自動降格(114K時+35%/読込-62%) · NVMe 8GB会話KV退避(短文割込でのKV消失防止) · Turing Turbo+(SM75_PERF+SELECT_SIMT=2+BF16_TC+int8 KV+TAIL_SKIP=7) · DFlash2 · NVMe N-gram · Q5_0日本語LoRA融合 · Vision"
     }
   ]
 }

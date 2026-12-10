@@ -11979,7 +11979,7 @@ int main(int argc, char** argv) {
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
-        int64_t gave = 0, moved = 0;
+        int64_t gave = 0, moved = 0, demoted = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
         if (kvg.from_cache) {
@@ -11997,6 +11997,25 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
+            const char* const demote_env = std::getenv("STRATA_KV_GROW_DEMOTE_RAM");
+            const bool demote_ram = o.resident_cpu_experts && (demote_env == nullptr || demote_env[0] != '0');
+            std::vector<std::vector<std::pair<float, int32_t>>> ram_cold;
+            std::vector<uint8_t> demote_buf;
+            auto demote_to_ram = [&](int32_t ev_idx, int32_t ev_slot) {
+                if (!demote_ram || ev_idx < 0) return;
+                const int64_t l = ev_idx / g.n_expert;
+                const int32_t e = (int32_t) (ev_idx % g.n_expert);
+                if (src.has_resident(l, e)) return;
+                auto& rc = ram_cold[(size_t) l];
+                if (rc.empty() || rc.back().first >= heat(ev_idx)) return;
+                const size_t nb = (size_t) lay.blob_bytes(l);
+                if (demote_buf.size() < nb) demote_buf.resize(nb);
+                if (cudaMemcpy(demote_buf.data(), xcache.device_slot(ev_slot), nb, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    src.install_resident(l, e, rc.back().second, demote_buf.data())) {
+                    rc.pop_back();
+                    ++demoted;
+                }
+            };
             auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -12015,6 +12034,16 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < host_res.size(); ++i)
                         if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
                     std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    if (demote_ram) {
+                        ram_cold.assign((size_t) g.n_layers, {});
+                        for (int64_t l = 0; l < g.n_layers; ++l) {
+                            auto& rc = ram_cold[(size_t) l];
+                            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
+                                if (src.has_resident(l, e))
+                                    rc.emplace_back(heat((int32_t) (l * g.n_expert + e)), e);
+                            std::sort(rc.begin(), rc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                        }
+                    }
                 }
                 --kvg.lo;
                 ++gave;
@@ -12025,18 +12054,25 @@ int main(int argc, char** argv) {
                         vi = cold.back().second;
                         const int32_t vs = host_res[(size_t) vi];
                         nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
-                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
-                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                       (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer)) {
                             vi = -1;
-                        else {
-                            cold.pop_back();
-                            host_res[(size_t) oi] = vs;
-                            host_res[(size_t) vi] = strata::core::kNotResident;
-                            ++moved;
+                        } else {
+                            demote_to_ram(vi, vs);
+                            if (cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
+                                           (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                                vi = -1;
+                            else {
+                                cold.pop_back();
+                                host_res[(size_t) oi] = vs;
+                                host_res[(size_t) vi] = strata::core::kNotResident;
+                                ++moved;
+                            }
                         }
                     }
-                    if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    if (vi < 0) {
+                        demote_to_ram(oi, (int32_t) kvg.lo);
+                        host_res[(size_t) oi] = strata::core::kNotResident;
+                    }
                     ++kvg.evicted;
                 }
             }
@@ -12076,9 +12112,9 @@ int main(int argc, char** argv) {
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
-                             "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
+                             "%lld hotter experts moved to colder ones' slots, %lld demoted to RAM (%lld of %lld slots hold experts)%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
+                     (long long) gave, (long long) moved, (long long) demoted, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
                      fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
         if (!ok)
