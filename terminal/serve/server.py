@@ -5085,7 +5085,7 @@ _MOE_BATCH_PARALLEL_ENV = {
     "STRATA_PREFILL_LAYER_MAJOR": "1",
     "STRATA_PREFILL_LM_R": "auto",
     "STRATA_PREFILL_LM_TOKENS": "24576",
-    "STRATA_PREFILL_LM_MARGIN_MIB": "48",
+    "STRATA_PREFILL_LM_MARGIN_MIB": "16",
     "STRATA_MMQ_TIER_SORT": "1",
     "STRATA_PREFILL_CPU_SHARE_BATCH": "1",
     "STRATA_LM_COMBO": "1",
@@ -5104,7 +5104,7 @@ _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_PREFILL_LAYER_MAJOR": "1",
     "STRATA_PREFILL_LM_R": "auto",
     "STRATA_PREFILL_LM_TOKENS": "24576",
-    "STRATA_PREFILL_LM_MARGIN_MIB": "48",
+    "STRATA_PREFILL_LM_MARGIN_MIB": "16",
     "STRATA_MMQ_TIER_SORT": "1",
     "STRATA_LM_COMBO": "1",
     "STRATA_COMBO_TELEMETRY": "1",
@@ -5189,7 +5189,8 @@ def _resolve_parallel_profile(profile: dict, parallel: int | None = None) -> dic
 
     if p_opt and is_qwen4:
         args = _strip_cli_flags(args, {"--batch-mtp"}, {"--batch", "--slots", "--parallel"})
-        args = _set_cli_flag(args, "--vram-reserve-mib", "256")
+        if "--vram-reserve-mib" not in args:
+            args = _set_cli_flag(args, "--vram-reserve-mib", "768")
         args = _set_cli_flag(args, "--adapt-async", "1")
         if desired <= 1:
             env_out.update(_MOE_SOLO_PARALLEL_ENV)
