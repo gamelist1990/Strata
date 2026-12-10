@@ -171,16 +171,18 @@ const METRICS = [
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
   {key: "disk", label: tr("metric.disk", "Disk read"), icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "experts", label: tr("metric.expertHit", "Expert hit"), icon: "experts", unit: "%", max: 100,
+   hint: tr("metric.expertHitHint", "Share of routed MoE experts served directly from VRAM cache (higher means less PCIe/CPU fallback).")},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
+  <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}" id="mc-${m.key}"${m.key === "experts" ? " hidden" : ""}><div class="st-metric">
     <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
     ${m.key === "speed" ? `<div class="speed-values">
       <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span><span class="st-metric__sub speed-range" id="sr-speed"></span></div>
       <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
     </div>` : m.key === "model" ? `<span class="st-metric__value model-card__name" id="mv-model">–</span>
     <span class="st-metric__sub" id="ms-model"></span>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
-    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
+    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" || m.key === "experts" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
     ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
       <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
@@ -887,6 +889,48 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
               hw.disk_write_mb == null ? "" : tr("disk.write", "write {rate} MB/s", {rate: fmt(hw.disk_write_mb, 1)}));
   }
   spark("sp-disk", h.disk_read_mb);
+  // MoE expert cache hit rate card (shown automatically when an MoE model with expert cache is loaded)
+  const isMoe = !!((eng.expert_slots || 0) > 0 || (eng.experts || 0) > 0);
+  const mcExperts = $("mc-experts");
+  if (mcExperts) mcExperts.hidden = !isMoe;
+  if (isMoe) {
+    const genFilter = (r) => r.hit_rate != null && (eng.gen == null || r.gen == null || r.gen === eng.gen);
+    const hitReqs = [...speedWin.values()].filter(genFilter).sort((a, b) => (a.time || 0) - (b.time || 0));
+    const latestHit = requests.find(genFilter) || (hitReqs.length ? hitReqs[hitReqs.length - 1] : null);
+    const avgHit = totals && totals.expert_lookups > 0
+      ? (100 * totals.expert_hits) / totals.expert_lookups
+      : hitReqs.length ? (100 * hitReqs.reduce((s, r) => s + r.hit_rate, 0)) / hitReqs.length : null;
+    const avgRouted = totals ? (totals.expert_lookups || 0) + (totals.expert_offloaded || 0) : 0;
+    const avgPcie = avgRouted > 0 && totals.expert_offloaded != null
+      ? (100 * totals.expert_offloaded) / avgRouted
+      : latestHit && latestHit.pcie_share != null ? latestHit.pcie_share * 100 : null;
+    const curHit = latestHit ? latestHit.hit_rate * 100 : avgHit;
+    const subParts = [];
+    if (avgHit != null) subParts.push(tr("experts.avg", "avg {pct}%", {pct: fmt(avgHit, 1)}));
+    if (avgPcie != null && avgPcie > 0) subParts.push(`PCIe ${fmt(avgPcie, 1)}%`);
+    if (!subParts.length && eng.expert_slots) {
+      subParts.push(eng.experts
+        ? tr("experts.cachedOf", "{n} / {total} cached", {n: fmt(eng.expert_slots), total: fmt(eng.experts)})
+        : tr("experts.cached", "{n} cached", {n: fmt(eng.expert_slots)}));
+    }
+    setMetric("experts", curHit == null ? null : fmt(curHit, 1), "%", subParts.join(" · "),
+              tr("metric.expertHitHint", "Share of routed MoE experts served directly from VRAM cache (higher means less PCIe/CPU fallback)."));
+    const srExp = $("sr-experts");
+    if (srExp) {
+      const rangeParts = [];
+      if (hitReqs.length >= 2) {
+        const vals = hitReqs.map((r) => r.hit_rate * 100);
+        rangeParts.push(tr("speed.range", "min {min} · max {max}", {min: `${fmt(Math.min(...vals), 1)}%`, max: `${fmt(Math.max(...vals), 1)}%`}));
+      }
+      if (eng.expert_slots && eng.experts) {
+        rangeParts.push(`${fmt(eng.expert_slots)}/${fmt(eng.experts)} (${fmt((100 * eng.expert_slots) / eng.experts, 1)}%)`);
+      }
+      srExp.textContent = rangeParts.join(" · ");
+    }
+    const hitSeries = hitReqs.map((r) => r.hit_rate * 100);
+    if (hitSeries.length === 1) hitSeries.push(hitSeries[0]);
+    spark("sp-experts", hitSeries, 100);
+  }
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
   sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
 
