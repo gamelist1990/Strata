@@ -171,6 +171,8 @@ const METRICS = [
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
   {key: "disk", label: tr("metric.disk", "Disk read"), icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "kvcache", label: tr("metric.kvCache", "KV cache"), icon: "memory", unit: "%", max: 100, tone: "info",
+   hint: tr("metric.kvCacheHint", "Prompt KV cache hit rate on the latest request (read vs newly written tokens) and overall conversation cache utilization.")},
   {key: "experts", label: tr("metric.expertHit", "Expert hit"), icon: "experts", unit: "%", max: 100,
    hint: tr("metric.expertHitHint", "Share of routed MoE experts served directly from VRAM cache (higher means less PCIe/CPU fallback).")},
 ];
@@ -182,7 +184,7 @@ $("metrics").innerHTML = METRICS.map((m) => `
       <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
     </div>` : m.key === "model" ? `<span class="st-metric__value model-card__name" id="mv-model">–</span>
     <span class="st-metric__sub" id="ms-model"></span>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
-    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" || m.key === "experts" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
+    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" || m.key === "experts" || m.key === "kvcache" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
     ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
       <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
@@ -889,6 +891,39 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
               hw.disk_write_mb == null ? "" : tr("disk.write", "write {rate} MB/s", {rate: fmt(hw.disk_write_mb, 1)}));
   }
   spark("sp-disk", h.disk_read_mb);
+  // KV / Prompt cache card (single-request hit rate + Read/Write + conversation cache utilization, shown for all models)
+  {
+    const activePt = live.state && live.state !== "idle" && live.state !== "unloaded" && live.prompt_tokens > 0 ? live.prompt_tokens : null;
+    const activeReused = activePt != null ? Math.min(live.reused || 0, activePt) : null;
+    const lastReq = requests.find((r) => (r.prompt_tokens || 0) > 0) || null;
+    const curPt = activePt != null ? activePt : (lastReq ? lastReq.prompt_tokens : (convCache && convCache.last_prompt > 0 ? convCache.last_prompt : null));
+    const curReused = activePt != null ? activeReused : (lastReq ? Math.min(lastReq.reused || 0, curPt || 0) : (convCache && convCache.last_reused != null ? convCache.last_reused : null));
+    const curWrite = curPt != null && curReused != null ? Math.max(0, curPt - curReused) : null;
+    const curHitPct = curPt > 0 && curReused != null ? (100 * curReused) / curPt : null;
+    const subKv = curPt != null
+      ? tr("kv.rw", "read {read} · write {write} tok", {read: fmt(curReused || 0), write: fmt(curWrite || 0)})
+      : tr("kv.waiting", "Waiting for first request");
+    setMetric("kvcache", curHitPct == null ? null : fmt(curHitPct, 1), "%", subKv,
+              tr("metric.kvCacheHint", "Prompt KV cache hit rate on the latest request (read vs newly written tokens) and overall conversation cache utilization."));
+    const srKv = $("sr-kvcache");
+    if (srKv) {
+      const parts = [];
+      if (totals && totals.prompt_tokens > 0) {
+        const totPct = (100 * (totals.reused || 0)) / totals.prompt_tokens;
+        const hitN = convCache && convCache.requests ? ` (${fmt(convCache.requests_reused || 0)}/${fmt(convCache.requests)})` : "";
+        parts.push(tr("kv.total", "avg {pct}%{n}", {pct: fmt(totPct, 1), n: hitN}));
+      }
+      if (convCache && convCache.enabled) {
+        const budget = (convCache.budget_mib || 0) * 1048576;
+        parts.push(tr("kv.conv", "parked {p}/{s} ({used}/{tot} GB)", {p: fmt(convCache.parked || 0), s: fmt(convCache.slots || 0), used: gb(convCache.bytes || 0, 1), tot: gb(budget, 1)}));
+      }
+      srKv.textContent = parts.join(" · ");
+    }
+    const kvReqs = [...speedWin.values()].filter((r) => (r.prompt_tokens || 0) > 0).sort((a, b) => (a.time || 0) - (b.time || 0));
+    const kvSeries = kvReqs.map((r) => (100 * Math.min(r.reused || 0, r.prompt_tokens)) / r.prompt_tokens);
+    if (kvSeries.length === 1) kvSeries.push(kvSeries[0]);
+    spark("sp-kvcache", kvSeries, 100);
+  }
   // MoE expert cache hit rate card (shown automatically when an MoE model with expert cache is loaded)
   const isMoe = !!((eng.expert_slots || 0) > 0 || (eng.experts || 0) > 0);
   const mcExperts = $("mc-experts");
@@ -994,8 +1029,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+      const kvPct = r.prompt_tokens > 0 && r.reused != null ? (100 * Math.min(r.reused, r.prompt_tokens)) / r.prompt_tokens : null;
+      const reusedCell = r.reused == null ? "–" : `${fmt(r.reused)}` + (kvPct != null ? ` <span class="muted">(${fmt(kvPct, 1)}%)</span>` : "");
       return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
-        <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
+        <td class="num">${reusedCell}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
         ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
     }).join("");
   }

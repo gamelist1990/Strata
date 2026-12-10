@@ -1020,8 +1020,15 @@ class Assembler:
                 out += self._release(validate(text, done.get("finish")))
         n = done.get("completion_tokens", 0)
         prompt = done.get("prompt_tokens", self.prompt_tokens)
+        reused = min(done.get("reused") or 0, prompt)
+        cache_write = max(0, prompt - reused)
         self.response["usage"] = {
-            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
+            "input_tokens": prompt,
+            "input_tokens_details": {"cached_tokens": reused,
+                                     "cache_write_tokens": cache_write,
+                                     "cache_creation_tokens": cache_write},
+            "cache_creation_input_tokens": cache_write,
+            "cache_read_input_tokens": reused,
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
         # #3796 / (a): the markers /v1/chat/completions carries, at the top level of the response object

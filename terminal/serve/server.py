@@ -7860,10 +7860,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+            reused = x.get("reused") or 0
+            cache_write = max(0, pt - min(reused, pt))
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
                              # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
+                             # plus newly prefilled tokens written into KV cache for OpenAI-compatible clients (e.g. OpenCode)
+                             "prompt_tokens_details": {"cached_tokens": reused,
+                                                       "cache_write_tokens": cache_write,
+                                                       "cache_creation_tokens": cache_write},
+                             "cache_creation_input_tokens": cache_write,
+                             "cache_read_input_tokens": reused,
                              # the tokens written while thinking (OpenAI's field): Inkling's hidden thinking counts too
                              "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0}}
             if x.get("timings"):
