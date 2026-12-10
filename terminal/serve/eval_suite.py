@@ -1115,7 +1115,15 @@ m = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
 assert m, "no script body"
 js = m.group(1)
 # Syntax check with node if available
-proc = subprocess.run(["node", "--check", "-e", js], capture_output=True, text=True)
+_chk = WS / "_syntax_check.js"
+_chk.write_text(js, encoding="utf-8")
+try:
+    proc = subprocess.run(["node", "--check", str(_chk)], capture_output=True, text=True)
+finally:
+    try:
+        _chk.unlink()
+    except OSError:
+        pass
 assert proc.returncode == 0, f"JS syntax error: {proc.stderr}"
 assert "keydown" in js and "keyup" in js, "must handle both keydown and keyup"
 assert ("vx" in js and ": 0" in js) or ("keys" in js), "missing velocity init or keys state"
@@ -1251,12 +1259,20 @@ assert "<svg" in html and "<script" in html, "missing svg/script"
 m = re.search(r"<script[^>]*>(.*?)</script>", html, re.S)
 assert m, "no script"
 js = m.group(1)
-proc = subprocess.run(["node", "--check", "-e", js], capture_output=True, text=True)
+_chk = WS / "_syntax_check.js"
+_chk.write_text(js, encoding="utf-8")
+try:
+    proc = subprocess.run(["node", "--check", str(_chk)], capture_output=True, text=True)
+finally:
+    try:
+        _chk.unlink()
+    except OSError:
+        pass
 assert proc.returncode == 0, f"JS syntax error: {proc.stderr}"
 assert "requestAnimationFrame" in js, "missing requestAnimationFrame"
 assert "keydown" in js, "missing keydown"
 assert ("createElementNS" in js or "innerHTML" in js or "setAttribute" in js), "missing SVG update"
-assert ("ArrowUp" in js or "ArrowLeft" in js), "missing arrow controls"
+assert any(k in js for k in ("ArrowUp", "ArrowLeft", "KeyW", "KeyA", "'w'", '"w"', "'W'", '"W"')), "missing arrow/WASD controls"
 """,
         },
         {
@@ -1578,7 +1594,12 @@ def run_single_question(base_url: str, q: dict[str, Any], *,
 
             forb_hit = [t for t in forb_tools if t in called_names]
             req_ok = all(t in called_names for t in req_tools) and len(called_names) >= min_calls
-            ans_ok = all(s.lower() in output_text.lower() for s in exp_subs)
+            out_low = output_text.lower()
+            out_norm = re.sub(r"(?<=\d)[,_](?=\d)", "", out_low)
+            ans_ok = all(
+                (s.lower() in out_low) or (re.sub(r"(?<=\d)[,_](?=\d)", "", s.lower()) in out_norm)
+                for s in exp_subs
+            )
             if forb_hit:
                 score = 0
                 reason = f"Forbidden tool called: {forb_hit}"
