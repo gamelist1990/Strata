@@ -14,6 +14,16 @@ Validated on `a8` (Ryzen 7 8745HS 8C/16T, 14 GiB RAM, RTX 2080 SUPER 8 GB over U
 | USB4 PCIe `wait copy` share | `~45%+` | `~4.0%` | **`2.9%` (`225 ms` @ 14.7K) / `3.2%` (`456 ms` @ 26.5K)** |
 | Free System RAM (14 GiB) | — | `3.9 GiB` | **`4.0 GiB`** (`--resident-experts --ram-keep-gib 2`, default 4 GiB headroom) |
 
+## Elastic 128K / 256K KV (`STRATA_KV_GROW_RESIDENT=1`)
+
+Stock `generate.cpp` disabled `--kv-grow` whenever `--resident-experts` (`o.resident_cpu_experts`) was set, forcing static upfront allocation of the full `--max-context` KV pool. Unlocking `--kv-grow` under `--resident-experts` (`STRATA_KV_GROW_RESIDENT=1`, `STRATA_KV_GROW_INIT=16384`, `STRATA_KV_GROW_STEP=16384`, `STRATA_KV_GROW_FLOOR=512`, custom `sm_75` build) maps only `0.20 GiB` (16K cells) initially, grows on demand via CUDA VMM by evicting only the coldest expert slots, and auto-trims back to 16K + refills hot experts after long conversations:
+
+| Mode | Max Context | Startup GPU Expert Slots | 12.4K Cold Prefill / Decode | Long-Context Growth Test | Post-Trim Recovery |
+|---|---:|---:|---:|---|---|
+| Previous Static 64K | `65,536` | `2,592` (`2.36 GiB`) | `1,821 tok/s` / `95.2 tok/s` | Hits 64K ceiling | — |
+| **Elastic 128K (`E1`)** | `131,072` | **`2,997` (`2.72 GiB`, +405)** | `1,796 tok/s` / **`101.2 tok/s`** (`81.4%` hit) | **61.3K Cold `1,998.3 tok/s`**, grew to 64K (`0.66 GiB`, `2,473` slots) | Trimmed to 16K, 524 slots refilled (`82.5 tok/s`, `79.0%` hit) |
+| **Elastic 256K (`E2`, Deployed)** | **`262,144`** | **`2,786` (`2.53 GiB`, +194)** | **`1,899.8 tok/s`** / **`96.0 tok/s`** (`80.6%` hit) | **114.1K Cold `1,951.9 tok/s`**, grew to 114K (`1.13 GiB`, `1,743` slots, `38.0 tok/s` dec) | Trimmed to 16K in 0.9s, 1,043 slots refilled (`79.8 tok/s`, `76.0%` hit) |
+
 ## Additional `sm_75` Opt-in Audit (`Strata 0.1.77`)
 
 - **`STRATA_SM75_PERF=1` (ENABLED)**: Activates Turing-specific `kIlRows_75` MMVQ and `STRATA_SM75_EXP` expert kernels (`+15.7%` short code decode `80.3 -> 92.9 tok/s`, `+8.9%` 14K decode `87.4 -> 95.2 tok/s`, `+14.5%` 2.5K prefill).

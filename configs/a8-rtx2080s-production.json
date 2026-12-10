@@ -73,14 +73,14 @@
     },
     {
       "id": "qwen4-35b-a3b",
-      "label": "Qwen4-35B-A3B MoE (GSQ-RCO IQ2_S · Turing Turbo+ 1.82K Prefill & 95-131 Decode)",
+      "label": "Qwen4-35B-A3B MoE (GSQ-RCO IQ2_S · 256K Elastic KV · 1.9K Prefill & 96+ Decode)",
       "model_name": "Qwen4-35B-A3B",
       "backend": "strata_qwen4",
       "arch": "qwen4exp",
-      "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata",
+      "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77-sm75-kvgrow/strata",
       "pack": "/home/pexserver-home/WorkSpace/AI-Inference/models/qwen4-35b-a3b/pack-gsq-iq2s",
       "tokenizer": "/home/pexserver-home/WorkSpace/AI-Inference/models/qwen4-35b-a3b/pack-gsq-iq2s/tokenizer",
-      "context": 65536,
+      "context": 262144,
       "parallel": 1,
       "args": [
         "--pack",
@@ -96,7 +96,7 @@
         "--ple-row-cache",
         "1048576",
         "--max-context",
-        "65536",
+        "262144",
         "--kv",
         "int8",
         "--kv-grow",
@@ -175,7 +175,11 @@
         "STRATA_GDN_SPLIT": "1",
         "STRATA_SH_STREAM": "1",
         "STRATA_SM75_PERF": "1",
-        "STRATA_SELECT_SIMT": "2"
+        "STRATA_SELECT_SIMT": "2",
+        "STRATA_KV_GROW_RESIDENT": "1",
+        "STRATA_KV_GROW_INIT": "16384",
+        "STRATA_KV_GROW_STEP": "16384",
+        "STRATA_KV_GROW_FLOOR": "512"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",
@@ -189,7 +193,7 @@
         "top_p": 0.95,
         "top_k": 20
       },
-      "description": "Strata 0.1.77 MoE · GSQ-RCO IQ2_S · Turing Turbo+(STRATA_SM75_PERF + SELECT_SIMT=2 + BF16_TC + int8 KV TC + 22x sm_75最適化 + Layer-Major R in VRAM, 14K Cold 1,821+ tok/s) · DFlash2(95-131 tok/s) · NVMe N-gram · Q5_0日本語LoRA融合 · 64K int8 KV + ThinkTemp(0.9→0.6) + Vision"
+      "description": "Strata 0.1.77-sm75-kvgrow MoE · GSQ-RCO IQ2_S · 256K動的伸縮KV(初期16K=0.20GB→2,786常駐, 114K拡張1,952 tok/s→終了後自動縮小) · Turing Turbo+(SM75_PERF+SELECT_SIMT=2+BF16_TC+int8 KV+Layer-Major) · DFlash2(96+ tok/s) · NVMe N-gram · Q5_0日本語LoRA融合 · Vision"
     }
   ]
 }

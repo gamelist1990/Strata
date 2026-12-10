@@ -13,7 +13,7 @@
 | **GPU** | NVIDIA GeForce **RTX 2080 SUPER（8 GB VRAM / Turing `sm_75` / CUDA 12.9）** |
 | **接続帯域** | USB4 Gen3x2（ASMedia ASM2464PD, PCIe 3.0 x4, 実測 **3.2 GB/s**） |
 | **ストレージ** | 1 TB NVMe SSD（PLE / N-gram `O_DIRECT` 直接読み出し） |
-| **最大コンテキスト** | **65,536 tokens (64K)** |
+| **最大コンテキスト** | **262,144 tokens (256K)**（Qwen4 動的伸縮 KV / Bolt・Nanbeige 64K） |
 
 設定テンプレート: [`configs/a8-rtx2080s-production.json`](configs/a8-rtx2080s-production.json)
 
@@ -33,8 +33,11 @@ Web UI のモデル切替（`/api/models/main`・`/api/models/switch`）から 1
     - **`STRATA_SELECT_SIMT=2`**：32×128 レジスタパイプライン FP32 タイル版 QSA ブロックスコアラー（`qsa select` **1.85〜3× 高速化**）
     - `STRATA_ADAPT_LAG=2`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_SIDE_MIXER=2`, `STRATA_DEQUANT_SIDE=1`, `STRATA_HC_UPMIX=1`, `STRATA_LFUSE=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_Q80_ROWS1=1`, `STRATA_B6_MMVQ_ROWS=1`, `STRATA_EXP_MODE=8`, `STRATA_ATTN_DAILY=1`, `STRATA_GR_UP75=1`, `STRATA_GU_SWIGLU=1`, `STRATA_QSA_ROWS=1`, `STRATA_SMALL_UNR=3`, `STRATA_CPU_IQ_ALL_EXACT1=1`, `STRATA_SPEC_COST=1`, `STRATA_TSUM=1`, `STRATA_GDN_SPLIT=1`, `STRATA_SH_STREAM=1`
     - ※ `STRATA_QFUSE=1` は `STRATA_GR_UP75=1` を上書きして部分 VRAM 環境の Decode を低下させるため意図的に除外（`#6583`）
-- **KV キャッシュ TensorCore 化（`--kv int8 --kv-grow`）**
-  - `--kv q4_0` で無効化されていた TensorCore QSA Prompt Attention を復活（`qsa attn` 約 4.3× 高速化）。`--kv fp16` より VRAM 効率・速度・エキスパート常駐スロット数（**2,592 / 10,240**）すべてで優位。
+- **KV キャッシュ TensorCore 化＋CUDA VMM 動的伸縮 256K KV（`--kv int8 --kv-grow` + `STRATA_KV_GROW_RESIDENT=1`）**
+  - [`engine/src/program/generate.cpp`](engine/src/program/generate.cpp) を改造し、14 GiB 省 RAM 用の `--resident-experts` 環境でも CUDA VMM による動的伸縮 KV（`--kv-grow`）を有効化。
+  - **起動時は 16K 分（わずか `0.20 GiB`）のみ物理マップ**し、余剰 VRAM をすべてエキスパートキャッシュへ配分（**256K 上限でも `2,786` スロット常駐**、従来の 64K 固定 `2,592` スロットより **+194 スロット増加**）。
+  - 16K を超える長文時のみ 16K 刻みで自動拡張（実機で **114K 冷起動 `1,951.9 tok/s`** 完走）し、短文に戻ると 1 秒未満で 16K へ自動縮小してホットなエキスパートを VRAM へ再充填。
+  - 128K 設定（`--max-context 131072`）では **2,997 スロット常駐 / 12.4K Decode `101.2 tok/s` / 61K Cold `1,998.3 tok/s`** を記録。
 - **Layer-Major Prefill（`R in VRAM`）による USB4 通信の極小化**
   - `STRATA_PREFILL_LAYER_MAJOR=1` / `STRATA_PREFILL_LM_TOKENS=16384` / `STRATA_PREFILL_LM_R=vram` により、14K〜26.5K Cold Prefill 時の **USB4 PCIe 待ち時間を 2.9〜3.2%（225〜456 ms）** まで圧縮。
 - **DFlash2 省 VRAM 投機デコード（`dflash2-q4-selq4.pack`, 213 MiB）**
