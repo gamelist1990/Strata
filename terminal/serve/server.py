@@ -1964,6 +1964,14 @@ class StrataEngine:
             helper = int(kv.get("helper", "0"))
             stolen = int(kv.get("stolen", "0"))
             total_ex = max(0, rtx_res + rtx_stream + helper)
+            ms_val = float(kv.get("ms", "0"))
+            tok_val = int(kv.get("tokens", "0"))
+            prev = self.prefill_combo if isinstance(self.prefill_combo, dict) else None
+            if prev is not None and ms_val >= float(prev.get("ms", 0.0)) and tok_val >= int(prev.get("tokens", 0)):
+                prev_tok = int(prev.get("tokens", 0))
+                chunk_start = prev_tok if tok_val > prev_tok else int(prev.get("chunk_start", 0))
+            else:
+                chunk_start = 0
             self.prefill_combo = {
                 "backend": kv.get("backend", "RTX+AVX512"),
                 "rtx_res": rtx_res,
@@ -1977,9 +1985,10 @@ class StrataEngine:
                 "layer": int(kv.get("layer", "0")),
                 "total_layers": int(kv.get("total_layers", "0")),
                 "active": kv.get("active", "0") == "1",
-                "ms": float(kv.get("ms", "0")),
+                "ms": ms_val,
                 "tok_s": float(kv.get("tok_s", "0")),
-                "tokens": int(kv.get("tokens", "0")),
+                "tokens": tok_val,
+                "chunk_start": chunk_start,
                 "ts": time.time(),
             }
         except (ValueError, TypeError):
@@ -6468,21 +6477,31 @@ class Service:
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading":
             combo = live.get("prefill_combo")
-            pp_ts = float(getattr(self.engine, "_pp_ts", 0.0) or 0.0)
-            p_read, p_total = progress if progress else (int(live.get("reused") or 0), int(s.get("prompt_tokens") or 0))
-            if (isinstance(combo, dict) and combo.get("active")
+            req_started = float(s.get("started") or 0.0)
+            reused = int(live.get("reused") or 0)
+            p_read, p_total = progress if progress else (reused, int(s.get("prompt_tokens") or 0))
+            if (isinstance(combo, dict)
                     and combo.get("total_layers", 0) > 0
-                    and combo.get("ts", 0.0) >= pp_ts):
-                c_tok = int(combo.get("tokens") or 0)
-                if p_total <= 0 and c_tok > 0:
-                    p_total = c_tok
+                    and float(combo.get("ts", 0.0)) >= req_started - 0.05):
+                c_end = int(combo.get("tokens") or 0)
+                c_start = min(c_end, max(0, int(combo.get("chunk_start") or 0)))
+                c_len = max(0, c_end - c_start)
+                if p_total <= 0 and c_end > 0:
+                    p_total = reused + c_end
                 c_frac = min(1.0, max(0.0, float(combo.get("layer", 0)) / float(combo["total_layers"])))
-                if c_tok > 0 and p_total > 0 and p_read < p_total:
-                    p_read = min(p_total, max(p_read, p_read + int(round(c_tok * c_frac))))
+                if c_end > 0 and p_total > 0:
+                    est_read = reused + c_start + int(round(c_len * c_frac))
+                    p_read = min(p_total, max(p_read, est_read))
                 if combo.get("tok_s") and combo["tok_s"] > 0:
                     live["prefill_tok_s_mean"] = round(float(combo["tok_s"]), 1)
             if p_total > 0:
+                hwm_started, hwm_read = getattr(self, "_read_hwm", (0.0, 0))
+                if req_started > 0.0 and hwm_started == req_started:
+                    p_read = min(p_total, max(p_read, hwm_read))
+                self._read_hwm = (req_started, p_read)
                 live["prompt_read"], live["prompt_total"] = p_read, p_total
+        else:
+            self._read_hwm = (0.0, 0)
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
