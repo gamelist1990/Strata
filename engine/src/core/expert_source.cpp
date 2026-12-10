@@ -36,7 +36,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
-#include <new>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1591,7 +1590,6 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         // CS-T: no experts.bin - the model's GGUF shards, read in place
         blobs_ = (int64_t) blob_count;
         n_layers_ = n_layers;
-        init_decode_page_bins(blob_count);
         n_expert_ = n_expert;
         layer_offsets_ = std::move(layer_offsets);
         layer_blob_bytes_ = std::move(layer_blob_bytes);
@@ -1681,7 +1679,6 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 #endif
     blobs_ = (int64_t) blob_count;
     n_layers_ = n_layers;
-    init_decode_page_bins(blob_count);
     n_expert_ = n_expert;
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
@@ -1690,36 +1687,10 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     return true;
 }
 
-void FileExpertSource::init_decode_page_bins(uint64_t count) {
-#if defined(__linux__)
-    const char* v = std::getenv("STRATA_EXPERIMENT_DECODE_PAGE_HIST");
-    if (v && v[0] == '1' && v[1] == 0 && count > 0 && count <= 65536) {
-        decode_page_bins_.reset(new (std::nothrow) DecodePageBin[(size_t) count]);
-        decode_page_bins_n_ = decode_page_bins_ ? (size_t) count : 0;
-    }
-#else
-    (void) count;
-#endif
-}
-
 void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
     io_stop();
-    if (decode_page_bins_) {
-        std::fprintf(stderr, "strata decode page histogram: layer expert samples mapped_cached_bytes mapped_missing_bytes\n");
-        for (size_t k = 0; k < decode_page_bins_n_; ++k) {
-            const auto& b = decode_page_bins_[k];
-            const auto n = b.samples.load(std::memory_order_relaxed);
-            if (n == 0) continue;
-            std::fprintf(stderr, "strata decode page bin: %zu %zu %llu %llu %llu\n",
-                         k / (size_t) n_expert_, k % (size_t) n_expert_, (unsigned long long) n,
-                         (unsigned long long) b.cached.load(std::memory_order_relaxed),
-                         (unsigned long long) b.missing.load(std::memory_order_relaxed));
-        }
-        decode_page_bins_.reset();
-        decode_page_bins_n_ = 0;
-    }
     inputs_.clear();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
@@ -2226,22 +2197,6 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             oldest = stage_used_[i];
             v = i;
         }
-    // Optional decode reuse floor for already-assembled GGUF blobs. Prefer retaining
-    // demand data that can be needed again next token, never open this extra budget
-    // from prefill or the speculative I/O worker. Reuse, busy and CUDA fences below
-    // are unchanged once the floor is reached, or when headroom is tight.
-    static const uint64_t decode_reuse_bytes = [] {
-        const char* val = std::getenv("STRATA_DECODE_STAGE_REUSE_MIB");
-        return (uint64_t) std::clamp(val ? std::atoi(val) : 0, 0, 256) << 20;
-    }();
-    if (v != stage_buf_.size() && decode_reuse_bytes && in_decode() && !ahead &&
-        !role_ptr_.empty() && stage_blob_ > 0 &&
-        stage_buf_.size() < decode_reuse_bytes / stage_blob_ &&
-        epoch_ - stage_epoch_[v] < (uint64_t) n_layers_ * 2) {
-        uint64_t available = 0;
-        if (available_memory_bytes(available) && available > (3ull << 30) + stage_blob_)
-            v = stage_buf_.size();
-    }
     if (v == stage_buf_.size()) {
         if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
@@ -2392,8 +2347,7 @@ double FileExpertSource::cache_room_ratio() const {
 
 void FileExpertSource::gate_capacity() {
     if (!gate_on_ || (gate_win_++ % 16) != 0) return;
-    const uint64_t file_bytes = decode_file_working_set_.load(std::memory_order_relaxed);
-    const uint64_t total = file_bytes == 0 ? expert_bytes() : file_bytes, room = gate_cache_room();
+    const uint64_t total = expert_bytes(), room = gate_cache_room();
     if (total == 0 || room == 0) return;   // unknown: the state stays
     gate_ratio_ = (double) room / (double) total;
     // and the read-ahead must pay: the share of its bytes a layer then used, over these 16 windows (64 MB at least read
@@ -2559,13 +2513,6 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (!override_.empty() && override_[index] != nullptr) continue;
             uint64_t total = 0;
             const uint64_t c = cached_bytes(layer, e, total, true);
-            if (decode_page_bins_ && index < decode_page_bins_n_ && total > 0) {
-                auto& b = decode_page_bins_[index];
-                const uint64_t cached = std::min(c, total);
-                b.samples.fetch_add(1, std::memory_order_relaxed);
-                b.cached.fetch_add(cached, std::memory_order_relaxed);
-                b.missing.fetch_add(total - cached, std::memory_order_relaxed);
-            }
             zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
         }
     }
@@ -5529,7 +5476,7 @@ namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
 // are fixed arrays of this many entries: a window's rows (kWindowMaxT) of the model's 10 routed experts must fit, and a
 // larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
-constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : 256;
+constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : (strata::kernels::kWindowMaxT <= 16 ? 256 : (strata::kernels::kWindowMaxT <= 32 ? 512 : 1024));
 static_assert(strata::kernels::kWindowMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 }  // namespace
 
@@ -5665,6 +5612,35 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             std::fputc(10, route_dump);
         }
+        // STRATA_WATERFILL_MISS=1 (opt-in): batch multiplicity-sorted 3-tier water-filling (isolated m_e=1 to CPU pool, shared m_e>=2 to PCIe->GPU)
+        static const bool waterfill_on = [] {
+            const char* v = std::getenv("STRATA_WATERFILL_MISS");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool waterfill_solve = [] {
+            const char* v = std::getenv("STRATA_WATERFILL_SOLVE");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        static const double wf_pcie_gbps = [] {
+            const char* v = std::getenv("STRATA_WATERFILL_PCIE_GBPS");
+            const double x = (v != nullptr && v[0] != '\0') ? std::atof(v) : 3.2;
+            return x > 0.1 ? x : 3.2;
+        }();
+        static const double wf_cpu_gbps = [] {
+            const char* v = std::getenv("STRATA_WATERFILL_CPU_GBPS");
+            const double x = (v != nullptr && v[0] != '\0') ? std::atof(v) : 13.6;
+            return x > 0.1 ? x : 13.6;
+        }();
+        static const double wf_vram_gbps = [] {
+            const char* v = std::getenv("STRATA_WATERFILL_VRAM_GBPS");
+            const double x = (v != nullptr && v[0] != '\0') ? std::atof(v) : 496.0;
+            return x > 1.0 ? x : 496.0;
+        }();
+        static const double wf_row_comp_frac = [] {
+            const char* v = std::getenv("STRATA_WATERFILL_ROW_FRAC");
+            const double x = (v != nullptr && v[0] != '\0') ? std::atof(v) : 0.18;
+            return x >= 0.0 ? x : 0.18;
+        }();
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
@@ -5677,22 +5653,69 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
-        // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
-        // into a slot as they are fetched (ExpertDispatch::fetch_admit)
-        const bool fetch_on = m > 0 && d.fetch_can(d.layers);
+        // STRATA_ADAPT_FETCH / STRATA_WATERFILL_MISS: select the best misses for PCIe (shared misses m_e >= 2 first under water-filling)
+        const bool adapt_fetch_on = m > 0 && d.fetch_can(d.layers);
+        const bool wf_active = waterfill_on && pcie_ok && n_tok >= 2;
+        const bool pick_on = adapt_fetch_on || wf_active;
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
-        if (fetch_on) {
+        if (pick_on) {
             int mq[kMaxWindowEntries], nm = 0;
+            int mult[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) {
                 pick[q] = false;
+                mult[q] = 1;
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pinned(d.layers, e))
+                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) && d.src->pinned(d.layers, e)) {
+                    if (wf_active) {
+                        int cnt = 0;
+                        for (int64_t i = distinct[q]; i < n; ++i)
+                            if (first_of[i] == distinct[q]) ++cnt;
+                        mult[q] = cnt > 0 ? cnt : 1;
+                    }
                     mq[nm++] = q;
+                }
             }
-            std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+            if (wf_active) {
+                std::stable_sort(mq, mq + nm, [&](int a, int b) {
+                    if (mult[a] != mult[b]) return mult[a] > mult[b];
+                    if (use != nullptr) {
+                        const float ua = use[ids[distinct[a]]], ub = use[ids[distinct[b]]];
+                        if (ua != ub) return ua > ub;
+                    }
+                    return false;
+                });
+                if (waterfill_solve && !d.pcie_model.on && nm > 0) {
+                    const double w_bytes = lay.blob_bytes(d.layers) > 0 ? (double) lay.blob_bytes(d.layers) : 1048576.0;
+                    const double t_pcie = w_bytes / (wf_pcie_gbps * 1e6);
+                    const double t_cpu_read = w_bytes / (wf_cpu_gbps * 1e6);
+                    const double t_vram_res = (double) std::max(0, nd - nmiss) * (w_bytes / (wf_vram_gbps * 1e6));
+                    const int max_m = std::min(nm, std::min((int) P.staging_cap, 64));
+                    double suffix_cpu[kMaxWindowEntries + 1];
+                    suffix_cpu[nm] = 0.0;
+                    for (int j = nm - 1; j >= 0; --j) {
+                        const int me = mult[mq[j]];
+                        const double tc = t_cpu_read * (1.0 + wf_row_comp_frac * (double) (me > 1 ? me - 1 : 0));
+                        suffix_cpu[j] = suffix_cpu[j + 1] + tc;
+                    }
+                    int best_m = 0;
+                    double best_obj = 1e18;
+                    for (int cand = 0; cand <= max_m; ++cand) {
+                        const double t_gpu = t_vram_res + (double) cand * t_pcie;
+                        const double t_cpu = suffix_cpu[cand];
+                        const double obj = std::max(t_gpu, t_cpu);
+                        if (obj < best_obj - 1e-9) {
+                            best_obj = obj;
+                            best_m = cand;
+                        }
+                    }
+                    m = best_m;
+                }
+            } else if (use != nullptr) {
+                std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+            }
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
         for (int q = 0; q < nd; ++q) {
@@ -5719,7 +5742,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if ((pick_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -5761,8 +5784,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
-        if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
-        if (fetch_on && fetches > 0) {
+        if (adapt_fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
+        if (adapt_fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that the window does not route (its slot is read by nothing until the next window)
             const size_t lb = (size_t) d.layers * (size_t) d.n_expert;

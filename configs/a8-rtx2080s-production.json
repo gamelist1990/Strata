@@ -44,7 +44,8 @@
         "temperature": 1.0,
         "top_p": 0.95
       },
-      "description": "Strata Native CUDA · 64K ctx · 2並列 · Vision · Apex V3 Q4_0 (完成版)"
+      "description": "Strata Native CUDA · 64K ctx · 2並列 · Vision · Apex V3 Q4_0 (完成版)",
+      "parallel_optimized": false
     },
     {
       "id": "nanbeige-4.3-3b",
@@ -69,7 +70,8 @@
         "top_k": 20
       },
       "description": "Strata Native CUDA · Native Loop (22L×2) · 64K×2 · Q6_K + DFlash2 + Vision + 3階層KV + ThinkTemp(0.9→0.6)",
-      "prefix_cache_mib": 512
+      "prefix_cache_mib": 512,
+      "parallel_optimized": false
     },
     {
       "id": "qwen4-35b-a3b",
@@ -220,7 +222,15 @@
         "top_k": 20
       },
       "description": "Strata 0.1.77-sm75-kvgrow-demote MoE · GSQ-RCO IQ2_S · 256K動的伸縮KV+VRAM→RAM自動降格(114K時+35%/読込-62%) · NVMe 8GB会話KV退避(短文割込でのKV消失防止) · Turing Turbo+(SM75_PERF+SELECT_SIMT=2+BF16_TC+int8 KV+TAIL_SKIP=7) · DFlash2 · NVMe N-gram · Q5_0日本語LoRA融合 · Vision",
-      "log": "/home/pexserver-home/.cache/strata-engine.log"
+      "log": "/home/pexserver-home/.cache/strata-engine.log",
+      "parallel_optimized": true,
+      "parallel_options": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ]
     }
   ],
   "log": "/home/pexserver-home/.cache/strata-engine.log"

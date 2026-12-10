@@ -110,3 +110,50 @@ Stock `generate.cpp` disabled `--kv-grow` whenever `--resident-experts` (`o.resi
 
 - 優先順位ティア：`Tier 0` 飢餓昇格（`STRATA_QUEUE_MAX_WAIT_S=20.0`） ＞ `Tier 1` KV プレフィックス親和（直近 4 会話の 256-tok ブロック一致、`STRATA_QUEUE_AFFINITY_MIN=2048`） ＞ `Tier 2` 短文ファストレーン（`STRATA_QUEUE_SHORT_TOKENS=2048`） ＞ `Tier 3` FIFO。
 - 切断／タイムアウトした待機エントリは `< 0.5s` で自動刈り取りし、`self.fifo` の直列保証を崩さずに `/metrics.queue_scheduler` へ集計する。ユニットテスト `serve.test_smart_queue` + `serve.test_queue_keepalive`（10/10）パス確認済み。
+
+---
+
+## 2026-12 MoE 並列推論最適化 & `parallel_optimized` 切替 UI
+
+8 GB Turing + USB4 PCIe 3.0 x4 環境でのマルチスロット推論効率化のため、MoE バッチ実行 4 アルゴリズム + CUDA グラフ VRAM 保護 + `parallel_optimized` ゲート付き並列数切替（`1 / 2 / 3 / 4 / 5`, 既定 `1`）を実装した。
+
+### 1. C++ エンジン実装と OOM 解消
+
+1. **バッチ協調ルーティング（`STRATA_COOP_ROUTE=1`）**: `engine/include/strata/kernels/native_router.hpp`・`engine/src/kernels/cuda/native_router.cu` に `route_topk_logits_coop<256, 8>`（`native_router_topk_logits_coop`）を追加し、`engine/src/core/verify.cpp` のマルチロウ／フォールバック双方へ接続。`STRATA_COOP_R_LOCK=2` で上位 2 エキスパートを無改変ロックし、残る枠へ `ALPHA_RES=1.25`, `ALPHA_BATCH=0.65`, `ALPHA_MISS=0.40`, `DELTA_MAX=2.40`, `TAU=0.50`, `P_CORE=0.0` のマージン制限付き協調バイアスを適用する。
+2. **Water-Filling 多重度スケジューリング（`STRATA_WATERFILL_MISS=1`, `SOLVE=0`）**: `engine/src/core/expert_source.cpp` で共有ミス（$m_e \ge 2$）を降順ソートして PCIe へ優先供給し、孤立ミス（$m_e = 1$）を CPU プールへ逃がす（`pick_on` / `adapt_fetch_on` 分離により `--batch` 時の null 参照も解消）。
+3. **非同期コミット & スワップ間引き**: `STRATA_VERIFY_DEVICE_PLAN=1`, `STRATA_BATCH_ASYNC_COMMIT=1`（コミット時間 `2.26 ms -> 0.75 ms`）, `--adapt-every 8`（`adapt wait 2.45 ms -> 0.21〜0.53 ms`）。
+4. **動的 Speculative Depth 制御（`STRATA_BATCH_TOKEN_BUDGET=8`）**: `engine/src/program/generate.cpp` (`batch_step()`) で `nact >= 2` の総検証行数を 8 トークン予算に抑えつつ、`nact == 1` の単発時はフル `S=8`（DFlash2 8 tok 窓）を維持する。
+5. **バッチ CUDA グラフ VRAM 枯渇 OOM の根絶**:
+   - **原因**: `batch_wide_df2=0` 時に `generate.cpp` が正規昇順 `start_slot=0` を無効化し、さらに `verify.cpp` (`instantiate_evicting`) が 32 個以上のバッチグラフで残り VRAM を 0 MiB 付近まで使い切ってから退避していたため、直後の短文 prefill が `prefill gemm: no GPU memory for converting an FP16 image back to BF16` で停止した。
+   - **修正**: `generate.cpp` で `batch_wide_df2` に依存せず正規昇順 `start_slot=0` を常時有効化し、`verify.cpp` の `verify_batch` (`STRATA_BATCH_MAX_GRAPHS=12`) と `instantiate_evicting` (`STRATA_GRAPH_VRAM_FLOOR_MIB=288` の前後チェック) で空き VRAM を常時保護。`B=1..5` ＋ `B=4_quality` 全工程で `>= 732 MiB` の空き VRAM を維持し OOM ゼロを達成した。
+
+### 2. 直接 `StrataEngine` A/B アブレーション（`a8`, `max_new=192`, `--vram-reserve-mib 512`）
+
+| 並列数 | アーム / 設定 | `per_stream_gen` (mean) | 合計 `agg_wall` | VRAM 命中率 | 備考 |
+|---|---|---:|---:|---:|---|
+| `B=2` (`ctx=32768`, `2,527` 枠) | Baseline (`ROUTE_PRIOR=1.2, COOP=0, WF=0`) | `50.0 tok/s` | `88.8 tok/s` | `97.6%` | |
+| `B=2` | Initial COOP (`ALPHA_RES=0.45, P_CORE=0.80, WF_SOLVE=1`) | `36.5 tok/s` | `68.6 tok/s` | `86.4%` | 常駐バイアス不足 + USB4 待ち増加 |
+| **`B=2`** | **Tuned (`ALPHA_RES=1.35, P_CORE=0.0, R_LOCK=2, WF_SOLVE=0, ASYNC_COMMIT=1`)** | **`51.4 tok/s`** | **`91.3 tok/s`** | `96.5%` | ベースライン超え |
+| `B=4` (`ctx=16384`, `2,487` 枠) | Baseline (`56.10 ms/win`) | `31.1 tok/s` | `116.7 tok/s` | `94.8%` | |
+| `B=4` | `WIDE_DF2=1, COOP=0` (`65.40 ms/win`) | `28.2 tok/s` | `100.2 tok/s` | `95.5%` | `WIDE=1` で鈍化 |
+| `B=4` | Initial COOP+WF (`ALPHA_RES=0.45, WF_SOLVE=1`) | `22.3 tok/s` | `76.8 tok/s` | `82.6%` | |
+| `B=4` | Tuned (`reserve=512, WIDE=0, ASYNC_COMMIT=1`) | `29.7 tok/s` | `111.7 tok/s` | `94.0%` | `min_vram_free=637 MiB` |
+| `B=5` (`ctx=12288`, `2,457` 枠) | Baseline | `27.7 tok/s` | `115.9 tok/s` | `95.9%` | |
+| `B=5` | Tuned (`reserve=512`) | `27.4 tok/s` | `115.3 tok/s` | `94.1%` | `min_vram_free=551 MiB` |
+
+> 本番 `server.py` の `_MOE_BATCH_PARALLEL_ENV` では安全余白と再現性のため `STRATA_COOP_ALPHA_RES="1.25"`, `STRATA_BATCH_MAX_GRAPHS="12"`, `STRATA_GRAPH_VRAM_FLOOR_MIB="288"` を適用している。
+
+### 3. 本番 HTTP ライブベンチマーク `B = 1..5` + `B=4_solo`（`a8`, `max_tokens=256`）
+
+| 計測条件 | コンテキスト / 枠数 | `stream_gen` (mean / min..max) | 合計 `agg` | 平均 TTFT | VRAM 命中率 (`PCIe`) | VRAM 使用 (`8,192 MiB`) |
+|---|---|---:|---:|---:|---:|---:|
+| `B=1`（既定） | `262,144` / `3,362` | **`93.2 tok/s`** | `83.3 tok/s` | `0.338 s` | `96.9%` (`0.00%`) | `7,128 MiB` |
+| `B=2` | `32,768` / `2,527` | `43.1 tok/s` (`41.2..45.0`) | `77.5 tok/s` | `0.646 s` | `98.6%` (`0.00%`) | `7,312 MiB` |
+| `B=3` | `24,576` / `2,396` | `32.9 tok/s` (`32.1..34.1`) | `87.7 tok/s` | `0.809 s` | `99.4%` (`0.00%`) | `7,350 MiB` |
+| `B=4` | `16,384` / `2,487` | `26.2 tok/s` (`24.0..28.6`) | `93.5 tok/s` | `0.976 s` | **`99.5%`** (`0.00%`) | `7,382 MiB` |
+| **`B=4_solo`** | `16,384` / `2,487` | **`83.8 tok/s`**（別回 `94.6〜96.0 tok/s`） | `81.9 tok/s` | **`0.082 s`** | `94.4%` (`0.00%`) | `7,412 MiB` |
+| `B=5` | `12,288` / `2,457` | `22.9 tok/s` (`19.3..24.8`) | **`93.8 tok/s`**（別回 `96.7 tok/s`） | `1.172 s` | **`99.4%`** (`0.00%`) | `7,442 MiB` |
+
+- `B=4_quality`（4 並列異種タスク同時投下・`max_tokens=384`・`reasoning_effort="low"`）は全 4 本 HTTP 200・OOM ゼロ・リピート崩壊ゼロ・`VRAM hit 97.5%`（`7,460/8,192 MiB`, 空き `732 MiB`）で完走。
+- **物理限界の要約**: 8 GB Turing (`sm_75`) は DFlash2 (`S=8`) を含む単発デコードでメモリ帯域をほぼ飽和させているため、4〜5 並列では 1 本あたり生成速度は `~23〜26 tok/s` に分配されるが、PCIe 転送 `0.00%`・VRAM 命中率 `99.4〜99.5%`・OOM ゼロを保ったまま合計スループット `93.5〜96.7 tok/s` と単発割り込み時のフル速度（`83.8〜96.0 tok/s`）を両立している。
+- **UI / API & 単体テスト**: `terminal/serve/server.py`・`terminal/serve/web/{index.html,app.js,app.css}` で `parallel_optimized` ゲート付き `1..5` 切替と永続化・ロールバックを実装し、`serve.test_parallel_model_switch`（4/4）＋ `serve.test_smart_queue` ＋ `serve.test_queue_keepalive`（合計 14/14）をパス確認済み。

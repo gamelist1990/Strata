@@ -355,6 +355,153 @@ __global__ void route_topk_logits_prior(const float* __restrict__ logits, const 
     const float selected_sum = fmaxf(warp_sum(w_raw), 6.103515625e-5f);
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
+template <int NE, int K>
+__launch_bounds__(1024, 1)
+__global__ void route_topk_logits_coop(const float* __restrict__ logits, const int32_t* __restrict__ res,
+                                       float alpha_res, float alpha_batch, float alpha_miss,
+                                       float delta_max, float tau, float p_core, int r_lock,
+                                       int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    __shared__ int s_cnt[NE];
+    const int tid = (int) threadIdx.y * 32 + (int) threadIdx.x;
+    for (int i = tid; i < NE; i += (int) blockDim.x * (int) blockDim.y) s_cnt[i] = 0;
+    __syncthreads();
+
+    const int tk = (int) threadIdx.y;
+    const int lane = (int) threadIdx.x;
+    if (tk >= n_tok) return;
+
+    logits += (size_t) tk * NE;
+    ids += (size_t) tk * K;
+    weights += (size_t) tk * K;
+
+    float orig[V], work[V];
+    uint32_t res_mask = 0u;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        float v = logits[lane + i * 32];
+        if (__isnanf(v)) v = -FLT_MAX;
+        orig[i] = v;
+        work[i] = v;
+        if (res[lane + i * 32] >= 0) res_mask |= (1u << i);
+    }
+
+    // Phase 1: unbiased Top-K, core probability prefix, and batch consensus s_cnt[e]
+    float u_sel = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        float best_val = -INFINITY;
+        int expert = -1;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            if (work[i] == -INFINITY) continue;
+            if (work[i] > best_val) {
+                best_val = work[i];
+                expert = lane + i * 32;
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_val, mask, 32);
+            const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (ov > best_val || (ov == best_val && oi >= 0 && (expert < 0 || oi < expert))) {
+                best_val = ov;
+                expert = oi;
+            }
+        }
+        if ((expert & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) work[i] = -INFINITY;
+            }
+        }
+        if (rank == lane) u_sel = best_val;
+        if (lane == 0 && expert >= 0) atomicAdd(&s_cnt[expert], 1);
+    }
+    __syncthreads();
+
+    const float z_K = __shfl_sync(0xffffffffu, u_sel, K - 1, 32);
+    const float u_max = warp_max((lane < K) ? u_sel : -INFINITY);
+    const float u_exp = (lane < K) ? expf(u_sel - u_max) : 0.0f;
+    const float u_sum = fmaxf(warp_sum(u_exp), 6.103515625e-5f);
+    float cum_p = (lane < K) ? (u_exp / u_sum) : 0.0f;
+#pragma unroll
+    for (int off = 1; off < K; off <<= 1) {
+        const float prev = __shfl_up_sync(0xffffffffu, cum_p, off, 32);
+        if (lane >= off && lane < K) cum_p += prev;
+    }
+    const unsigned hit_mask = __ballot_sync(0xffffffffu, (lane < K) && (cum_p >= p_core));
+    const int first_hit = hit_mask ? (__ffs((int) hit_mask) - 1) : (K - 1);
+    const int lock_floor = r_lock < 1 ? 1 : (r_lock > K ? K : r_lock);
+    const int r_lock_eff = max(lock_floor, min(K, first_hit + 1));
+
+    // Phase 2: quality-protected cooperative selection for tail ranks >= r_lock_eff
+#pragma unroll
+    for (int i = 0; i < V; ++i) work[i] = orig[i];
+    const float inv_n = 1.0f / (float) n_tok;
+    const float inv_tau = 1.0f / fmaxf(tau, 1e-3f);
+    float sel_orig = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        const bool apply_coop = (rank >= r_lock_eff);
+        float best_score = -INFINITY;
+        float best_orig = -FLT_MAX;
+        int expert = -1;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            if (work[i] == -INFINITY) continue;
+            float sc = orig[i];
+            if (apply_coop) {
+                const int e = lane + i * 32;
+                const bool is_res = ((res_mask >> i) & 1u) != 0u;
+                const int cnt = s_cnt[e];
+                float gamma = 0.0f;
+                if (is_res) {
+                    gamma = alpha_res;
+                } else if (cnt >= 2) {
+                    gamma = alpha_batch * ((float) cnt * inv_n);
+                } else if (cnt == 1) {
+                    gamma = -alpha_miss;
+                }
+                if (gamma != 0.0f) {
+                    const float d = fminf(40.0f, fmaxf(-40.0f, (z_K - orig[i]) * inv_tau));
+                    const float env = delta_max / (1.0f + expf(-d));   // delta_max * sigma((z_K - z_e) / tau)
+                    const float eff = (gamma > 0.0f) ? fminf(gamma, env) : fmaxf(gamma, -env);
+                    sc = orig[i] + eff;
+                }
+            }
+            if (sc > best_score) {
+                best_score = sc;
+                best_orig = orig[i];
+                expert = lane + i * 32;
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, best_score, mask, 32);
+            const float oo = __shfl_xor_sync(0xffffffffu, best_orig, mask, 32);
+            const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (os > best_score || (os == best_score && oi >= 0 && (expert < 0 || oi < expert))) {
+                best_score = os;
+                best_orig = oo;
+                expert = oi;
+            }
+        }
+        if ((expert & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) work[i] = -INFINITY;
+            }
+            ids[rank] = expert;
+        }
+        if (rank == lane) sel_orig = best_orig;
+    }
+    const float max_orig = warp_max((lane < K) ? sel_orig : -INFINITY);
+    const float w_raw = (lane < K) ? expf(sel_orig - max_orig) : 0.0f;
+    const float selected_sum = fmaxf(warp_sum(w_raw), 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -418,6 +565,21 @@ void native_router_topk_logits_prior(const float* logits, const int32_t* res, fl
     route_topk_logits_prior<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0,
                                       static_cast<cudaStream_t>(stream)>>>(
         logits, res, lambda, r_lock, resident_only, ids, weights, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_router_topk_logits_coop(const float* logits, const int32_t* res, float alpha_res, float alpha_batch,
+                                    float alpha_miss, float delta_max, float tau, float p_core, int r_lock,
+                                    int32_t* ids, float* weights, int n_tok, void* stream) {
+    if (n_tok < 2 || n_tok > 32) {
+        native_router_topk_logits_prior(logits, res, alpha_res, r_lock, false, ids, weights, n_tok, stream);
+        return;
+    }
+    if (!stream || !res || !valid(logits, (size_t) n_tok * 256 * 4) ||
+        !valid(ids, (size_t) n_tok * 8 * 4) || !valid(weights, (size_t) n_tok * 8 * 4))
+        throw std::invalid_argument("native_router_topk_logits_coop: stream, res, and aligned [n,256] / [n,8] buffers required");
+    route_topk_logits_coop<256, 8><<<1, dim3(32, n_tok), 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, res, alpha_res, alpha_batch, alpha_miss, delta_max, tau, p_core, r_lock, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

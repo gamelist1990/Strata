@@ -1,0 +1,240 @@
+"""Tests for parallel_optimized-gated main model switching in serve.server."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SERVE_ROOT = Path(__file__).resolve().parent.parent
+if str(SERVE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVE_ROOT))
+
+from serve import server as srv
+
+
+class FakeTokenizer:
+    def __init__(self) -> None:
+        self.control_tokens = ()
+        self.eos_id = 2
+
+    def encode(self, text: str, **kwargs) -> list[int]:
+        return [1, 2, 3]
+
+
+class FakeTemplate:
+    allow_images = False
+
+
+class FakeEngine:
+    def __init__(self, args: list[str] | None = None, env: dict | None = None, max_context: int = 262144) -> None:
+        self.args = list(args or [])
+        self.env = dict(env or {})
+        self.max_context = max_context
+        self.batch = 0
+        if "--batch" in self.args:
+            idx = self.args.index("--batch")
+            if idx + 1 < len(self.args):
+                self.batch = int(self.args[idx + 1])
+        if "--context" in self.args:
+            idx = self.args.index("--context")
+            if idx + 1 < len(self.args):
+                self.max_context = int(self.args[idx + 1])
+        self.closed = False
+        self.last = {}
+        self.info = {"batch_slots": self.batch}
+
+    def alive(self) -> bool:
+        return not self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _sample_models() -> list[dict]:
+    return [
+        {
+            "id": "qwen4-35b-a3b",
+            "label": "Qwen4-35B-A3B",
+            "model_name": "Qwen4-35B-A3B",
+            "backend": "strata_qwen4",
+            "arch": "qwen4exp",
+            "context": 262144,
+            "parallel": 1,
+            "parallel_optimized": True,
+            "parallel_options": [1, 2, 3, 4, 5],
+            "args": [
+                "--serve",
+                "--context",
+                "262144",
+                "--kv",
+                "int8",
+                "--kv-grow",
+                "--conversation-cache-mib",
+                "2048",
+                "--vram-reserve-mib",
+                "512",
+                "--draft",
+                "dflash2",
+            ],
+            "env": {
+                "STRATA_VERIFY_DEVICE_HITS": "1",
+                "STRATA_ROUTE_PRIOR": "1.2",
+            },
+        },
+        {
+            "id": "nvidia-nemotron-3.5-bolt-e4b",
+            "label": "Bolt E4B",
+            "model_name": "NVIDIA-Nemotron-3.5-Bolt-E4B",
+            "backend": "strata_dense",
+            "arch": "gemma4",
+            "context": 65536,
+            "parallel": 2,
+            "parallel_optimized": False,
+        },
+    ]
+
+
+class ParallelModelSwitchTests(unittest.TestCase):
+    def _make_service(self, tmp_dir: Path, fail_on_parallel: int | None = None):
+        cfg_path = tmp_dir / "run.json"
+        models = _sample_models()
+        cfg = {
+            "active_model": "qwen4-35b-a3b",
+            "models": models,
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        launched: list[dict] = []
+
+        def factory(profile: dict) -> FakeEngine:
+            launched.append(profile)
+            if fail_on_parallel is not None and int(profile.get("parallel") or 1) == fail_on_parallel:
+                raise RuntimeError("simulated OOM on slot alloc")
+            return FakeEngine(
+                args=profile.get("args"),
+                env=profile.get("env"),
+                max_context=int(profile.get("context") or 262144),
+            )
+
+        svc = srv.Service(factory(srv._resolve_parallel_profile(models[0])), FakeTokenizer(), FakeTemplate(), model_name="Qwen4-35B-A3B")
+        svc.main_models = models
+        svc.active_model_id = "qwen4-35b-a3b"
+        svc.config_path = str(cfg_path)
+        svc._engine_factory_fn = factory
+        svc._primary_state = {
+            "tok": svc.tok,
+            "template": svc.template,
+            "stop_ids": set(),
+            "model_arch": "qwen4exp",
+            "family": None,
+            "gemma_vision": None,
+            "vision": None,
+            "allow_images": False,
+            "sampling_defaults": {},
+        }
+        svc._apply_model_profile_metadata(models[0])
+        return svc, cfg_path, launched
+
+    def test_main_models_view_exposes_parallel_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            svc, _, _ = self._make_service(Path(td))
+            view = svc.main_models_view()
+            self.assertEqual(view["active_model"], "qwen4-35b-a3b")
+            self.assertEqual(view["active_parallel"], 1)
+            self.assertTrue(view["can_switch"])
+            qwen = next(m for m in view["models"] if m["id"] == "qwen4-35b-a3b")
+            bolt = next(m for m in view["models"] if m["id"] == "nvidia-nemotron-3.5-bolt-e4b")
+            self.assertTrue(qwen["parallel_optimized"])
+            self.assertEqual(qwen["parallel_options"], [1, 2, 3, 4, 5])
+            self.assertEqual(qwen["parallel"], 1)
+            self.assertFalse(bolt["parallel_optimized"])
+            self.assertEqual(bolt["parallel_options"], [2])
+
+    def test_same_model_parallel_switch_reconfigures_engine_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            svc, cfg_path, launched = self._make_service(Path(td))
+            with mock.patch("serve.server.time.sleep"):
+                v4 = svc.switch_main_model("qwen4-35b-a3b", parallel=4)
+            self.assertEqual(v4["active_parallel"], 4)
+            self.assertEqual(svc.requested_slots, 4)
+            p4 = launched[-1]
+            self.assertIn("--batch", p4["args"])
+            self.assertEqual(p4["args"][p4["args"].index("--batch") + 1], "4")
+            self.assertNotIn("--kv-grow", p4["args"])
+            self.assertEqual(p4["args"][p4["args"].index("--context") + 1], str(srv._QWEN4_PARALLEL_CONTEXTS[4]))
+            self.assertEqual(p4["args"][p4["args"].index("--conversation-cache-mib") + 1], "512")
+            self.assertEqual(p4["args"][p4["args"].index("--adapt-every") + 1], "8")
+            self.assertEqual(p4["args"][p4["args"].index("--vram-reserve-mib") + 1], "512")
+            self.assertEqual(p4["env"]["STRATA_COOP_ROUTE"], "1")
+            self.assertEqual(p4["env"]["STRATA_COOP_ALPHA_RES"], "1.25")
+            self.assertEqual(p4["env"]["STRATA_COOP_P_CORE"], "0.0")
+            self.assertEqual(p4["env"]["STRATA_WATERFILL_MISS"], "1")
+            self.assertEqual(p4["env"]["STRATA_WATERFILL_SOLVE"], "0")
+            self.assertEqual(p4["env"]["STRATA_VERIFY_DEVICE_HITS"], "0")
+            self.assertEqual(p4["env"]["STRATA_VERIFY_DEVICE_PLAN"], "1")
+            self.assertEqual(p4["env"]["STRATA_BATCH_WIDE_DF2"], "0")
+            self.assertEqual(p4["env"]["STRATA_BATCH_TOKEN_BUDGET"], "8")
+            self.assertEqual(p4["env"]["STRATA_BATCH_MAX_GRAPHS"], "12")
+            self.assertEqual(p4["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "288")
+
+            with mock.patch("serve.server.time.sleep"):
+                v2 = svc.switch_main_model("qwen4-35b-a3b", parallel=2)
+            self.assertEqual(v2["active_parallel"], 2)
+            p2 = launched[-1]
+            self.assertEqual(p2["args"][p2["args"].index("--vram-reserve-mib") + 1], "512")
+            self.assertEqual(p2["env"]["STRATA_BATCH_WIDE_DF2"], "0")
+            self.assertEqual(p2["env"]["STRATA_BATCH_TOKEN_BUDGET"], "8")
+            self.assertEqual(p2["env"]["STRATA_BATCH_MAX_GRAPHS"], "12")
+            self.assertEqual(p2["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "288")
+
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["models"][0]["parallel"], 2)
+
+            with mock.patch("serve.server.time.sleep"):
+                v1 = svc.switch_main_model("qwen4-35b-a3b", parallel=1)
+            self.assertEqual(v1["active_parallel"], 1)
+            self.assertEqual(svc.requested_slots, 1)
+            p1 = launched[-1]
+            self.assertNotIn("--batch", p1["args"])
+            self.assertIn("--kv-grow", p1["args"])
+            self.assertEqual(p1["env"]["STRATA_COOP_ROUTE"], "0")
+            self.assertEqual(p1["env"]["STRATA_WATERFILL_MISS"], "0")
+            self.assertEqual(p1["env"]["STRATA_VERIFY_DEVICE_HITS"], "1")
+            self.assertEqual(p1["env"]["STRATA_BATCH_MAX_GRAPHS"], "0")
+            self.assertEqual(p1["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "0")
+
+            saved2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved2["models"][0]["parallel"], 1)
+
+    def test_validation_rejects_unoptimized_and_out_of_range_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            svc, _, _ = self._make_service(Path(td))
+            with self.assertRaises(ValueError):
+                svc.switch_main_model("nvidia-nemotron-3.5-bolt-e4b", parallel=4)
+            with self.assertRaises(ValueError):
+                svc.switch_main_model("qwen4-35b-a3b", parallel=0)
+            with self.assertRaises(ValueError):
+                svc.switch_main_model("qwen4-35b-a3b", parallel=6)
+            with self.assertRaises(ValueError):
+                svc.switch_main_model("qwen4-35b-a3b", parallel=True)  # type: ignore[arg-type]
+
+    def test_rollback_restores_previous_model_and_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            svc, _, _ = self._make_service(Path(td), fail_on_parallel=5)
+            with mock.patch("serve.server.time.sleep"):
+                svc.switch_main_model("qwen4-35b-a3b", parallel=3)
+            self.assertEqual(svc.requested_slots, 3)
+            with mock.patch("serve.server.time.sleep"):
+                with self.assertRaises(RuntimeError):
+                    svc.switch_main_model("qwen4-35b-a3b", parallel=5)
+            self.assertEqual(svc.active_model_id, "qwen4-35b-a3b")
+            self.assertEqual(svc.requested_slots, 3)
+            self.assertEqual(svc.main_models_view()["active_parallel"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

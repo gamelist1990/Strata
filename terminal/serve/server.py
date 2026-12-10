@@ -4909,6 +4909,155 @@ class SmartRequestQueue:
             }
 
 
+_QWEN4_PARALLEL_CONTEXTS = {2: 32768, 3: 24576, 4: 16384, 5: 12288}
+_MOE_BATCH_PARALLEL_ENV = {
+    "STRATA_VERIFY_DEVICE_HITS": "0",
+    "STRATA_VERIFY_DEVICE_PLAN": "1",
+    "STRATA_BATCH_DF2": "1",
+    "STRATA_BATCH_WIDE_DF2": "0",
+    "STRATA_BATCH_ASYNC_COMMIT": "1",
+    "STRATA_BATCH_SNAP": "1",
+    "STRATA_COOP_ROUTE": "1",
+    "STRATA_COOP_ALPHA_RES": "1.25",
+    "STRATA_COOP_ALPHA_BATCH": "0.65",
+    "STRATA_COOP_ALPHA_MISS": "0.40",
+    "STRATA_COOP_DELTA_MAX": "2.40",
+    "STRATA_COOP_TAU": "0.50",
+    "STRATA_COOP_P_CORE": "0.0",
+    "STRATA_COOP_R_LOCK": "2",
+    "STRATA_WATERFILL_MISS": "1",
+    "STRATA_WATERFILL_SOLVE": "0",
+    "STRATA_WATERFILL_PCIE_GBPS": "3.2",
+    "STRATA_WATERFILL_CPU_GBPS": "13.6",
+    "STRATA_WATERFILL_VRAM_GBPS": "496.0",
+    "STRATA_BATCH_TOKEN_BUDGET": "8",
+    "STRATA_BATCH_MAX_GRAPHS": "12",
+    "STRATA_GRAPH_VRAM_FLOOR_MIB": "288",
+}
+_MOE_SOLO_PARALLEL_ENV = {
+    "STRATA_VERIFY_DEVICE_HITS": "1",
+    "STRATA_COOP_ROUTE": "0",
+    "STRATA_WATERFILL_MISS": "0",
+    "STRATA_BATCH_TOKEN_BUDGET": "0",
+    "STRATA_BATCH_MAX_GRAPHS": "0",
+    "STRATA_GRAPH_VRAM_FLOOR_MIB": "0",
+}
+
+
+def _strip_cli_flags(args: list[str], no_val: set[str], with_val: set[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in no_val:
+            i += 1
+            continue
+        if tok in with_val:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in with_val):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _set_cli_flag(args: list[str], flag: str, value: str, *, aliases: tuple[str, ...] = ()) -> list[str]:
+    targets = (flag,) + aliases
+    out: list[str] = []
+    i = 0
+    replaced = False
+    while i < len(args):
+        tok = args[i]
+        if tok in targets:
+            out.append(tok)
+            out.append(value)
+            replaced = True
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend([flag, value])
+    return out
+
+
+def _profile_parallel_meta(profile: dict) -> tuple[bool, int, list[int]]:
+    p_opt = bool(profile.get("parallel_optimized", False))
+    raw_def = profile.get("parallel")
+    p_def = 1 if raw_def is None or isinstance(raw_def, bool) else max(1, int(raw_def))
+    raw_opts = profile.get("parallel_options")
+    if isinstance(raw_opts, (list, tuple)) and len(raw_opts) > 0:
+        p_opts = [int(x) for x in raw_opts if not isinstance(x, bool) and int(x) >= 1]
+    else:
+        p_opts = [1, 2, 3, 4, 5] if p_opt else [p_def]
+    if p_def not in p_opts:
+        p_opts = [p_def] + p_opts
+    return p_opt, p_def, p_opts
+
+
+def _resolve_parallel_profile(profile: dict, parallel: int | None = None) -> dict:
+    """Resolve effective args/env/context for a main-model profile and target parallel count."""
+    p_opt, p_def, p_opts = _profile_parallel_meta(profile)
+    if parallel is None:
+        desired = p_def
+    else:
+        if isinstance(parallel, bool):
+            raise ValueError("parallel must be an integer")
+        desired = int(parallel)
+    if not p_opt:
+        if desired != p_def:
+            raise ValueError(f"Model {profile.get('id')!r} does not support parallel switching (fixed at {p_def}).")
+    elif desired not in p_opts:
+        raise ValueError(f"Unsupported parallel={desired} for {profile.get('id')!r}; allowed: {p_opts}")
+
+    eff = dict(profile)
+    eff["parallel"] = desired
+    eff["parallel_optimized"] = p_opt
+    eff["parallel_options"] = p_opts
+    args = [str(x) for x in (profile.get("args") or [])]
+    env_out = {str(k): str(v) for k, v in (profile.get("env") or {}).items()}
+    is_qwen4 = str(profile.get("arch") or "") == "qwen4exp" or profile.get("backend") == "strata_qwen4"
+
+    if p_opt and is_qwen4:
+        args = _strip_cli_flags(args, {"--batch-mtp"}, {"--batch", "--slots", "--parallel"})
+        if desired <= 1:
+            env_out.update(_MOE_SOLO_PARALLEL_ENV)
+        else:
+            args = _strip_cli_flags(args, {"--kv-grow"}, set())
+            ctx = int(_QWEN4_PARALLEL_CONTEXTS.get(desired, 16384))
+            args = _set_cli_flag(args, "--context", str(ctx), aliases=("--max-context", "--max-ctx"))
+            eff["context"] = ctx
+            if "--conversation-cache-mib" in args:
+                args = _set_cli_flag(args, "--conversation-cache-mib", "512")
+            args = _set_cli_flag(args, "--adapt-every", "8")
+            args.extend(["--batch", str(desired)])
+            env_out.update(_MOE_BATCH_PARALLEL_ENV)
+
+    p_map = profile.get("parallel_profiles")
+    override = p_map.get(str(desired)) if isinstance(p_map, dict) else None
+    if isinstance(override, dict):
+        if isinstance(override.get("args"), list):
+            args = [str(x) for x in override["args"]]
+        if isinstance(override.get("remove_args"), list):
+            args = _strip_cli_flags(args, {str(x) for x in override["remove_args"]}, set())
+        if isinstance(override.get("add_args"), list):
+            args.extend(str(x) for x in override["add_args"])
+        if override.get("context") is not None and not isinstance(override.get("context"), bool):
+            ov_ctx = int(override["context"])
+            eff["context"] = ov_ctx
+            if args:
+                args = _set_cli_flag(args, "--context", str(ov_ctx), aliases=("--max-context", "--max-ctx"))
+        if isinstance(override.get("env"), dict):
+            for k, v in override["env"].items():
+                env_out[str(k)] = str(v)
+
+    eff["args"] = args
+    eff["env"] = env_out
+    return eff
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -6339,17 +6488,27 @@ class Service:
 
     def main_models_view(self) -> dict:
         """GET /api/models/main: configured main models and currently active selection."""
+        active_parallel = int(getattr(self.engine, "batch", 0) or getattr(self, "requested_slots", 0) or 1)
         items = []
+        any_parallel_opt = False
         for m in self.main_models:
+            p_opt, p_def, p_opts = _profile_parallel_meta(m)
+            if p_opt:
+                any_parallel_opt = True
+            is_active = m["id"] == self.active_model_id
+            live_ctx = int(getattr(self.engine, "max_context", 0) or 0) if (is_active and self.loaded()) else 0
             items.append({
                 "id": m["id"],
                 "label": m.get("label") or m.get("model_name") or m["id"],
                 "model_name": m.get("model_name") or m["id"],
                 "backend": m.get("backend") or "strata_gemma4",
                 "arch": m.get("arch") or "",
-                "context": m.get("context"),
+                "context": live_ctx or m.get("context"),
                 "description": m.get("description") or "",
-                "active": m["id"] == self.active_model_id,
+                "active": is_active,
+                "parallel": active_parallel if (is_active and p_opt) else p_def,
+                "parallel_optimized": p_opt,
+                "parallel_options": p_opts,
             })
         if not items:
             items.append({
@@ -6361,13 +6520,17 @@ class Service:
                 "context": self.reported_ctx(),
                 "description": "",
                 "active": True,
+                "parallel": active_parallel,
+                "parallel_optimized": False,
+                "parallel_options": [active_parallel],
             })
         return {
             "active_model": self.active_model_id or items[0]["id"],
             "current_model_name": self.model,
+            "active_parallel": active_parallel,
             "switching": self._switching_model,
             "loaded": self.loaded(),
-            "can_switch": bool(self._engine_factory_fn and len(self.main_models) > 1),
+            "can_switch": bool(self._engine_factory_fn and (len(self.main_models) > 1 or any_parallel_opt)),
             "models": items,
         }
 
@@ -6412,15 +6575,25 @@ class Service:
         slots = int(getattr(self.engine, "batch", 0) or profile.get("parallel") or 1)
         self.requested_slots = slots
 
-    def _persist_active_model(self, model_id: str) -> None:
+    def _persist_active_model(self, model_id: str, parallel: int | None = None) -> None:
         if not self.config_path:
             return
         try:
             with self.config_lock:
                 cfg = runconfig.load(self.config_path)
-                if cfg.get("active_model") == model_id:
-                    return
+                changed = cfg.get("active_model") != model_id
                 cfg["active_model"] = model_id
+                if parallel is not None:
+                    for list_key in ("models", "main_models"):
+                        entries = cfg.get(list_key)
+                        if isinstance(entries, list):
+                            for entry in entries:
+                                if isinstance(entry, dict) and entry.get("id") == model_id and entry.get("parallel_optimized"):
+                                    if entry.get("parallel") != int(parallel):
+                                        entry["parallel"] = int(parallel)
+                                        changed = True
+                if not changed:
+                    return
                 p = Path(self.config_path)
                 tmp = p.with_name(p.name + ".tmp")
                 tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -6428,17 +6601,20 @@ class Service:
         except Exception as e:
             print(f"[strata] warning: could not persist active_model={model_id!r}: {e}", flush=True)
 
-    def switch_main_model(self, model_id: str) -> dict:
+    def switch_main_model(self, model_id: str, parallel: int | None = None) -> dict:
         """Unload the current main model engine, free VRAM, and start the selected main model."""
         if not self._engine_factory_fn or not self.main_models:
             raise ValueError("Main model switching is not configured on this server.")
         target = next((m for m in self.main_models if m["id"] == model_id), None)
         if target is None:
             raise ValueError(f"Unknown main model id: {model_id!r}")
+        effective_target = _resolve_parallel_profile(target, parallel)
+        desired_parallel = int(effective_target.get("parallel") or 1)
         if not self._model_switch_lock.acquire(blocking=False):
             raise ModelBusy("Another model switch is already in progress.")
         try:
-            if self.active_model_id == target["id"] and self.loaded():
+            current_parallel = int(getattr(self.engine, "batch", 0) or getattr(self, "requested_slots", 0) or 1)
+            if self.active_model_id == target["id"] and desired_parallel == current_parallel and self.loaded():
                 return self.main_models_view()
             eval_mgr = getattr(self, "_eval_mgr", None)
             if eval_mgr is not None and eval_mgr.status().get("running"):
@@ -6451,8 +6627,9 @@ class Service:
                         raise ModelBusy("Inference is currently running; wait for it to finish before switching models.")
                 self._switching_model = target["id"]
                 prev_profile = next((m for m in self.main_models if m["id"] == self.active_model_id), None)
+                prev_parallel = current_parallel
                 old_engine = self.engine
-                print(f"[strata] switching main model: {self.model} -> {target.get('model_name') or target['id']}", flush=True)
+                print(f"[strata] switching main model: {self.model} (parallel={prev_parallel}) -> {effective_target.get('model_name') or target['id']} (parallel={desired_parallel})", flush=True)
                 try:
                     if hasattr(old_engine, "close"):
                         old_engine.close()
@@ -6470,20 +6647,26 @@ class Service:
                 self._clear_prompt_caches()
                 time.sleep(0.5)
                 try:
-                    new_engine = self._engine_factory_fn(target)
+                    new_engine = self._engine_factory_fn(effective_target)
                 except Exception as exc:
-                    print(f"[strata] failed to start {target['id']}: {exc}; attempting rollback", flush=True)
+                    print(f"[strata] failed to start {target['id']} (parallel={desired_parallel}): {exc}; attempting rollback", flush=True)
                     if prev_profile is not None:
                         try:
-                            self.engine = self._engine_factory_fn(prev_profile)
-                            self._apply_model_profile_metadata(prev_profile)
+                            rb_target = _resolve_parallel_profile(
+                                prev_profile,
+                                prev_parallel if prev_profile.get("parallel_optimized") else None,
+                            )
+                            self.engine = self._engine_factory_fn(rb_target)
+                            self._apply_model_profile_metadata(rb_target)
                         except Exception as rb_exc:
                             print(f"[strata] rollback also failed: {rb_exc}", flush=True)
                     raise RuntimeError(f"モデルの切り替えに失敗しました ({target.get('label') or target['id']}): {exc}") from exc
                 self.engine = new_engine
-                self._apply_model_profile_metadata(target)
-                self._persist_active_model(target["id"])
-                print(f"[strata] main model switched to {self.model} ({target['id']})", flush=True)
+                if target.get("parallel_optimized"):
+                    target["parallel"] = desired_parallel
+                self._apply_model_profile_metadata(effective_target)
+                self._persist_active_model(target["id"], desired_parallel if target.get("parallel_optimized") else None)
+                print(f"[strata] main model switched to {self.model} ({target['id']}, parallel={desired_parallel})", flush=True)
                 return self.main_models_view()
             finally:
                 self._switching_model = None
@@ -9322,7 +9505,13 @@ def make_handler(svc: Service):
                     model_id = str(body.get("id") or "").strip()
                     if not model_id:
                         self._json(400, {"ok": False, "error": "model id is required"}); return
-                    view = svc.switch_main_model(model_id)
+                    raw_parallel = body.get("parallel")
+                    req_parallel: int | None = None
+                    if raw_parallel is not None and raw_parallel != "":
+                        if isinstance(raw_parallel, bool):
+                            raise ValueError("parallel must be an integer")
+                        req_parallel = int(raw_parallel)
+                    view = svc.switch_main_model(model_id, parallel=req_parallel)
                     self._json(200, {"ok": True, **view})
                 except ModelBusy as e:
                     self._json(409, {"ok": False, "error": str(e)})
@@ -11391,6 +11580,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 return None
 
             def _build_profile_engine(profile: dict):
+                profile = _resolve_parallel_profile(profile)
                 p_arch = str(profile.get("arch") or "gemma4")
                 p_exe = _resolve_path(profile.get("exe")) or exe
                 p_gguf = _resolve_path(profile.get("gguf")) or model_path

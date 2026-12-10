@@ -71,9 +71,35 @@ Cold Prefill（初回 `reused=0`）と KV-Cached Prefill（2 ターン目の会�
 - **8 GB NVMe `conv-spill` ＋ `spill_direct` 修正**:
   - `--conversation-cache-mib 2048` を超える巨大スナップショットでも `skip parking` せず直接 NVMe SSD へ退避するよう修正し、短文サブリクエスト割り込み後も長文 KV を復元できます。
 
-### 4. 対応モデル & Web UI / エージェント支援機能
+### 4. MoE 並列リクエスト最適化 & `parallel_optimized` ゲート付き並列数切替（[`engine/`](engine/) · [`terminal/serve/server.py`](terminal/serve/server.py) · [`terminal/serve/web/`](terminal/serve/web/)）
+複数のエージェントやブラウザタブから同時にリクエストが飛んでも 8 GB VRAM + USB4 環境で落ちず・遅くなりすぎないよう、MoE 並列推論パイプラインと Web UI の並列数切替を実装しています。
+
+- **4 つの MoE 並列最適化アルゴリズム + CUDA グラフ VRAM 保護**:
+  1. **マージン制限付きバッチ協調ルーティング（`STRATA_COOP_ROUTE=1`）**: CUDA カーネル `route_topk_logits_coop<256, 8>`（[`native_router.cu`](engine/src/kernels/cuda/native_router.cu)）でコア枠（`R_LOCK=2`）の選択を保護したまま、テール枠のみ常駐エキスパートとバッチ内共有エキスパートへ寄せます（`ALPHA_RES=1.25`, `ALPHA_BATCH=0.65`, `DELTA_MAX=2.40`, `P_CORE=0.0`）。
+  2. **多重度ソート Water-Filling スケジューリング（`STRATA_WATERFILL_MISS=1`, `SOLVE=0`）**: [`expert_source.cpp`](engine/src/core/expert_source.cpp) で複数リクエストが共有するミス（多重度 $m_e \ge 2$）を PCIe 転送優先に並べ、孤立ミス（$m_e = 1$）を高速な 14 GiB RAM 側の CPU プールへ逃がします。
+  3. **常駐部バッチ実行＋非同期コミット最適化**: `STRATA_VERIFY_DEVICE_PLAN=1`, `STRATA_BATCH_ASYNC_COMMIT=1`, `--adapt-every 8` により、ステップコミット待ちと USB4 越しのスワップ頻度を圧縮します。
+  4. **並列数連動・動的 Speculative Depth 制御（`STRATA_BATCH_TOKEN_BUDGET=8`）**: [`generate.cpp`](engine/src/program/generate.cpp) でアクティブ並列数 $B \ge 2$ の検証ウィンドウ総予算を 8 トークンに抑えてバンド幅飽和を防ぎつつ、**単発（`nact == 1`）時は設定を変えずに DFlash2 フル深さ（`S=8`）をそのまま維持**します。
+  5. **バッチ CUDA グラフ OOM 防止**: [`generate.cpp`](engine/src/program/generate.cpp) の正規昇順スロット配置（`start_slot=0`）と [`verify.cpp`](engine/src/core/verify.cpp) の `STRATA_BATCH_MAX_GRAPHS=12` + `STRATA_GRAPH_VRAM_FLOOR_MIB=288` により、途中の短い prefill でも `prefill gemm` 用 VRAM（実測 `730+ MiB` 以上空き）を常時確保して OOM をゼロにします。
+
+- **`parallel_optimized` ゲート付きメインモデル並列数切替（`1 / 2 / 3 / 4 / 5`）**:
+  - Settings カードおよび Chat ドロワーから、`"parallel_optimized": true` のモデル（`Qwen4-35B-A3B`）のみ並列数 `1`（デフォルト / 256K）〜 `5`（`2:32K / 3:24K / 4:16K / 5:12K`）をライブ切替できます（非対応モデルは UI 無効化・`POST /api/models/switch` でも拒否・起動失敗時は直前設定へ自動ロールバック）。
+
+#### 本番 HTTP `B = 1..5` + `B=4` 単発 実測ベンチマーク（`a8` 実機 · `max_tokens=256`）
+
+| 構成 (`parallel`) | コンテキスト / 常駐枠 | 1 本あたり生成速度 (`mean`) | 合計スループット | 平均 TTFT | VRAM エキスパート命中率 (PCIe) | 実測 VRAM (`8,192 MiB` 中) |
+|---|---|---:|---:|---:|---:|---:|
+| **`B=1`（既定・単発）** | `256K` / `3,362` 枠 | **`93.2 tok/s`** | `83.3 tok/s` | `0.338 s` | `96.9%` (`0.00%`) | `7,128 MiB` |
+| **`B=2`（2 並列）** | `32K` / `2,527` 枠 | `43.1 tok/s` (`41.2〜45.0`) | `77.5 tok/s` | `0.646 s` | `98.6%` (`0.00%`) | `7,312 MiB` |
+| **`B=3`（3 並列）** | `24K` / `2,396` 枠 | `32.9 tok/s` (`32.1〜34.1`) | `87.7 tok/s` | `0.809 s` | `99.4%` (`0.00%`) | `7,350 MiB` |
+| **`B=4`（4 並列）** | `16K` / `2,487` 枠 | `26.2 tok/s` (`24.0〜28.6`) | `93.5 tok/s` | `0.976 s` | **`99.5%`** (`0.00%`) | `7,382 MiB` |
+| **`B=4`（単発リクエスト時）** | `16K` / `2,487` 枠 | **`83.8〜94.6 tok/s`** | `81.9 tok/s` | **`0.082 s`** | `94.4%` (`0.00%`) | `7,412 MiB` |
+| **`B=5`（5 並列）** | `12K` / `2,457` 枠 | `22.9 tok/s` (`19.3〜24.8`) | **`93.8〜96.7 tok/s`** | `1.172 s` | **`99.4%`** (`0.00%`) | `7,442 MiB` |
+
+> **並列時の正直な物理上限について**: 単発 `B=1` 時点で DFlash2 (`S=8`) が 8 GB RTX 2080 SUPER (`sm_75`) のメモリ帯域と検証計算枠をほぼ使い切っているため、$B$ 本を同時実行するとアルゴリズム④で 1 本あたりドラフト深さ $S^*(B)$ が縮む分だけ 1 本あたり速度（`23〜43 tok/s`）は低下します。その代わり **VRAM エキスパート命中率 98.6〜99.5%・PCIe 転送 0.00%・OOM ゼロ** を維持し、`B=4` 設定時でも単発リクエストは **`83.8〜94.6 tok/s`** のフル速度で回り、合計出力は `93.5〜96.7 tok/s`（エンジン単体直接計測では最大 `115〜117 tok/s`）を引き出せます。
+
+### 5. 対応モデル & Web UI / エージェント支援機能
 - **マルチモデル即時切替（`/api/models/main`・`/api/models/switch`）**:
-  1. **Qwen4-35B-A3B MoE**（本 README の主役、`GSQ-RCO IQ2_S` + `Q5_0` 日本語頭 + DFlash2 + Vision + Two-Stage ThinkTemp `0.9→0.6`）
+  1. **Qwen4-35B-A3B MoE**（本 README の主役、`GSQ-RCO IQ2_S` + `Q5_0` 日本語頭 + DFlash2 + Vision + Two-Stage ThinkTemp `0.9→0.6` · **`1〜5` 並列対応**）
   2. **NVIDIA-Nemotron-3.5-Bolt-E4B**（`Apex V3 Q4_0`, 64K × 2 並列, Coda KV 分離, Thinking-Only + `GLOOP002`, 標準ベンチ 91/100）
   3. **Nanbeige4.3-3B**（`Q6_K`, C++/CUDA 完全ネイティブ実装 `nanbeige_executor.hpp`, 3 階層 KV `NBKV0001`, DFlash2 + Vision）
 - **Monitor & Benchmark UI 刷新**（[`terminal/serve/web/`](terminal/serve/web/)・[`terminal/serve/eval_suite.py`](terminal/serve/eval_suite.py)）:

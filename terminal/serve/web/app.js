@@ -2171,6 +2171,24 @@ $("img-form").onsubmit = async (ev) => {
 let mainModelsState = null;
 let mainModelSwitchBusy = false;
 
+function populateParallelSelect(parSel, noteEl, modelObj, preferredParallel) {
+  if (!parSel) return 1;
+  const pOpt = Boolean(modelObj?.parallel_optimized);
+  const rawOpts = Array.isArray(modelObj?.parallel_options) && modelObj.parallel_options.length
+    ? modelObj.parallel_options.map(Number).filter(n => Number.isFinite(n) && n >= 1)
+    : (pOpt ? [1, 2, 3, 4, 5] : [Number(modelObj?.parallel) || 1]);
+  const opts = rawOpts.length ? rawOpts : [1];
+  const defVal = Number(preferredParallel) || Number(modelObj?.parallel) || opts[0] || 1;
+  parSel.replaceChildren(...opts.map(n => new Option(n === 1 ? "1 (単発)" : `${n} 並列`, String(n))));
+  parSel.value = String(opts.includes(defVal) ? defVal : opts[0]);
+  parSel.disabled = mainModelSwitchBusy || !pOpt;
+  parSel.title = pOpt ? "MoE 並列最適化対応 (1〜5)" : "このモデルは単発固定（未最適化）です";
+  if (noteEl) {
+    noteEl.textContent = pOpt ? "並列最適化対応" : "単発固定 (未最適化)";
+  }
+  return Number(parSel.value) || 1;
+}
+
 function renderMainModelsUI() {
   const st = mainModelsState;
   const models = Array.isArray(st?.models) ? st.models : [];
@@ -2182,6 +2200,7 @@ function renderMainModelsUI() {
   if (!show) return;
 
   const activeId = st.active_model || models[0].id;
+  const activeParallel = Number(st.active_parallel) || 1;
   for (const selId of ["main-model-select", "drawer-main-model"]) {
     const sel = $(selId);
     if (!sel) continue;
@@ -2195,27 +2214,53 @@ function renderMainModelsUI() {
     sel.disabled = mainModelSwitchBusy;
   }
   const activeObj = models.find(m => m.id === activeId) || models[0];
-  const pickedId = $("main-model-select")?.value || activeId;
-  const pickedObj = models.find(m => m.id === pickedId) || activeObj;
-  if ($("main-model-current")) $("main-model-current").textContent = `現在: ${st.current_model_name || activeObj.model_name}`;
-  if ($("main-model-desc")) $("main-model-desc").textContent = pickedObj?.description || "";
-  if ($("o-drawer-model")) $("o-drawer-model").textContent = st.current_model_name || activeObj.model_name;
+  const pickedAbout = models.find(m => m.id === $("main-model-select")?.value) || activeObj;
+  const pickedDrawer = models.find(m => m.id === $("drawer-main-model")?.value) || activeObj;
+  populateParallelSelect(
+    $("main-model-parallel"),
+    $("main-model-parallel-note"),
+    pickedAbout,
+    pickedAbout.id === activeId ? activeParallel : pickedAbout.parallel,
+  );
+  populateParallelSelect(
+    $("drawer-main-parallel"),
+    $("drawer-main-parallel-note"),
+    pickedDrawer,
+    pickedDrawer.id === activeId ? activeParallel : pickedDrawer.parallel,
+  );
+  const parBadge = activeObj?.parallel_optimized || activeParallel > 1 ? ` (並列 ${activeParallel})` : "";
+  if ($("main-model-current")) $("main-model-current").textContent = `現在: ${st.current_model_name || activeObj.model_name}${parBadge}`;
+  if ($("main-model-desc")) $("main-model-desc").textContent = pickedAbout?.description || "";
+  if ($("o-drawer-model")) $("o-drawer-model").textContent = `${st.current_model_name || activeObj.model_name}${parBadge}`;
   syncMainModelButtons();
 }
 
-function syncMainModelButtons() {
+function _canApplyModelChoice(selEl, parEl) {
   const st = mainModelsState;
   const activeId = st?.active_model;
+  const activeParallel = Number(st?.active_parallel) || 1;
+  const targetId = selEl?.value;
+  if (mainModelSwitchBusy || !targetId) return false;
+  if (targetId !== activeId) return true;
+  const mObj = st?.models?.find(m => m.id === targetId);
+  if (!mObj?.parallel_optimized || !parEl) return false;
+  const pickedParallel = Number(parEl.value) || activeParallel;
+  return pickedParallel !== activeParallel;
+}
+
+function syncMainModelButtons() {
   const aboutSel = $("main-model-select");
+  const aboutPar = $("main-model-parallel");
   const aboutBtn = $("main-model-switch");
   if (aboutBtn && aboutSel) {
-    aboutBtn.disabled = mainModelSwitchBusy || !aboutSel.value || aboutSel.value === activeId;
+    aboutBtn.disabled = !_canApplyModelChoice(aboutSel, aboutPar);
     aboutBtn.textContent = mainModelSwitchBusy ? "切替中…" : "モデルを切り替え";
   }
   const drawerSel = $("drawer-main-model");
+  const drawerPar = $("drawer-main-parallel");
   const drawerBtn = $("drawer-main-model-switch");
   if (drawerBtn && drawerSel) {
-    drawerBtn.disabled = mainModelSwitchBusy || !drawerSel.value || drawerSel.value === activeId;
+    drawerBtn.disabled = !_canApplyModelChoice(drawerSel, drawerPar);
     drawerBtn.textContent = mainModelSwitchBusy ? "切替中…" : "切替";
   }
 }
@@ -2229,27 +2274,33 @@ async function loadMainModels() {
   } catch (e) { /* ignore */ }
 }
 
-async function switchMainModel(targetId) {
+async function switchMainModel(targetId, targetParallel) {
   if (mainModelSwitchBusy || !targetId) return;
+  const mObj = mainModelsState?.models?.find(m => m.id === targetId);
+  const pOpt = Boolean(mObj?.parallel_optimized);
+  const sendParallel = pOpt ? (Number(targetParallel) || Number(mObj?.parallel) || 1) : null;
   mainModelSwitchBusy = true;
   const setMsg = (txt) => {
     if ($("main-model-msg")) $("main-model-msg").textContent = txt;
     if ($("drawer-main-model-msg")) $("drawer-main-model-msg").textContent = txt;
   };
-  const label = mainModelsState?.models?.find(m => m.id === targetId)?.label || targetId;
-  setMsg(`${label} へ切替中（VRAM 解放 → モデル起動）…`);
+  const label = mObj?.label || targetId;
+  const parTxt = sendParallel ? ` (${sendParallel}並列)` : "";
+  setMsg(`${label}${parTxt} へ切替中（VRAM 解放 → モデル起動）…`);
   syncMainModelButtons();
   try {
+    const payload = sendParallel ? {id: targetId, parallel: sendParallel} : {id: targetId};
     const r = await fetch("api/models/switch", {
       method: "POST",
       headers: headers(true),
-      body: JSON.stringify({id: targetId}),
+      body: JSON.stringify(payload),
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || j.ok === false) throw new Error(j.error?.message || j.error || `HTTP ${r.status}`);
     mainModelsState = j;
-    setMsg(`切り替え完了: ${j.current_model_name || label}`);
-    toast("success", "メインモデルを切り替えました", j.current_model_name || label, 4500);
+    const ap = Number(j.active_parallel) || 1;
+    setMsg(`切り替え完了: ${j.current_model_name || label}${pOpt ? ` (並列 ${ap})` : ""}`);
+    toast("success", "メインモデルを切り替えました", `${j.current_model_name || label}${pOpt ? ` (並列 ${ap})` : ""}`, 4500);
     await loadHealth();
     await poll();
     renderMainModelsUI();
@@ -2269,17 +2320,38 @@ if ($("main-model-select")) {
   $("main-model-select").onchange = () => {
     const picked = mainModelsState?.models?.find(m => m.id === $("main-model-select").value);
     if ($("main-model-desc")) $("main-model-desc").textContent = picked?.description || "";
+    populateParallelSelect(
+      $("main-model-parallel"),
+      $("main-model-parallel-note"),
+      picked,
+      picked?.id === mainModelsState?.active_model ? mainModelsState?.active_parallel : picked?.parallel,
+    );
     syncMainModelButtons();
   };
 }
+if ($("main-model-parallel")) {
+  $("main-model-parallel").onchange = () => syncMainModelButtons();
+}
 if ($("main-model-switch")) {
-  $("main-model-switch").onclick = () => switchMainModel($("main-model-select")?.value);
+  $("main-model-switch").onclick = () => switchMainModel($("main-model-select")?.value, $("main-model-parallel")?.value);
 }
 if ($("drawer-main-model")) {
-  $("drawer-main-model").onchange = () => syncMainModelButtons();
+  $("drawer-main-model").onchange = () => {
+    const picked = mainModelsState?.models?.find(m => m.id === $("drawer-main-model").value);
+    populateParallelSelect(
+      $("drawer-main-parallel"),
+      $("drawer-main-parallel-note"),
+      picked,
+      picked?.id === mainModelsState?.active_model ? mainModelsState?.active_parallel : picked?.parallel,
+    );
+    syncMainModelButtons();
+  };
+}
+if ($("drawer-main-parallel")) {
+  $("drawer-main-parallel").onchange = () => syncMainModelButtons();
 }
 if ($("drawer-main-model-switch")) {
-  $("drawer-main-model-switch").onclick = () => switchMainModel($("drawer-main-model")?.value);
+  $("drawer-main-model-switch").onclick = () => switchMainModel($("drawer-main-model")?.value, $("drawer-main-parallel")?.value);
 }
 
 // --- Eval (Main-model benchmark) ---

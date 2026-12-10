@@ -7,7 +7,7 @@
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
-<link rel="stylesheet" href="web/app.css?v=kv-cache-v3">
+<link rel="stylesheet" href="web/app.css?v=parallel-opt-v1">
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
@@ -372,10 +372,16 @@
       <div class="st-card" id="main-model-card" hidden>
         <div class="req-head"><span class="card-title">メインモデル切替</span><span class="muted small" id="main-model-current"></span></div>
         <p class="muted small">使用するメインモデルをライブで切り替えます（VRAM を解放して新モデルを起動し、再起動後も維持します）。</p>
-        <div class="st-field">
-          <label class="st-label" for="main-model-select"><span>メインモデル</span></label>
-          <select class="st-input" id="main-model-select"></select>
-          <span class="muted small" id="main-model-desc"></span>
+        <div class="main-model-controls">
+          <div class="st-field main-model-field">
+            <label class="st-label" for="main-model-select"><span>メインモデル</span></label>
+            <select class="st-input" id="main-model-select"></select>
+            <span class="muted small" id="main-model-desc"></span>
+          </div>
+          <div class="st-field main-model-parallel-field">
+            <label class="st-label" for="main-model-parallel"><span>並列数</span><span class="muted small" id="main-model-parallel-note"></span></label>
+            <select class="st-input" id="main-model-parallel"></select>
+          </div>
         </div>
         <div class="cfg-actions">
           <button class="st-btn st-btn--primary" id="main-model-switch" type="button">モデルを切り替え</button>
@@ -420,8 +426,10 @@
       <label class="st-label" for="drawer-main-model"><span>メインモデル</span> <output id="o-drawer-model"></output></label>
       <div class="drawer-model-row">
         <select class="st-input" id="drawer-main-model"></select>
+        <select class="st-input drawer-parallel-select" id="drawer-main-parallel" aria-label="並列数"></select>
         <button class="st-btn st-btn--primary" id="drawer-main-model-switch" type="button">切替</button>
       </div>
+      <span class="muted small" id="drawer-main-parallel-note"></span>
       <span class="muted small" id="drawer-main-model-msg" role="status" aria-live="polite"></span>
     </div>
     <div class="st-field" id="thinking-field">
@@ -524,6 +532,6 @@
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
-<script src="web/app.js?v=kv-cache-v2"></script>
+<script src="web/app.js?v=parallel-opt-v1"></script>
 </body>
 </html>
