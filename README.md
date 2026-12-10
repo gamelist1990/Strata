@@ -1,133 +1,113 @@
-# Strata-mod — Low-VRAM (8 GB) & USB4 eGPU Optimized Fork
+# Strata-mod — 8 GB VRAM & USB4 eGPU で 35B MoE・256K コンテキストを限界まで回す改造版 Strata
 
-> 本リポジトリは [Niko1221/Strata](https://github.com/Niko1221/Strata) をベースに、**8 GB VRAM / 14 GiB RAM / USB4 eGPU（RTX 2080 SUPER, Turing `sm_75`）** という厳しいハードウェア制約下で **35B MoE モデルと軽量 Dense モデルを実用最高速・高安定で稼働させる** ために独自最適化・機能拡張を行った改造版 Strata です。
+> 本リポジトリは [Niko1221/Strata](https://github.com/Niko1221/Strata) をベースに、**RTX 2080 SUPER (8 GB VRAM, Turing `sm_75`) + USB4 eGPU (PCIe 3.0 x4, 実測 3.2 GB/s) + 14 GiB RAM** というかなりシビアな環境で、**Qwen4-35B-A3B MoE（最大 256K ctx）** と軽量 Dense モデルを実用最高速・安定稼働させるために魔改造したフォークです。
 
 ---
 
-## ターゲット実機環境（`a8` 本番プロファイル）
+## 実機スペック（`a8` 本番環境）
 
 | 項目 | スペック / 制約 |
 |---|---|
 | **CPU** | AMD Ryzen 7 8745HS（8C / 16T, AVX-512） |
-| **RAM** | **14 GiB**（安全ヘッドルーム 4 GiB 維持・`--resident-experts --ram-keep-gib 2`） |
-| **GPU** | NVIDIA GeForce **RTX 2080 SUPER（8 GB VRAM / Turing `sm_75` / CUDA 12.9）** |
-| **接続帯域** | USB4 Gen3x2（ASMedia ASM2464PD, PCIe 3.0 x4, 実測 **3.2 GB/s**） |
-| **ストレージ** | 1 TB NVMe SSD（PLE / N-gram `O_DIRECT` 直接読み出し） |
-| **最大コンテキスト** | **262,144 tokens (256K)**（Qwen4 動的伸縮 KV / Bolt・Nanbeige 64K） |
+| **RAM** | **14 GiB**（安全余白 default **4.0 GiB** 維持・`--resident-experts --ram-keep-gib 2`） |
+| **GPU** | NVIDIA GeForce **RTX 2080 SUPER（8 GB VRAM / Turing `sm_75` / CUDA）** |
+| **バス帯域** | USB4 Gen3x2（ASMedia ASM2464PD, PCIe 3.0 x4, 実測 **3.2 GB/s**） |
+| **ストレージ** | 1 TB NVMe SSD（PLE / N-gram `O_DIRECT` + 会話 KV 8 GB `conv-spill`） |
+| **最大コンテキスト** | **262,144 tokens (256K)**（Qwen4 動的伸縮 KV / Bolt・Nanbeige 64K × 2 並列） |
 
-設定テンプレート: [`configs/a8-rtx2080s-production.json`](configs/a8-rtx2080s-production.json)
-
----
-
-## 本番稼働中の 3 モデルと独自最適化
-
-Web UI のモデル切替（`/api/models/main`・`/api/models/switch`）から 1 クリックで切り替え可能です。
-
-### 1. Qwen4-35B-A3B MoE（`GSQ-RCO IQ2_S` · Strata `0.1.77` / `v0.2.29` ベース）
-8 GB VRAM＋USB4 3.2 GB/s 環境で 35B MoE を限界まで引き出す **「Turing Turbo+」** 最適化を実装しています。
-
-- **`sm_75`（Turing）向けデフォルト最適化テーブル追加**（[`engine/src/core/nv_defaults.cpp`](engine/src/core/nv_defaults.cpp)）
-  - 本家 `nv_defaults.cpp` で定義が空だった `sm_75` に対し、実機検証済みの **24 スイッチ** を追加：
-    - **`STRATA_BF16_TC=1`**：デフォルト OFF だった BF16→FP16 TensorCore 変換を有効化し、FP32 SIMT フォールバックを解消（`hc read` 約 4.16× 高速化）
-    - **`STRATA_SM75_PERF=1`**：Turing 専用 `kIlRows_75` MMVQ / `STRATA_SM75_EXP` カーネル有効化（Decode +9〜16%、2.5K Prefill +14.5%）
-    - **`STRATA_SELECT_SIMT=2`**：32×128 レジスタパイプライン FP32 タイル版 QSA ブロックスコアラー（`qsa select` **1.85〜3× 高速化**）
-    - `STRATA_ADAPT_LAG=2`, `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_SIDE_MIXER=2`, `STRATA_DEQUANT_SIDE=1`, `STRATA_HC_UPMIX=1`, `STRATA_LFUSE=1`, `STRATA_PLE_COMPACT=1`, `STRATA_PLE_COPY_STREAM=1`, `STRATA_Q80_ROWS1=1`, `STRATA_B6_MMVQ_ROWS=1`, `STRATA_EXP_MODE=8`, `STRATA_ATTN_DAILY=1`, `STRATA_GR_UP75=1`, `STRATA_GU_SWIGLU=1`, `STRATA_QSA_ROWS=1`, `STRATA_SMALL_UNR=3`, `STRATA_CPU_IQ_ALL_EXACT1=1`, `STRATA_SPEC_COST=1`, `STRATA_TSUM=1`, `STRATA_GDN_SPLIT=1`, `STRATA_SH_STREAM=1`
-    - ※ `STRATA_QFUSE=1` は `STRATA_GR_UP75=1` を上書きして部分 VRAM 環境の Decode を低下させるため意図的に除外（`#6583`）
-- **KV キャッシュ TensorCore 化＋CUDA VMM 動的伸縮 256K KV＋VRAM→RAM 自動降格（`--kv int8 --kv-grow` + `STRATA_KV_GROW_RESIDENT=1` + `STRATA_KV_GROW_DEMOTE_RAM=1`）**
-  - [`engine/src/program/generate.cpp`](engine/src/program/generate.cpp) / [`engine/include/strata/core/expert_source.hpp`](engine/include/strata/core/expert_source.hpp) を改造し、14 GiB 省 RAM 用の `--resident-experts` 環境でも CUDA VMM による動的伸縮 KV（`--kv-grow`）を有効化。さらに KV 拡張時に VRAM から追い出されたホットなエキスパートを NVMe へ落とさず RAM 補完キャッシュの最も冷たい枠へ自動降格（`STRATA_KV_GROW_DEMOTE_RAM=1`、完全ロスレス・追加 RAM 0）する機構を実装。
-  - **起動時は 16K 分（わずか `0.20 GiB`）のみ物理マップ**し、余剰 VRAM をすべてエキスパートキャッシュへ配分（**256K 上限でも `2,786` スロット常駐**、従来の 64K 固定 `2,592` スロットより **+194 スロット増加**）。
-  - 114K 拡張時、ファイル読込を **62.2% 削減**（`9,066 → 3,427` blobs）し、`STRATA_ROUTE_TAIL_SKIP=7`（`KL=0.0126`）併用で **114K 冷起動 Decode を `48.9 → 65.8 tok/s`（+34.6%）**、**12K 冷起動 Decode を `81.5 tok/s`（12K Prefill `1,836 tok/s` / 114K Prefill `1,922 tok/s`）** へ引き上げ。短文に戻ると 1 秒未満で 16K へ自動縮小してホットなエキスパートを再充填。
-- **NVMe 8 GB 会話 KV 退避（`--conversation-spill-dir` / `--conversation-spill-mib 8192` / `--conversation-cache-min-tokens 2048`）**
-  - OpenCode 等の短文サブリクエスト（タイトル生成・要約など）割り込み時に 68K〜114K の長文セッション KV が消失（再利用 0%）する問題を根本解消（実機テストで割り込み後の次ターン **99.2% KV 復元**を確認）。
-- **Layer-Major Prefill（`R in VRAM`）による USB4 通信の極小化**
-  - `STRATA_PREFILL_LAYER_MAJOR=1` / `STRATA_PREFILL_LM_TOKENS=16384` / `STRATA_PREFILL_LM_R=vram` により、14K〜26.5K Cold Prefill 時の **USB4 PCIe 待ち時間を 2.9〜3.2%（225〜456 ms）** まで圧縮。
-- **DFlash2 省 VRAM 投機デコード（`dflash2-q4-selq4.pack`, 213 MiB）**
-  - 約 0.9 GiB の VRAM を消費する MTP 層の代わりに軽量 DFlash2（`--draft-fallback none`）を採用し、浮いた VRAM をエキスパートキャッシュへ全振り（実運用命中率 **80〜85%+**）。
-- **NVMe `O_DIRECT` N-gram PLE（`--ple-io direct`）**
-  - RAM を一切圧迫せずに 44〜55K rows/s で N-gram テーブルを直接参照。
-- **日本語品質・推論品質強化**
-  - **多言語混入対策 `Q5_0` 融合 Output Head**：簡体字・英語混入 **0%**（推論オーバーヘッド 0 ms、`Q8_0` 比で VRAM 182 MiB 節約）
-  - **日本語＋コード特化エキスパートプロファイル**（`qwen4-ja-code-profile.bin`）
-  - **Two-Stage Thinking Temperature**：思考中 `temperature=0.9` → 最終回答 `temperature=0.6` へ自動切替
-  - **CPU Elastic Vision**（`strata-vision` + `mmproj-F16.gguf`）：VRAM を圧迫せず画像入力対応
-- **公式 `v0.2.29` 厳選バックポート**
-  - `EMPTY-0229`（[`terminal/serve/frontend.py`](terminal/serve/frontend.py)）：思考末尾のコードフェンス直後に `</think>` が来た際の空回答バグを修正
-  - `safe_head_ids`（[`terminal/serve/server.py`](terminal/serve/server.py)）：エージェントの system-only `strata_prefix` 指定時のテンプレート例外を防止
-
-詳細レポート: [`docs/TURING_SM75_OPTIMIZATION.md`](docs/TURING_SM75_OPTIMIZATION.md)
+設定テンプレート（API キーは空欄化済み）: [`configs/a8-rtx2080s-production.json`](configs/a8-rtx2080s-production.json)
 
 ---
 
-### 2. NVIDIA-Nemotron-3.5-Bolt-E4B（Apex V3 `Q4_0` · 64K / 2 並列）
-- **Coda KV 分離**（`L18–41` は常にクリーンな Pass-0 KV を参照）
-- **スロット単位 Thinking-Only + Margin Gate 動的ループ制御**
-- **`GLOOP002` アダプター対応**（`pass_emb` + `L12–17` Pass 別 LoRA、Prefill 時 `lora_p=-1` 固定）
-- 標準 50 問ベンチ **`91/100`**、22K Copilot 長文ツール呼び出し安定（9.1K Cold Prefill **`2,968〜3,389 tok/s`**、9.2K KV ヒット **`97.2%`**）
+## 16K 〜 256K フルスケール実測ベンチマーク（`a8` 実機 · Qwen4-35B-A3B IQ2_S）
+
+本番稼働中のエンドポイント（`http://127.0.0.1:19093/v1/chat/completions`, `--kv int8 --kv-grow`, `STRATA_VERIFY_DEVICE_HITS=1`, `STRATA_PREFILL_LM_R=vram`, `STRATA_PREFILL_LM_TOKENS=16384`, `STRATA_ROUTE_PRIOR=1.2`, `STRATA_ROUTE_TAIL_SKIP=7`, `DFlash2`）で実測した生データです。
+Cold Prefill（初回 `reused=0`）と KV-Cached Prefill（2 ターン目の会話継続時）の両方を掲載しています。
+
+| コンテキスト帯 | 実測トークン数 (Cold / KV後) | Cold Prefill | Cold TTFT | **KVあり実効 Prefill** | **KV 再利用率** | **KVあり TTFT** | Decode (Cold / **KVあり**) | VRAM エキスパート命中率 (PCIe 読込) | KV 使用量 / 常駐枠 (3,364 枠中) | 空き RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **16K** | `15,951` / `16,022` | `1,625.2 tok/s` | `9.14 s` | **`26,356.3 tok/s`** | `99.53%` | **`0.634 s`** | `87.5` / **`116.6 tok/s`** | `95.9%` / **`98.7%`** (`0.0%` PCIe) | `~0.20 GiB` (初期16K) | `3,171 MiB` |
+| **32K** | `31,797` / `31,866` | `1,744.5 tok/s` | `17.57 s` | **`25,578.7 tok/s`** | `99.77%` | **`0.644 s`** | `86.4` / **`98.0 tok/s`** | `98.3%` / **`98.3%`** (`0.0%` PCIe) | `0.35 GiB` / `3,190` 枠 | `2,872 MiB` |
+| **64K** | `63,615` / `63,697` | `1,736.3 tok/s` | `35.94 s` | **`48,464.6 tok/s`** | `99.86%` | **`0.690 s`** | `87.3` / **`99.3 tok/s`** | `98.5%` / **`98.5%`** (`0.0%` PCIe) | `0.66 GiB` / `2,841` 枠 | `2,533 MiB` |
+| **128K** | `127,269` / `127,363` | `1,683.1 tok/s` | `75.00 s` | **`131,058.9 tok/s`** | `99.92%` | **`0.796 s`** | `89.8` / **`93.6 tok/s`** | `96.6%` / **`98.5%`** (`0.0%` PCIe) | `1.29 GiB` / `2,144` 枠 | `3,234 MiB` |
+| **256K** | `246,605` / `246,683` | `1,342.5 tok/s` | `183.02 s` | **`227,462.4 tok/s`** | `99.97%` | **`1.043 s`** | `71.0` / **`90.3 tok/s`** | `94.1%` / **`91.5%`** (`0.0%` PCIe) | `2.58 GiB` / `1,064` 枠 | `3,835 MiB` |
+
+> **メモ**
+> - **246.6K（ほぼ 256K 上限）でも OOM なし・KV あり TTFT 1.04 秒・Decode 90.3 tok/s** を維持しました。
+> - Cold Prefill も 128K まで **1,683〜1,745 tok/s** をキープ。256K では VRAM の KV 拡大に合わせて Super-chunk が `16,384 → 9,216` へ自動縮退し、`chunk-major` 墜落を防ぎながら `1,342.5 tok/s` で走り切ります。
+> - 短文セッション（2.5K 帯）では過去実測で **Decode 最大 `117.7〜131.9 tok/s`**、別実測の 32K 温間リクエストでは **99.7% 再利用・TTFT `0.795s`・`94.2 tok/s`** を記録しています。
+
+### なぜ 200+ tok/s（持続）や常に 2,000+ Cold Prefill に届かないのか？（物理上限について）
+目標は大きく 2,000 Prefill / 200 Decode に置いて突き詰めましたが、ハードウェア側の物理上限も正直に押さえておきます：
+1. **Decode 側（RTX 2080 SUPER GDDR6 帯域 616 GB/s）**:
+   `STRATA_VERIFY_DEVICE_HITS=1` + `STRATA_ROUTE_PRIOR=1.2 (LOCK=2)` + `STRATA_ROUTE_TAIL_SKIP=7` により **VRAM エキスパート命中率 91.5〜98.7%・PCIe 転送ロス 0.0%** まで絞り切りましたが、8 GB Turing は世代的に TensorCore が FP16 止まり（INT4/FP8 TC 非搭載）かつ DFlash2 検証込みのため、35B MoE の持続 Decode 天井は **90〜117 tok/s（瞬間・短文最大 131.9 tok/s）** 付近になります。
+2. **Cold Prefill 側（USB4 3.2 GB/s & SM 演算天井）**:
+   `Layer-Major` + `VRAM-BF16`（`bf16_to_f32_wide` で残差ストリーム半減）と `B2b` CPU シェアにより、初回 Prefill の USB4 `wait copy` を 3% 前後まで削減済みで、現在の **1,740〜1,820 tok/s** が `sm_75` × 8 GB でのほぼ計算＋DMA 上限です。一方、**KV キャッシュあり（実会話ターン）は 25,500〜227,400 実効 tok/s・TTFT 0.6〜1.0 秒** なので体感は爆速です。
 
 ---
 
-### 3. Nanbeige4.3-3B（`Q6_K` · Strata Native CUDA + DFlash2 + Vision）
-- `llama.cpp` 依存を廃止し、**Strata C++ / CUDA ネイティブ実装**へ完全移行（[`engine/include/strata/dense/nanbeige_executor.hpp`](engine/include/strata/dense/nanbeige_executor.hpp) / [`engine/src/kernels/cuda/nanbeige_cuda_ops.cu`](engine/src/kernels/cuda/nanbeige_cuda_ops.cu)）
-- **`NBKV0001` 3 階層 KV キャッシュ**（8.6K コンテキストで **`97.7%`** ヒット）
-- **長文 Prefill 最適化**（`alpha==1` WMMA rescale skip + `exp2f`）
-- **DFlash2 投機デコード**＋**Vision 対応**＋**Two-Stage Thinking Temperature（`0.9 → 0.6`）**（ツール呼び出し時 **`111.3 tok/s`**）
+## 主な独自チューニング & 新機能
+
+### 1. キュー待ち軽減スケジューラ `SmartRequestQueue`（[`terminal/serve/server.py`](terminal/serve/server.py)）
+エージェント利用や並列ベンチ中に発生する「先行リクエスト完了待ちでの無駄なキュー詰まり」と「クライアント切断後の空回し」を抑えるスケジューラを導入しています。
+- **KV プレフィックス親和性（`STRATA_QUEUE_AFFINITY_MIN=2048`）**: 直近 4 件の会話の 256-token ブロックハッシュを保持し、同じ会話の続き（`>= 2048 tok` 一致）を未関連の長文より優先して **KV 再利用（99%+）** を維持します。短い割り込みリクエストが挟まっても親和性履歴が消えません。
+- **短文ファストレーン（`STRATA_QUEUE_SHORT_TOKENS=2048`）**: 要約・タイトル生成・簡単な確認などの短文を優先処理し、全体の体感待ち時間を短縮します。
+- **飢餓防止（Starvation Guard, `STRATA_QUEUE_MAX_WAIT_S=20.0`）**: 待機時間が 20 秒を超えたリクエストは最優先ティアへ昇格させ、長文が永久に後回しになるのを防ぎます。
+- **高速キャンセル刈り取り（`< 0.5s`）**: クライアントが切断した待機リクエストを即座に破棄し、推論ターン（`self.fifo`）を無駄に消費しません（`STRATA_SMART_QUEUE=0` で従来の純粋 FIFO に戻せます）。
+- **`/metrics` テレメトリ**: `queue_scheduler` オブジェクトで `waiting`, `affinity_hits`, `fast_lane_hits`, `starvation_promotions`, `pruned_cancelled`, `avg_wait_ms` 等をリアルタイム確認できます。
+
+### 2. Prefill / Decode 高速化パイプライン（[`engine/src/prefill/prefill.cpp`](engine/src/prefill/prefill.cpp) · [`engine/src/core/verify.cpp`](engine/src/core/verify.cpp)）
+- **Layer-Major `VRAM-BF16` + `B2b` Layer-Major CPU シェア**:
+  - `bf16_to_f32_wide`（[`engine/src/prefill/kernels.cu`](engine/src/prefill/kernels.cu)）により、Layer-Major 時の残差バッファ `R` を BF16 で VRAM 保持して必要メモリを半減。
+  - **設定の重要ポイント**: `STRATA_PREFILL_LM_R=auto` かつ `STRATA_PREFILL_LM_TOKENS=32768` にすると、`589 MiB` しか空きがない VRAM に 32K 分の `R` が入らず `pinned RAM` 経路へ落ちて `993 tok/s` まで半減することが A/B テストで判明。**`STRATA_PREFILL_LM_R=vram` + `STRATA_PREFILL_LM_TOKENS=16384`** に固定することで `1,745〜1,815 tok/s` を維持し、256K 時も `9,216` へ柔軟ステップダウンして高速 Prefill を保てます。
+- **On-Device VRAM Hit Plan（`STRATA_VERIFY_DEVICE_HITS=1`）＋ キャッシュ親和ルーティング（`STRATA_ROUTE_PRIOR=1.2`, `LOCK=2`, `TAIL_SKIP=7`）**:
+  - Top-2 エキスパートは一切バイアス無しで精度を守り（`LOCK=2`）、3〜8 番手に常駐バイアスを掛けつつオンデバイスでヒット計画を組むことで、**PCIe 転送待ち 0.0%・VRAM 命中率 94〜98.7%** を達成（64K Decode `77.3 → 87.3〜99.3 tok/s`）。
+- **Turing (`sm_75`) 向け 24 スイッチ + `nv_defaults.cpp` 補強**:
+  - `STRATA_BF16_TC=1`（`hc read` 約 4.16× 高速化）、`STRATA_SM75_PERF=1`、`STRATA_SELECT_SIMT=2`、`--kv int8` などを常時適用。
+
+### 3. 256K 動的伸縮 KV ＋ VRAM→RAM 自動降格 ＋ 8 GB SSD 退避（[`engine/src/program/generate.cpp`](engine/src/program/generate.cpp)）
+- **`STRATA_KV_GROW_RESIDENT=1` + `STRATA_KV_GROW_DEMOTE_RAM=1` + `STRATA_KV_GROW_HOLD=1`**:
+  - 初期 KV は 16K（`0.20 GiB`）だけ確保して残りをエキスパートキャッシュに回し、会話が 64K / 128K / 256K へ伸びるにつれ追い出されるホットなエキスパートを NVMe へ落とさず RAM 補完キャッシュの冷たい枠へロスレス自動降格（`file reads -62.2%`）。
+- **8 GB NVMe `conv-spill` ＋ `spill_direct` 修正**:
+  - `--conversation-cache-mib 2048` を超える巨大スナップショットでも `skip parking` せず直接 NVMe SSD へ退避するよう修正し、短文サブリクエスト割り込み後も長文 KV を復元できます。
+
+### 4. 対応モデル & Web UI / エージェント支援機能
+- **マルチモデル即時切替（`/api/models/main`・`/api/models/switch`）**:
+  1. **Qwen4-35B-A3B MoE**（本 README の主役、`GSQ-RCO IQ2_S` + `Q5_0` 日本語頭 + DFlash2 + Vision + Two-Stage ThinkTemp `0.9→0.6`）
+  2. **NVIDIA-Nemotron-3.5-Bolt-E4B**（`Apex V3 Q4_0`, 64K × 2 並列, Coda KV 分離, Thinking-Only + `GLOOP002`, 標準ベンチ 91/100）
+  3. **Nanbeige4.3-3B**（`Q6_K`, C++/CUDA 完全ネイティブ実装 `nanbeige_executor.hpp`, 3 階層 KV `NBKV0001`, DFlash2 + Vision）
+- **Monitor & Benchmark UI 刷新**（[`terminal/serve/web/`](terminal/serve/web/)・[`terminal/serve/eval_suite.py`](terminal/serve/eval_suite.py)）:
+  - 累計 KV キャッシュヒット率・SSD 退避状況の可視化、ベンチマークのカテゴリ個別選択・`unlimited` モード対応・`node --check` 検証修正。
+- **IDE / Agent API 互換性**: OpenCode / VS Code Copilot / Claude 系クライアント向けに `adaptiveThinking` や編集ツール互換拡張を反映。
 
 ---
 
-## 実測ベンチマーク（`a8` · RTX 2080 SUPER 8 GB / USB4）
+## 14 GiB 省 RAM 環境での安全運用ルール（必読）
 
-### Qwen4-35B-A3B MoE 最適化推移
-
-| 指標 | 初期（Chunk-Major, `q4_0`） | Layer-Major（`q4_0`） | **現行 Turing Turbo+（`int8` + `SM75_PERF` + `SELECT_SIMT=2`）** |
-|---|---:|---:|---:|
-| **2.5K Cold Prefill** | `~486 tok/s` | `~686 tok/s` | **`817.8 tok/s`** |
-| **14K Cold Prefill** | `~645 tok/s` | `1,018 tok/s` | **`1,769 tok/s` (HTTP) / `1,821.3 tok/s` (native)** |
-| **26.5K Cold Prefill** | — | — | **`1,819.9 tok/s`**（26,511 tok / 14.57s） |
-| **14.5K Turn-2 KV ヒット (HTTP)** | — | `99.4%` | **`99.7%`**（TTFT `0.44s`, 実効 **`32,820.6 tok/s`**） |
-| **Code Decode（DFlash2）** | `~70 tok/s` | `83〜86 tok/s` | **`92.9〜95.2 tok/s` (14K)** / **最大 `131.9 tok/s`** |
-| **USB4 PCIe 待ち時間割合** | `~45%+` | `~4.0%` | **`2.9%`（225 ms @ 14.7K） / `3.2%`（456 ms @ 26.5K）** |
-| **空きシステム RAM（14 GiB 中）** | — | `3.9 GiB` | **`3.9〜4.0 GiB`（安定稼働）** |
-
-### 14,710 トークン Cold Prefill GPU タイムライン内訳（`7,731 ms` = `1,903 tok/s`）
-
-| フェーズ | 時間 | 割合 |
-|---|---:|---:|
-| MoE 演算（`gemm gate/up`, `gemm down`, `dequant`） | `2,247 ms` | 29.0% |
-| Dense GEMM（`hc read`, `gdn`, `router+shared`, `gdn out`, `qsa proj`） | `2,975 ms` | 38.5% |
-| QSA Attention & Select（`qsa attn`, `qsa select`） | `1,249 ms` | 16.1% |
-| スキャン・合成（`gdn recurrence`, `combine`, `conv`, `ple`, `embed`） | `1,031 ms` | 13.4% |
-| **USB4 PCIe 転送待ち（`wait copy`）** | **`225 ms`** | **2.9%** |
-
-> USB4 通信待ちは 2.9% まで隠蔽済みであり、残る 97.1% は RTX 2080 SUPER 本体の FP16→FP32 累算 Tensor Core（44.6 TFLOPS）および GDDR6 メモリ帯域の物理上限に張り付いています。
+1. **`STRATA_RESIDENT_HEADROOM_GIB` は 4.0 GiB 未満に下げない（未設定 = 既定 4.0 GiB を推奨）**
+   - 今回 `STRATA_RESIDENT_HEADROOM_GIB="3.5"` が原因で 14 GiB 環境に `3.8〜4.1 GiB` のスワップが発生し、`Prefill 142 tok/s` まで失速する問題を確認・解消しました。`4.0 GiB` に戻すことで `free -m` の `available` が `3.2〜3.9 GiB` 台で安定します。
+2. **必須メモリ保護フラグ**: `--resident-experts --ram-keep-gib 2` と `--vram-reserve-mib 512` を外さないでください。
+3. **サブプロセス `stderr` の扱い**: 自作スクリプトで `strata` を直接起動する場合、`stderr` は必ずファイルへリダイレクトしてください（`PIPE` 未排出による 64 KB ブロックデッドロック防止）。
+4. **オリジナル資産の保護**: 既存の `.bak-*`、元 `.gguf`、純正バイナリ（`strata-q4-lite-0.1.77/strata` 等）は上書きしないでください。
 
 ---
 
-## 独自 Web UI / モニタリング拡張
+## 参考：MES-KV v27 との技術比較（なぜ Qwen4 にそのまま移植しないのか）
 
-- **メインモデル GUI 切替**（[`terminal/serve/server_parts/http_api.py`](terminal/serve/server_parts/http_api.py) / [`terminal/serve/web/app.js`](terminal/serve/web/app.js)）
-  - 設定画面から Bolt / Nanbeige4.3-3B / Qwen4-35B-A3B を 1 クリック切替。
-- **MoE 専用「エキスパート命中率」モニターカード**（[`terminal/serve/web/app.js`](terminal/serve/web/app.js) / [`terminal/serve/server.py`](terminal/serve/server.py)）
-  - MoE モデル稼働時のみ自動表示（Dense モデル時は自動非表示）。
-  - 直近リクエスト命中率・起動以降の加重平均命中率・PCIe フォールバック率・最小/最大・VRAM 常駐スロット比率（`2,592 / 10,240`）・推移スパークラインを表示。
-  - `/metrics` の `totals` に累計 `expert_hits` / `expert_lookups` / `expert_offloaded` を追加。
-- **KV キャッシュモニター（総平均表示＋SSD 退避状態）＆キャッシュ書込 API**
-  - モニター `KV cache` カードの見出しを**起動以降の加重総平均**に統一し、サブ行に直近 1 リクエストの命中率・読込/書込トークン数・RAM/SSD 退避状況を表示。
-  - `/v1/chat/completions` と `/v1/responses` の `usage` に `cache_write_tokens` / `cache_creation_tokens` / `cache_creation_input_tokens` / `cache_read_input_tokens` を追加。
-- **高機能ベンチマーク UI & 実行中ライブステータス**
-  - カテゴリ選択（数学・専門知識・エージェント・長文・コード）、思考レベル選択（`default / low / medium / high / none`）、最大出力トークン数指定、**制限なし（無制限モード）** に対応。
-  - 実行中はリアルタイムの生成速度（`/metrics`）・平均速度・経過時間・GPU 負荷・エキスパート命中率・直近問題の正誤ログをライブ表示。
+`Mutable Episodic-Semantic KV-Merge (MES-KV v27)` は、**ゼロから学習する軽量 Transformer 向けの $O(1)$ 有界メモリ Attention アーキテクチャ**であり、既存の事前学習済み巨大モデルにそのまま無学習で差し込む仕組みとはアプローチが異なります：
+
+- **MES-KV v27 の構造**:
+  - **二層記憶（`SWA=64` + `bank_cap=256`）**: 直近 64 トークンは生のまま、それ以前は 256 枠のバンクへ「残すべきエピソード記憶（Episodic）」と「統合して要約する意味記憶（Semantic）」に分けて圧縮・マージし、シーケンス長が伸びてもメモリを $O(1)$ に固定します。
+  - **Norm-Preserving Trig Key-Shift & NorMuon**: 記憶を合体・時間経過させてもベクトルのノルムや経過順序が潰れないよう三角関数ベースの回転位相シフトとノルム保存制約を掛け（`Grad-Check: dk=1.0000 · dshift=1.0000`）、直交化オプティマイザ `NorMuon` と自作 BF16 CUDA カーネル（Zero-dependency Rust）で end-to-end 学習することで、学習時 512 → 推論時 2,048（Passkey 4×）で **90.62%** を維持します。
+- **本リポジトリ（Qwen4-35B-A3B + Strata）でどう解決しているか**:
+  - 凍結された事前学習済み重み（Qwen4 の **30 層 GDN [$O(1)$ 線形状態] ＋ 10 層スパース QSA**）に対して学習前提の `Trig Key-Shift` マージを後付けするとアテンション分布が崩れてしまうため、本エンジンでは **精度無劣化の `--kv int8` + `--kv-grow` 256K 動的伸縮 + `DEMOTE_RAM` + 8 GB NVMe `conv-spill`** を採用しています。
+  - その結果、8 GB VRAM 上でも **246.6K トークンまで圧縮劣化なしで保持し、KV 再利用率 99.97%・TTFT 1.04 秒** を実運用で達成しています。
 
 ---
 
-## 省 RAM（14 GiB）環境での安全運用ルール
-
-- **必須フラグ**：`--resident-experts --ram-keep-gib 2` を必ず指定し、`STRATA_RESIDENT_HEADROOM_GIB` はデフォルト（4 GiB）未満に下げないこと（下げると CUDA ページロックによりスワップスラッシング／ハングの原因になります）。
-- **ログ出力**：`strata` サブプロセスの `stderr` は必ずファイルへリダイレクトすること（未排出の `PIPE` による 64 KB デッドロック防止）。
-
----
-
-## 本家 Strata・ライセンス
+## 本家 Strata・ドキュメント・ライセンス
 
 - Upstream: [Niko1221/Strata](https://github.com/Niko1221/Strata)
+- 最適化レポート詳細: [`docs/TURING_SM75_OPTIMIZATION.md`](docs/TURING_SM75_OPTIMIZATION.md)
+- 本家ドキュメント一覧: [`docs/`](docs/)
 - License: [MIT License](LICENSE)
-- 本家ドキュメント一覧は [`docs/`](docs/) を参照してください。

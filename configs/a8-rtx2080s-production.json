@@ -152,13 +152,13 @@
       ],
       "env": {
         "STRATA_ARENA_RAM_WAIT_S": "0",
-        "STRATA_PREFILL_RING": "64",
+        "STRATA_PREFILL_RING": "128",
         "STRATA_PF_FUSED_SM75": "1",
         "STRATA_PF_FUSED": "1",
         "STRATA_PREFILL_LAYER_MAJOR": "1",
         "STRATA_PREFILL_LM_TOKENS": "16384",
         "STRATA_PREFILL_LM_R": "vram",
-        "STRATA_PREFILL_LM_MARGIN_MIB": "48",
+        "STRATA_PREFILL_LM_MARGIN_MIB": "16",
         "STRATA_BF16_TC": "1",
         "STRATA_ADAPT_LAG": "2",
         "STRATA_ADAPT_OVERLAP": "0",
@@ -199,7 +199,13 @@
         "STRATA_ROUTE_PRIOR": "1.2",
         "STRATA_ROUTE_PRIOR_LOCK": "2",
         "STRATA_ENGINE_NICE": "0",
-        "STRATA_KV_GROW_HOLD": "1"
+        "STRATA_KV_GROW_HOLD": "1",
+        "STRATA_PREFILL_CPU_SHARE": "auto",
+        "STRATA_PREFILL_CPU_SHARE_MAX": "3072",
+        "STRATA_PREFILL_CPU_SHARE_NT": "32",
+        "STRATA_MMQ_TIER_SORT": "1",
+        "STRATA_KV_PREFETCH": "1",
+        "STRATA_VERIFY_DEVICE_HITS": "1"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",

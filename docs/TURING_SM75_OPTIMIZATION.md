@@ -68,3 +68,45 @@ Stock `generate.cpp` disabled `--kv-grow` whenever `--resident-experts` (`o.resi
 | `D3` 128K `--kv-resident 8192` + `TAIL_SKIP=7` + `PRIOR=0.6` | 128K | `1,713` | `62.2` | `1,394` | `80.3` | `89.1%` | `2.50 ms` | `2,416` | `2,974 MiB` |
 
 > `STRATA_ROUTE_PRIOR` は長期エージェントセッションでのリピート誘発（`#4402`）が報告されているため本番では OFF とし、256K 全文脈・1,922 tok/s Prefill・12K 81.5 tok/s・114K 冷起動 65.8 tok/s（温間実セッションでは ~90〜105+ tok/s）を両立する **`E1`** を採用。あわせて `--conversation-spill-dir` / `--conversation-spill-mib 8192` / `--conversation-spill-persist` / `--conversation-cache-min-tokens 2048` により、短文サブリクエスト割り込み後の長文 KV 復元（実測 99.2%）を保証した。
+
+---
+
+## 2026-12 追加最適化：スワップ失速解消・`DEVICE_HITS=1`・`SmartRequestQueue`・256K スケーリング実測
+
+### 1. Prefill 142 tok/s 急落の真因特定と A/B スイープ
+
+実機ログ解析および 32K/64K A/B スイープにより、長文エージェント利用時の Prefill 低下と高負荷原因を特定・解消した。
+
+1. **14 GiB RAM スワップスラッシング（真因 1）**:
+   `STRATA_RESIDENT_HEADROOM_GIB="3.5"` が 14 GiB ホスト上に `6.65〜6.86 GiB` のエキスパートをピン留めしたため、2 GiB 会話キャッシュや OS 領域を圧迫して `4.0 GiB` の Linux スワップが発生（`available RAM 1,229 MiB` まで枯渇）。これを撤去して既定 `4.0 GiB` 安全余白に戻した結果、RAM 常駐は `5.83 GiB` へ適正化され、`available RAM` は **`3.5〜3.9 GiB`** に回復。
+2. **`STRATA_PREFILL_LM_R=auto` vs `vram` と `LM_TOKENS` の落とし穴（真因 2）**:
+   `lm_prepare()` は `auto` モード時、`fit(true) == STRATA_PREFILL_LM_TOKENS` の場合のみ `VRAM-BF16` を選択する。`--vram-reserve-mib 512` 下の空き VRAM `~589〜759 MiB` では 32K 分の `R_bf16` が収まらず、`LM_TOKENS=32768` + `LM_R=auto` は **`pinned RAM` 経路へ落ちて `992.7〜1,028.3 tok/s` まで半減**した。**`LM_R=vram` + `LM_TOKENS=16384`** とすることで `1,812.8 tok/s`（`VRAM-BF16`, `R_host` ピン RAM 消費ゼロ）を維持し、256K 時でも自動的に `9,216` トークン刻みで `VRAM-BF16` を継続できる。
+3. **`STRATA_VERIFY_DEVICE_HITS=1` の効果**:
+   オンデバイスで部分 VRAM ヒット計画を組む `STRATA_VERIFY_DEVICE_HITS=1` に加え、`STRATA_ROUTE_PRIOR=1.2`（`LOCK=2`）・`STRATA_ROUTE_TAIL_SKIP=7` を組み合わせることで、PCIe 転送ミス **0.0%**・64K Decode **`77.3 → 83.9 tok/s`**（T2 32K **`107.4 tok/s`**）へ改善。
+
+| 検証アーム (`32K Cold` / `32K T2` / `64K`) | R1 32K Prefill | R1 Decode | R2 Eff Prefill | R2 Decode | 64K Eff Prefill | 64K Decode | 空き RAM (最小) | スワップ使用 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A0_current` (`LM_R=vram`, `HR=3.5`) | `1,795.5` | `86.9` | `3,533.7` | `100.3` | `2,371.2` | `77.3` | `1,531 MiB` | `1,775 MiB` |
+| `A1_auto_hr4` (`LM_R=auto`, `32768`) | `992.7` | `83.7` | `1,023.9` | `107.9` | — | — | `2,015 MiB` | `1,247 MiB` |
+| `A1b_vram_hr4` (`LM_R=vram`, `HR=4.0`) | `1,815.2` | `86.8` | `3,565.7` | `91.7` | — | — | `2,493 MiB` | `700 MiB` |
+| `A1c_auto_hr5` (`LM_R=auto`, `HR=5.0`) | `1,013.3` | `98.1` | `1,028.3` | `92.4` | — | — | `2,842 MiB` | `697 MiB` |
+| `A2_devplan` (`+DEVICE_PLAN=1`) | `1,813.7` | `74.9` | `3,566.0` | `102.7` | — | — | `2,590 MiB` | `698 MiB` |
+| **`A3_devhits` (`+DEVICE_HITS=1`, 採用ベース)** | **`1,812.8`** | **`93.1`** | **`3,554.3`** | **`107.4`** | **`2,369.6`** | **`83.9`** | **`2,409 MiB`** | `698 MiB` |
+| `A4a/b` (`dc=0.25, rp=1.5, ts=7/6`) | `1,813.7〜1,814.1` | `85.0〜98.6` | `3,560.2〜3,565.3` | `102.6〜105.2` | — | — | `2,520 MiB` | `699 MiB` |
+
+> 本番 6 問ライブ品質ゲート（`POST /api/eval/run`：`math_01`, `math_02`, `agent_04`, `code_01`, `code_03`, `code_08`）では **`10/12`**（`math_01=2`, `math_02=2`, `agent_04=2`, `code_03=2`, `code_08=2`, リピート崩壊ゼロ）を確認。
+
+### 2. 本番 HTTP エンドポイント `16K〜256K` 実測テーブル
+
+| コンテキスト帯 | 実測トークン (Cold / KV後) | Cold Prefill | Cold TTFT | KVあり実効 Prefill | KV 再利用率 | KVあり TTFT | Decode (Cold / KVあり) | VRAM 命中率 (PCIe) | KV 使用 / 常駐枠 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **16K** | `15,951` / `16,022` | `1,625.2 tok/s` | `9.14 s` | `26,356.3 tok/s` | `99.53%` | `0.634 s` | `87.5` / `116.6 tok/s` | `95.9%` / `98.7%` (`0.0%`) | `~0.20 GiB` |
+| **32K** | `31,797` / `31,866` | `1,744.5 tok/s` | `17.57 s` | `25,578.7 tok/s` | `99.77%` | `0.644 s` | `86.4` / `98.0 tok/s` | `98.3%` / `98.3%` (`0.0%`) | `0.35 GiB` / `3,190` 枠 |
+| **64K** | `63,615` / `63,697` | `1,736.3 tok/s` | `35.94 s` | `48,464.6 tok/s` | `99.86%` | `0.690 s` | `87.3` / `99.3 tok/s` | `98.5%` / `98.5%` (`0.0%`) | `0.66 GiB` / `2,841` 枠 |
+| **128K** | `127,269` / `127,363` | `1,683.1 tok/s` | `75.00 s` | `131,058.9 tok/s` | `99.92%` | `0.796 s` | `89.8` / `93.6 tok/s` | `96.6%` / `98.5%` (`0.0%`) | `1.29 GiB` / `2,144` 枠 |
+| **256K** | `246,605` / `246,683` | `1,342.5 tok/s` | `183.02 s` | `227,462.4 tok/s` | `99.97%` | `1.043 s` | `71.0` / `90.3 tok/s` | `94.1%` / `91.5%` (`0.0%`) | `2.58 GiB` / `1,064` 枠 |
+
+### 3. キュー待ち軽減 `SmartRequestQueue`（`terminal/serve/server.py`）
+
+- 優先順位ティア：`Tier 0` 飢餓昇格（`STRATA_QUEUE_MAX_WAIT_S=20.0`） ＞ `Tier 1` KV プレフィックス親和（直近 4 会話の 256-tok ブロック一致、`STRATA_QUEUE_AFFINITY_MIN=2048`） ＞ `Tier 2` 短文ファストレーン（`STRATA_QUEUE_SHORT_TOKENS=2048`） ＞ `Tier 3` FIFO。
+- 切断／タイムアウトした待機エントリは `< 0.5s` で自動刈り取りし、`self.fifo` の直列保証を崩さずに `/metrics.queue_scheduler` へ集計する。ユニットテスト `serve.test_smart_queue` + `serve.test_queue_keepalive`（10/10）パス確認済み。

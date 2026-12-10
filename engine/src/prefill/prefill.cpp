@@ -1752,8 +1752,11 @@ struct Prefill::Impl {
     struct LmBufs {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
+        bool r_bf16 = false;                 // B3: residual rows stored in VRAM as BF16 (16 KB/tok vs 32 KB/tok)
+        bool mixed_super = true;             // B3: false when all layers are FP16 (only mixed_h needed per super-chunk)
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;
+        uint16_t* R_bf16 = nullptr;          // B3: BF16 residual rows in VRAM
         uint16_t* mixed_h = nullptr;         // the FFN half's FP16 rows (the FP16 path's inputs, port 2026-10-24)
         uint8_t* xa = nullptr;               // the FFN half's int8 rows per token (fused::quantize_act_native), when a layer's groups run fused
         int32_t *ids = nullptr, *tab = nullptr;
@@ -1764,6 +1767,9 @@ struct Prefill::Impl {
         size_t tab_host_n = 0;
         int32_t* idsw_host = nullptr;
         size_t idsw_host_n = 0;
+        uint16_t* mixed_h_host = nullptr;    // B2b: pinned host copy of lb.mixed_h for layer-major CPU share
+        size_t mixed_h_host_n = 0;
+        double lm_cpu_share = 0.65;          // B2b: auto-balanced layer-major CPU share fraction
         int64_t free_mib = 0;                // VRAM free when the buffers were sized (the log line)
         // host mode: the residual rows of two sub-chunks on the device in turn (the chunk's R and R2), so the copy
         // stream uploads the next one and downloads the last one while the compute stream works on this one
@@ -1895,6 +1901,7 @@ void Prefill::release() {
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
     if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
+    if (impl_->lm.mixed_h_host) cudaFreeHost(impl_->lm.mixed_h_host);
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t e : {impl_->lm.ev_in[b], impl_->lm.ev_done[b], impl_->lm.ev_out[b]})
             if (e) cudaEventDestroy(e);
@@ -8546,6 +8553,9 @@ void Prefill::lm_release() {
     m.lm.dev = nullptr;
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
     m.lm.mixed_h = nullptr;
+    m.lm.R_bf16 = nullptr;
+    m.lm.r_bf16 = false;
+    m.lm.mixed_super = true;
     m.lm.xa = nullptr;
     m.lm.ids = m.lm.tab = nullptr;
     m.lm.S = 0;
@@ -8579,7 +8589,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         why = "a layer split whose PLE layer is not in the first stage";
         return 0;
     }
-    if (embd_rows != nullptr) { why = "an image prompt"; return 0; }
+    if (embd_rows != nullptr && split) { why = "an image prompt on a layer split"; return 0; }
     // features of run_impl this walk does not carry: KVA's approximate late layers (a prompt that wants them takes the chunk-major path, which has it).
     // The DFlash2 drafter's prompt taps it carries for one stage and one prompt (DF-08: lm_run taps a layer's completed output when the next layer starts)
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
@@ -8633,9 +8643,20 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // the MoE scratch caps a group's rows (STRATA_PF_GROUP_SCRATCH: GU/H/Hq hold group_cap rows, not T*K)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
-    for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+    bool need_mixed = false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const bool fl = lm_fused_layer(l, m.group_cap > 0);
+        if (fl) fz = true;
+        if (fl || mp.layer[(size_t) l]) need_mixed = true;
+    }
+    static const bool r_bf16_env = [] {
+        const char* v = std::getenv("STRATA_PREFILL_LM_R_BF16");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool use_r_bf16 = r_bf16_env && !split && (D % 8 == 0);
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+        const uint64_t per = (uint64_t) ((need_mixed ? 2 * N : N) + HC + 2 * K) * 4 + (uint64_t) N * 2 +
+                             (r_dev ? (uint64_t) D * (use_r_bf16 ? 2 : 4) : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
     };
@@ -8702,13 +8723,16 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
     auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
-    lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
+    lb.mixed_super = need_mixed;
+    lb.mixed = need_mixed ? (float*) carve_b((size_t) s_use * N * 4) : nullptr;
     lb.acc = (float*) carve_b((size_t) s_use * N * 4);
     lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
     lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
     lb.ids = (int32_t*) carve_b((size_t) s_use * K * 4);
     lb.w = (float*) carve_b((size_t) s_use * K * 4);
-    lb.R = r_dev ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
+    lb.r_bf16 = r_dev && use_r_bf16;
+    lb.R = (r_dev && !use_r_bf16) ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
+    lb.R_bf16 = (r_dev && use_r_bf16) ? (uint16_t*) carve_b((size_t) s_use * D * 2) : nullptr;
     lb.tab = (int32_t*) carve_b(tab * 4);
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
@@ -8963,6 +8987,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ~Restore() { m.R = R; m.mixed = mixed; m.inj = inj; m.mixed_h = mixed_h; }
     } restore{m, m.R, m.mixed, m.inj, m.mixed_h};
     float* const R_chunk = m.R;
+    float* const mixed_chunk = m.mixed;
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     double ms_attn = 0, ms_experts = 0, ms_host_tables = 0, ms_wait_a = 0;
     // the layer-major walk counts the MODEL's experts (g.n_expert, 256 in a GSQ-RCO Coder pack), not the compiled shape's NE: a phantom expert 256.. asked the stager for a blob the pack does not have (#5104, #6018)
@@ -9002,12 +9027,81 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
 
     // ---- one layer's experts over the super-chunk's Sn tokens
+    auto f16_to_f32_cpu = [](uint16_t h) -> float {
+        const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+        const uint32_t exp = (h >> 10) & 0x1fu;
+        const uint32_t mant = h & 0x03ffu;
+        uint32_t bits;
+        if (exp == 0) {
+            if (mant == 0) bits = sign;
+            else {
+                uint32_t e = 127 - 14;
+                uint32_t m_ = mant;
+                while ((m_ & 0x0400u) == 0) { m_ <<= 1; --e; }
+                bits = sign | (e << 23) | ((m_ & 0x03ffu) << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7f800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    static const double lm_cpu_env = [] {
+        const char* e = std::getenv("STRATA_PREFILL_LM_CPU_SHARE");
+        if (e == nullptr || std::strcmp(e, "auto") == 0) return -1.0;
+        return std::clamp(std::atof(e), 0.0, 0.90);
+    }();
+    static const int64_t lm_cpu_max = [] {
+        const char* e = std::getenv("STRATA_PREFILL_LM_CPU_MAX");
+        return e ? (int64_t) std::atoll(e) : std::max<int64_t>(cpu_share_max(), 4096);
+    }();
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
         const int64_t rows = Sn * K;
         int32_t* idsw = lb.idsw_host;
         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
         cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+        const bool lm_cpu_elig = cpu_pool_ != nullptr && cpu_share_on() && lm_cpu_env != 0.0 &&
+                                 m.src != nullptr && lay.native && !g_share_blocked.load(std::memory_order_relaxed) &&
+                                 Sn <= lm_cpu_max && lb.mixed_h != nullptr;
+        bool lm_mh_async = false;
+        if (lm_cpu_elig) {
+            const size_t want_mh = (size_t) Sn * (size_t) N;
+            if (lb.mixed_h_host_n < want_mh) {
+                if (lb.mixed_h_host) cudaFreeHost(lb.mixed_h_host);
+                lb.mixed_h_host = nullptr;
+                lb.mixed_h_host_n = 0;
+                if (cudaHostAlloc((void**) &lb.mixed_h_host, want_mh * 2, cudaHostAllocDefault) == cudaSuccess) {
+                    lb.mixed_h_host_n = want_mh;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (!m.cpu_x_stream) {
+                if (cudaStreamCreateWithFlags(&m.cpu_x_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&m.cpu_x_ready, cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&m.cpu_x_done, cudaEventDisableTiming) != cudaSuccess) {
+                    if (m.cpu_x_stream) { (void) cudaStreamDestroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
+                    if (m.cpu_x_ready) { (void) cudaEventDestroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
+                    if (m.cpu_x_done) { (void) cudaEventDestroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
+                    (void) cudaGetLastError();
+                }
+            }
+            if (lb.mixed_h_host != nullptr) {
+                if (m.cpu_x_stream != nullptr && m.cpu_x_ready != nullptr && m.cpu_x_done != nullptr) {
+                    cudaEventRecord(m.cpu_x_ready, cs);
+                    cudaStreamWaitEvent(m.cpu_x_stream, m.cpu_x_ready, 0);
+                    cudaMemcpyAsync(lb.mixed_h_host, lb.mixed_h, want_mh * 2, cudaMemcpyDeviceToHost, m.cpu_x_stream);
+                    cudaEventRecord(m.cpu_x_done, m.cpu_x_stream);
+                    lm_mh_async = true;
+                } else {
+                    cudaMemcpyAsync(lb.mixed_h_host, lb.mixed_h, want_mh * 2, cudaMemcpyDeviceToHost, cs);
+                }
+            }
+        }
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
         if (cudaStreamSynchronize(cs) != cudaSuccess) {
             err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
@@ -9036,11 +9130,47 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         // ---- the routed experts in id order (or GPUOS readiness-tier + row-count order when STRATA_MMQ_TIER_SORT=1 /
         // STRATA_MMQ_RESIDENT_SORT_NE=1): resident ones from the cache, the others staged once (run_impl's walk)
         // (started before the tables are built: the stager's threads read while the host builds them)
+        auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
+        // B2b: Layer-major CPU share on FP16 path (13.6 GB/s CPU pool vs 3.2 GB/s PCIe!)
+        std::vector<char> lm_on_cpu;
+        std::vector<const uint8_t*> lm_cpu_blob;
+        std::vector<int32_t> cpu_uniq;
+        int64_t lm_rows_cpu = 0, lm_nstream = 0;
+        const bool lm_cpu_try = fp16_l && lm_cpu_elig && lb.mixed_h_host != nullptr;
+        if (lm_cpu_try) {
+            std::vector<std::pair<int32_t, int32_t>> cand;
+            for (int32_t e = 0; e < NEr; ++e) {
+                const int32_t c = cnt[(size_t) e];
+                if (c == 0 || resident(e)) continue;
+                ++lm_nstream;
+                const int32_t lm_nt = std::max<int32_t>(cpu_share_nt(), 64);
+                if (c <= lm_nt && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                    cand.emplace_back(c, e);
+            }
+            std::sort(cand.begin(), cand.end());   // smallest-M first: max PCIe saved per CPU FLOP
+            const double share = lm_cpu_env >= 0.0 ? lm_cpu_env : lb.lm_cpu_share;
+            const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) lm_nstream));
+            const int64_t lm_rows_cap = std::min<int64_t>(kShareRowsMax, 6144);
+            for (size_t i = 0; i < cand.size() && cpu_uniq.size() < take; ++i) {
+                const int32_t e = cand[i].second;
+                if (lm_rows_cpu + cand[i].first > lm_rows_cap) break;
+                const uint8_t* b = m.src->blob_stable(l, e);
+                if (b == nullptr) continue;
+                if (lm_on_cpu.empty()) {
+                    lm_on_cpu.assign((size_t) NEr, 0);
+                    lm_cpu_blob.assign((size_t) NEr, nullptr);
+                }
+                lm_on_cpu[(size_t) e] = 1;
+                lm_cpu_blob[(size_t) e] = b;
+                cpu_uniq.push_back(e);
+                lm_rows_cpu += cand[i].first;
+                if (pf_job[(size_t) e] >= 0) m.stager->skip(pf_job[(size_t) e]);
+            }
+        }
         std::vector<int32_t> uniq;
         for (int32_t e = 0; e < NEr; ++e)
-            if (cnt[(size_t) e] > 0) uniq.push_back(e);
-        auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
-        if (!fp16_l && !fz_l && detail::mmq_tier_sort_requested()) {
+            if (cnt[(size_t) e] > 0 && (lm_on_cpu.empty() || !lm_on_cpu[(size_t) e])) uniq.push_back(e);
+        if (!fz_l && detail::mmq_tier_sort_requested()) {
             const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
             std::vector<char> layer_pin;
             if (m.src != nullptr) {
@@ -9049,7 +9179,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!layer_res || layer_res[(size_t) e] < 0)
                         layer_pin[(size_t) e] = m.src->pinned(l, e) ? 1 : 0;
             }
-            detail::mmq_lm_sort_uniq(cnt, off, uniq, layer_res, layer_pin.empty() ? nullptr : layer_pin.data(), pf_on);
+            if (fp16_l) {
+                // B2a: For FP16 path, sort Tier 0 (VRAM resident) and Tier 1 (pinned RAM) DESCENDING by row count
+                // so heavy GPU work runs first and maximally hides 3.2 GB/s PCIe DMA!
+                std::stable_sort(uniq.begin(), uniq.end(), [&](int32_t a, int32_t b) {
+                    const int ta = (layer_res && layer_res[(size_t) a] >= 0) ? 0 : ((!layer_pin.empty() && layer_pin[(size_t) a]) ? 1 : 2);
+                    const int tb = (layer_res && layer_res[(size_t) b] >= 0) ? 0 : ((!layer_pin.empty() && layer_pin[(size_t) b]) ? 1 : 2);
+                    if (ta != tb) return ta < tb;
+                    if (ta == 2 && pf_on) return a < b;
+                    return cnt[(size_t) a] != cnt[(size_t) b] ? cnt[(size_t) a] > cnt[(size_t) b] : a < b;
+                });
+            } else {
+                detail::mmq_lm_sort_uniq(cnt, off, uniq, layer_res, layer_pin.empty() ? nullptr : layer_pin.data(), pf_on);
+            }
+        }
+        // Recompute contiguous row offsets: GPU experts [0, cpu_r0), then CPU experts [cpu_r0, rows)
+        int32_t cpu_r0 = 0;
+        {
+            for (size_t e = 0; e < (size_t) NEr; ++e) if (cnt[e] == 0) off[e] = 0;
+            int32_t cur = 0;
+            for (int32_t e : uniq) { off[(size_t) e] = cur; cur += cnt[(size_t) e]; }
+            cpu_r0 = cur;
+            for (int32_t e : cpu_uniq) { off[(size_t) e] = cur; cur += cnt[(size_t) e]; }
+            off[(size_t) NEr] = cur;
         }
         // the stager was started with every streamed expert of the layer when its attention halves began (the
         // prefetch); an expert the routing skipped is never waited for (a later job's issue covers its buffer)
@@ -9116,7 +9268,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             gp.maxr = maxr;
             grps.push_back(gp);
         }
-        const int64_t E = (int64_t) ents.size();
+        std::vector<Grp> cpu_grps;
+        if (lm_rows_cpu > 0) {
+            for (int32_t r = cpu_r0; r < (int32_t) rows; r += (int32_t) G) {
+                Grp gp{};
+                gp.r0 = r;
+                gp.nr = (int32_t) std::min<int64_t>(G, rows - r);
+                gp.maxr = gp.nr;
+                cpu_grps.push_back(gp);
+            }
+        }
+        const int64_t E = (int64_t) ents.size() + (int64_t) cpu_grps.size();
         if (E > lm_entries_max(rows, G)) { err = "prefill (layer-major): more expert entries than the tables hold"; return false; }
         int64_t at = rows;
         int32_t* bounds = th + at;
@@ -9162,6 +9324,30 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             u_used += nu;
             uo_used += nu + 1;
         }
+        for (Grp& gp : cpu_grps) {
+            gp.u_at = u_used;
+            gp.uo_at = uo_used;
+            int32_t* ut = u_tok + u_used;
+            int32_t* uo = u_off + uo_used;
+            int64_t nu = 0;
+            for (int32_t r = 0; r < gp.nr; ++r) {
+                const int32_t t = row_tok[gp.r0 + r];
+                if (slot[(size_t) t] < 0) { slot[(size_t) t] = (int32_t) nu; ut[nu] = t; uo[nu] = 0; ++nu; }
+                ++uo[slot[(size_t) t]];
+            }
+            fillp.assign((size_t) nu, 0);
+            for (int64_t i = 0, acc_n = 0; i < nu; ++i) { const int32_t c = uo[i]; uo[i] = (int32_t) acc_n; fillp[(size_t) i] = (int32_t) acc_n; acc_n += c; }
+            uo[nu] = gp.nr;
+            for (int32_t r = 0; r < gp.nr; ++r) {
+                const int32_t p = fillp[(size_t) slot[(size_t) row_tok[gp.r0 + r]]]++;
+                u_rows[gp.r0 + p] = r;
+                u_w[gp.r0 + p] = row_w[(size_t) (gp.r0 + r)];
+            }
+            for (int64_t i = 0; i < nu; ++i) slot[(size_t) ut[i]] = -1;
+            gp.nu = nu;
+            u_used += nu;
+            uo_used += nu + 1;
+        }
         // (u_rows / u_w are indexed by the group's own row range [r0, r0 + nr) of the layer)
         cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs);
         const int32_t* d_row_tok = lb.tab;
@@ -9171,6 +9357,101 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int32_t* d_u_rows = d_u_off + rows + lm_entries_max(rows, G);
         const float* d_u_w = (const float*) (d_u_rows + rows);
         ms_host_tables += ms_since(th1);
+        std::future<bool> lm_cpu_fut;
+        double lm_cpu_ms = 0.0;
+        const auto t_gpu0 = Clock::now();
+        if (lm_rows_cpu > 0) {
+            const size_t want_rows = (size_t) lm_rows_cpu * (size_t) N;
+            if (m.cpu_rows_n < want_rows) {
+                if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
+                m.cpu_rows = nullptr;
+                m.cpu_rows_n = 0;
+                const size_t cap_rows = (size_t) lm_rows_cpu;
+                if (cudaHostAlloc((void**) &m.cpu_rows, cap_rows * (size_t) N * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+                    err = "prefill (layer-major): cannot allocate CPU expert rows";
+                    return false;
+                }
+                m.cpu_rows_n = cap_rows * (size_t) N;
+            }
+            const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
+            lm_cpu_fut = std::async(std::launch::async, [&m, &lb, &cpu_uniq, &lm_cpu_blob, &cnt, &off, &cf, &lm_cpu_ms, &f16_to_f32_cpu, row_tok, Sn, cpu_r0, lm_mh_async, this]() -> bool {
+                const auto t0 = Clock::now();
+                if (lm_mh_async) {
+                    if (m.device >= 0) cudaSetDevice(m.device);
+                    cudaEventSynchronize(m.cpu_x_done);
+                }
+                constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
+                const bool q2 = strata::kernels::cpu::q2_native_kernels(cf.gu_type);
+                if (q2 && m.cpu_actq.size() < (size_t) Sn) m.cpu_actq.resize((size_t) Sn);
+                if (!q2 && m.cpu_nact.size() < (size_t) Sn * AB) m.cpu_nact.resize((size_t) Sn * AB);
+                std::vector<char> need((size_t) Sn, 0);
+                std::vector<int32_t> need_toks;
+                need_toks.reserve((size_t) Sn);
+                for (int32_t e : cpu_uniq)
+                    for (int32_t r = 0; r < cnt[(size_t) e]; ++r) {
+                        const int32_t tok = row_tok[off[(size_t) e] + r];
+                        if (!need[(size_t) tok]) { need[(size_t) tok] = 1; need_toks.push_back(tok); }
+                    }
+                const int n_need = (int) need_toks.size();
+                if (n_need >= 32 && cpu_pool_->workers() > 1) {
+                    constexpr int kTokChunk = 32;
+                    const int n_tasks = (n_need + kTokChunk - 1) / kTokChunk;
+                    struct QCtx {
+                        const int32_t* toks;
+                        int n_need;
+                        bool q2;
+                        const strata::kernels::cpu::NativeFmt* cf;
+                        const uint16_t* mh;
+                        strata::kernels::cpu::ActQ* actq;
+                        uint8_t* nact;
+                        decltype(f16_to_f32_cpu)* cvt;
+                    } qctx{need_toks.data(), n_need, q2, &cf, lb.mixed_h_host,
+                           q2 ? m.cpu_actq.data() : nullptr, q2 ? nullptr : m.cpu_nact.data(), &f16_to_f32_cpu};
+                    cpu_pool_->run_range(n_tasks, [](void* vp, int tidx) {
+                        const auto* c = static_cast<const QCtx*>(vp);
+                        const int i0 = tidx * kTokChunk;
+                        const int i1 = std::min(c->n_need, i0 + kTokChunk);
+                        std::vector<float> tmp((size_t) N);
+                        for (int i = i0; i < i1; ++i) {
+                            const int64_t t = c->toks[i];
+                            const uint16_t* src = c->mh + (size_t) t * (size_t) N;
+                            for (int64_t k = 0; k < N; ++k) tmp[(size_t) k] = (*c->cvt)(src[k]);
+                            if (c->q2) strata::kernels::cpu::act_quant_any(tmp.data(), (int) N, c->actq[(size_t) t]);
+                            else strata::kernels::cpu::native_quant_act(*c->cf, tmp.data(), c->nact + (size_t) t * AB);
+                        }
+                    }, &qctx);
+                } else {
+                    std::vector<float> tmp((size_t) N);
+                    for (int i = 0; i < n_need; ++i) {
+                        const int64_t t = need_toks[i];
+                        const uint16_t* src = lb.mixed_h_host + (size_t) t * (size_t) N;
+                        for (int64_t k = 0; k < N; ++k) tmp[(size_t) k] = f16_to_f32_cpu(src[k]);
+                        if (q2) strata::kernels::cpu::act_quant_any(tmp.data(), (int) N, m.cpu_actq[(size_t) t]);
+                        else strata::kernels::cpu::native_quant_act(cf, tmp.data(), m.cpu_nact.data() + (size_t) t * AB);
+                    }
+                }
+                m.cpu_jobs.clear();
+                for (int32_t e : cpu_uniq) {
+                    const int32_t ce = cnt[(size_t) e];
+                    const int32_t oe = off[(size_t) e];
+                    for (int r0j = 0; r0j < ce; r0j += strata::kernels::cpu::MAXT) {
+                        strata::kernels::cpu::ExpertJobMulti j;
+                        j.blob = lm_cpu_blob[(size_t) e];
+                        j.nt = std::min<int>(strata::kernels::cpu::MAXT, ce - r0j);
+                        for (int r = 0; r < j.nt; ++r) {
+                            const int64_t p = (int64_t) oe + r0j + r;
+                            if (q2) j.act[r] = &m.cpu_actq[(size_t) row_tok[p]];
+                            else j.nact[r] = m.cpu_nact.data() + (size_t) row_tok[p] * AB;
+                            j.out[r] = m.cpu_rows + (size_t) (p - cpu_r0) * (size_t) N;
+                        }
+                        m.cpu_jobs.push_back(j);
+                    }
+                }
+                cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
+                lm_cpu_ms = ms_since(t0);
+                return true;
+            });
+        }
         // (the entries' last index per expert, for releasing a staged blob's ring slot)
         std::vector<size_t> last_ent, ent_u(ents.size());
         for (size_t j = 0; j < ents.size(); ++j) {
@@ -9186,8 +9467,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }();
         const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || group_lm;
-        const int stage_n = need_grp ? STAGE_GRP : STAGE;
-        const size_t ahead = fz_l ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (size_t) STAGE - 1;
+        const int stage_n = need_grp ? STAGE_GRP : std::max(STAGE, std::min(m.ring, (int) RING_MAX));
+        const size_t ahead = fz_l ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (size_t) stage_n - 1;
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
@@ -9220,8 +9501,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         };
         const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
-        const size_t lookahead = group_lm ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) STAGE - 1);
-        const size_t max_pending = group_lm ? (size_t) (STAGE_GRP - 4) : (size_t) STAGE;
+        const size_t lookahead = group_lm ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) stage_n - 1);
+        const size_t max_pending = group_lm ? (size_t) (STAGE_GRP - 4) : (size_t) stage_n;
         size_t staged = 0, pending = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
@@ -9414,6 +9695,25 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++gi;
             core::progress_beat();
         }
+        if (lm_cpu_fut.valid()) {
+            const double gpu_enq_ms = ms_since(t_gpu0);
+            if (!lm_cpu_fut.get()) { err = "prefill (layer-major): CPU expert share failed"; return false; }
+            pt.mark(kPfCombine, cs);
+            for (const Grp& gp : cpu_grps) {
+                cudaMemcpyAsync(m.Dm, m.cpu_rows + (size_t) (gp.r0 - cpu_r0) * (size_t) N,
+                                (size_t) gp.nr * (size_t) N * sizeof(float), cudaMemcpyHostToDevice, cs);
+                moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
+                                d_u_w + gp.r0, gp.nu, lb.acc, cs);
+            }
+            stats_.experts_cpu += (int64_t) cpu_uniq.size();
+            if (lm_cpu_env < 0.0 && lm_nstream > 0) {
+                // Auto-balance CPU share against GPU enqueue+stream time
+                if (lm_cpu_ms < gpu_enq_ms * 0.85) lb.lm_cpu_share = std::min(0.85, lb.lm_cpu_share + 0.05);
+                else if (lm_cpu_ms > gpu_enq_ms * 1.15) lb.lm_cpu_share = std::max(0.10, lb.lm_cpu_share - 0.04);
+            }
+        } else if (lm_mh_async) {
+            cudaStreamWaitEvent(cs, m.cpu_x_done, 0);
+        }
         ms_experts += ms_since(th0);
         return true;
     };
@@ -9485,7 +9785,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const int64_t T = sub.T, p0 = sgm.pos0 + c0;
                 const int64_t t0 = sub.t0;                 // in the super-chunk
                 const int64_t gi = flat_base[sci] + c;     // in the whole run
-                m.R = lb.r_dev ? lb.R + t0 * D : r_buf(c);
+                m.R = lb.r_dev ? (lb.r_bf16 ? R_chunk : lb.R + t0 * D) : r_buf(c);
+                if (lb.r_dev && lb.r_bf16 && l > 0) {
+                    bf16_to_f32_wide(m.R, lb.R_bf16 + t0 * D, T * D, cs);
+                }
                 if (!lb.r_dev) {
                     if (l > 0) {
                         if (c + 1 < nc) issue_up(c + 1);
@@ -9494,7 +9797,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0);   // its last download (sub-chunk c - 2) is done
                     }
                 }
-                m.mixed = lb.mixed + t0 * N;
+                m.mixed = lb.mixed_super ? lb.mixed + t0 * N : mixed_chunk;
                 m.mixed_h = lb.mixed_h + t0 * N;   // the FFN half's FP16 rows stay for the layer's FP16 expert pass
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
@@ -9510,7 +9813,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         batched = false;
                     for (int64_t t = 0; batched && t < T; ++t) {
                         const int64_t tok = tokens[c0 + t];
-                        if (tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
+                        if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
                         else m.tok_host[(size_t) t] = (int32_t) tok;
                     }
                     if (batched) {
@@ -9531,8 +9834,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, cs);
                         }
                     }
-                    for (int64_t t = 0; !batched && t < T; ++t)
-                        if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                    for (int64_t t = 0; !batched && t < T;) {
+                        const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
+                        if (row) {
+                            const int64_t row_bytes = N * 4, run_max = std::max<int64_t>(1, (4 << 20) / row_bytes);
+                            int64_t t1 = t + 1;
+                            while (t1 < T && t1 - t < run_max && embd_rows[p0 + t1]) ++t1;
+                            void* stage = m.up_ring.acquire((size_t) ((t1 - t) * row_bytes));
+                            cudaError_t e = cudaSuccess;
+                            if (stage != nullptr) {
+                                for (int64_t r = t; r < t1; ++r)
+                                    std::memcpy((char*) stage + (size_t) ((r - t) * row_bytes), embd_rows[p0 + r], (size_t) row_bytes);
+                                e = m.up_ring.submit(m.emb + t * N, stage, (size_t) ((t1 - t) * row_bytes), cs);
+                            } else {
+                                for (int64_t r = t; r < t1 && e == cudaSuccess; ++r)
+                                    e = core::PinnedRing::direct(m.emb + r * N, embd_rows[p0 + r], (size_t) row_bytes, cs);
+                            }
+                            if (e != cudaSuccess) { err = "prefill (layer-major): the image embedding upload failed"; return false; }
+                            t = t1;
+                        } else {
+                            if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                            ++t;
+                        }
+                    }
                     gr_broadcast(m.emb, m.R, T, cs);
                     if (ple_on && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
@@ -9902,6 +10226,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         gr_write(m.R, m.bo, m.inj, HC, T, cs);
                     }
                 }
+                if (lb.r_dev && lb.r_bf16 && l < LE) {
+                    to_bf16(m.R, lb.R_bf16 + t0 * D, T * D, cs);
+                }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done
                     cudaEventRecord(lb.ev_done[c & 1], cs);
                     cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
@@ -9960,7 +10287,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "
                          "%.0f, the routing tables %.0f)\n",
                  (long long) LB, (long long) LE, (long long) n, (long long) lm_supers, (long long) S,
-                 lb.r_dev ? "VRAM" : "pinned RAM", (long long) lb.free_mib,
+                 lb.r_dev ? (lb.r_bf16 ? "VRAM-BF16" : "VRAM") : "pinned RAM", (long long) lb.free_mib,
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  (long long) lm_groups_f16, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
     if (pt.on) {

@@ -313,6 +313,23 @@ inline float g_route_prior() {
     static const float lambda = strata::route_prior_resolve(env_s, false, false, 0.0);
     return lambda;
 }
+inline int g_route_prior_lock() {
+    static const int v = [] {
+        const char* s = std::getenv("STRATA_ROUTE_PRIOR_LOCK");
+        int r = (s != nullptr && s[0] != '\0') ? std::atoi(s) : 2;
+        if (r < 0) r = 0;
+        if (r > 7) r = 7;
+        return r;
+    }();
+    return v;
+}
+inline bool g_route_resident_only() {
+    static const bool on = [] {
+        const char* s = std::getenv("STRATA_ROUTE_RESIDENT_ONLY");
+        return s != nullptr && s[0] != '\0' && s[0] != '0';
+    }();
+    return on;
+}
 // The verify window's non-native router in one launch pair per layer (moe_route_window) instead of a pair per
 // token (a router the native one does not take: the Coder's 256 experts).  On by default on gfx906 builds, as before; on every
 // other backend OFF unless STRATA_ROUTE_WIN=1 (#3476: the PR measured +9% decode on a gfx1201 R9700 with bitwise equal outputs and
@@ -3020,6 +3037,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
+        bool prior_256_done = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
@@ -3060,7 +3078,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
 #ifdef STRATA_Q4_OPT
                 if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
-                    if (ar_on() && K == 8 && n <= 8 && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                    const float rp_q4 = g_route_prior();
+                    const bool ro_q4 = g_route_resident_only();
+                    if (K == 8 && hits_.d_res != nullptr && (rp_q4 > 0.0f || ro_q4)) {
+                        native_router_topk_logits_prior(logits_ + tb * NE, hits_.d_res + l * g.n_expert,
+                                                        rp_q4, g_route_prior_lock(), ro_q4,
+                                                        ids_ + tb * K, w_ + tb * K, n, cs);
+                        prior_256_done = true;
+                    } else if (ar_on() && K == 8 && n <= 8 && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
@@ -3095,8 +3120,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
         // -4.2% / +11.0%, so it only helps a card that streams most experts).
         const float route_prior = g_route_prior();
+        const bool route_res_only = g_route_resident_only();
         if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
+        else if (!prior_256_done && NE == 256 && K == 8 && hits_.d_res != nullptr && (route_prior > 0.0f || route_res_only)) {
+            try {
+                native_router_topk_logits_prior(logits_ + tb * NE, hits_.d_res + l * g.n_expert,
+                                                route_prior, g_route_prior_lock(), route_res_only,
+                                                ids_ + tb * K, w_ + tb * K, n, cs);
+            } catch (const std::exception& e) { err = "verify route-prior-256x8: " + std::string(e.what()); return false; }
+        }
         if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
             // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {

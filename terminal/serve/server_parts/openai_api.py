@@ -174,16 +174,24 @@ def openai_collect(chunks) -> dict:
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
         for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
+            idx = tc.get("index", len(by_index))
+            if tc.get("type") == "custom" or "custom" in tc:
+                cur = by_index.setdefault(idx, {"id": None, "type": "custom", "custom": {"name": "", "input": ""}})
+                cur["id"] = tc.get("id") or cur["id"]
+                cu = tc.get("custom") or {}
+                cur["custom"]["name"] += cu.get("name") or ""
+                cur["custom"]["input"] += cu.get("input") or ""
+            else:
+                cur = by_index.setdefault(idx, {"id": None, "type": "function",
+                                                "function": {"name": "", "arguments": ""}})
+                cur["id"] = tc.get("id") or cur["id"]
+                fn = tc.get("function") or {}
+                cur["function"]["name"] += fn.get("name") or ""
+                cur["function"]["arguments"] += fn.get("arguments") or ""
         last = c
     calls = [by_index[i] for i in sorted(by_index)]
     if last["choices"][0]["finish_reason"] != "tool_calls":
-        calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
+        calls = [c for c in calls if c.get("type") == "custom" or _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
     msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}

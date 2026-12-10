@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
 import logging
@@ -90,6 +91,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_qwen4:
+            from serve import qwen4_dialect
+            kwargs = qwen4_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -323,6 +327,37 @@ def _parts_of(content):
 # encrypted_content.
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
                                                "tool_addition")
+
+THINKING_SIG_PREFIX = "strata_tsig_v1:"
+ANTHROPIC_THINKING_TYPES = ("enabled", "adaptive", "disabled", "between_tools")
+ANTHROPIC_THINKING_DISPLAYS = ("summarized", "omitted", "updates")
+
+
+def encode_thinking_signature(text: str) -> str:
+    """Encode raw thinking text into an opaque Strata signature for Anthropic thinking replay."""
+    raw = json.dumps({"t": text}, ensure_ascii=False).encode("utf-8")
+    return THINKING_SIG_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_thinking_signature(sig) -> str:
+    """Decode a Strata thinking signature back to thinking text; foreign or empty signatures return ''."""
+    if not isinstance(sig, str) or not sig.startswith(THINKING_SIG_PREFIX):
+        return ""
+    try:
+        data = json.loads(base64.urlsafe_b64decode(sig[len(THINKING_SIG_PREFIX):].encode("ascii")).decode("utf-8"))
+        text = data.get("t") if isinstance(data, dict) else None
+        return text if isinstance(text, str) else ""
+    except (ValueError, TypeError, UnicodeError):
+        return ""
+
+
+def anthropic_thinking_display(req: dict) -> str:
+    """Anthropic's thinking.display ('summarized' | 'omitted' | 'updates'); defaults to 'summarized'."""
+    thinking = req.get("thinking")
+    if not isinstance(thinking, dict):
+        return "summarized"
+    disp = thinking.get("display")
+    return disp if isinstance(disp, str) and disp in ANTHROPIC_THINKING_DISPLAYS else "summarized"
 
 
 def _check_parts(content, path: str, kinds):
@@ -623,17 +658,46 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
+    def _unwrap(t):
+        if wrapper and t.get("type") == wrapper:
+            return t.get(wrapper, t)
+        if wrapper and t.get("type") == "custom":
+            return t.get("custom", t)
+        return t
     for i, t in enumerate(tools):
-        fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
+        fn = _unwrap(t)
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
+        if wrapper and t.get("type") == "custom":
+            continue
         schema = fn.get(key)
         if schema is not None and not isinstance(schema, dict):
             # it reached parse_tool_call and the stream parser as the tool's schema, whose .get("properties") raised
             # AttributeError in the request thread - after the 200 and whatever the model had said before the call
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
-    return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
+    return _stable_tool_order(tools, lambda t: _unwrap(t)["name"])
+
+
+def _openai_tool(t: dict) -> dict:
+    """An OpenAI Chat Completions tool (function or custom/freeform) -> the template's form."""
+    if t.get("type") == "custom":
+        c = t.get("custom") if isinstance(t.get("custom"), dict) else t
+        description = c.get("description") or ""
+        fmt = c.get("format") or {}
+        if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
+            description += f"\n\nThe input must follow this {fmt.get('syntax', '')} grammar:\n{fmt['definition']}"
+        return {
+            "name": c["name"],
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {"input": {"type": "string", "description": "the raw input"}},
+                "required": ["input"],
+            },
+            "_strata_kind": "custom",
+        }
+    return t.get("function", t) if t.get("type") == "function" else t
 
 
 def declared_parameters(tools, name):
@@ -642,12 +706,16 @@ def declared_parameters(tools, name):
     for t in tools if isinstance(tools, list) else ():
         if not isinstance(t, dict):
             continue
-        fn = t["function"] if isinstance(t.get("function"), dict) else t
+        fn = (t["function"] if isinstance(t.get("function"), dict)
+              else t["custom"] if isinstance(t.get("custom"), dict)
+              else t)
         if isinstance(t.get("tools"), list):                          # a namespace of tools
             found = declared_parameters(t["tools"], name)
             if found is not None:
                 return found
         if isinstance(name, str) and name and (fn.get("name") == name or (isinstance(fn.get("name"), str) and name.endswith("." + fn["name"]))):
+            if t.get("type") == "custom":
+                return {"input"}
             schema = fn.get("parameters") or fn.get("input_schema")
             props = schema.get("properties") if isinstance(schema, dict) else None
             return set(props) if isinstance(props, dict) else set()
@@ -762,6 +830,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
+                if c.get("type") == "custom" and isinstance(c.get("custom"), dict):
+                    cu = c["custom"]
+                    calls.append({"function": {"name": cu.get("name"),
+                                               "arguments": {"input": cu.get("input") if isinstance(cu.get("input"), str) else ""}},
+                                  "_call_id": c.get("id")})
+                    continue
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
@@ -771,8 +845,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    tools = [t.get("function", t) if t.get("type") == "function" else t
-             for t in _tool_list(req.get("tools"), "function")] or None
+    tools = [_openai_tool(t) for t in _tool_list(req.get("tools"), "function")] or None
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -826,9 +899,27 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
+_ANTHROPIC_TEXT_EDITOR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "command": {"type": "string", "enum": ["view", "create", "str_replace", "insert", "undo_edit"]},
+        "path": {"type": "string", "description": "Path to file or directory"},
+        "old_str": {"type": "string", "description": "Exact text to replace (for str_replace)"},
+        "new_str": {"type": "string", "description": "Replacement or inserted text"},
+        "file_text": {"type": "string", "description": "Full file content (for create)"},
+        "insert_line": {"type": "integer", "description": "Line number after which to insert (for insert)"},
+        "view_range": {"type": "array", "items": {"type": "integer"}, "description": "[start_line, end_line] (for view)"},
+    },
+    "required": ["command", "path"],
+}
+
+
 def _anthropic_tool(t: dict) -> dict:
     """An Anthropic tool -> the template's form of it (also what the output parser reads its schema from)."""
-    return {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
+    schema = t.get("input_schema")
+    if not schema and isinstance(t.get("type"), str) and t["type"].startswith("text_editor_"):
+        schema = _ANTHROPIC_TEXT_EDITOR_SCHEMA
+    return {"name": t["name"], "description": t.get("description", ""), "parameters": schema or {}}
 
 
 def anthropic_tools(req: dict) -> tuple[list[dict] | None, bool]:
@@ -945,7 +1036,10 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 thinking = block.get("thinking", "")
                 if not isinstance(thinking, str):     # a non-string value crashed "".join(reasoning) below; name the
                     raise ValueError(f"messages[{i}].content[{j}].thinking must be a string")   # field, as text (#6098)
-                reasoning.append(thinking)
+                if not thinking and block.get("signature"):
+                    thinking = decode_thinking_signature(block.get("signature"))
+                if thinking:
+                    reasoning.append(thinking)
             elif kind == "tool_addition":
                 # #5952: the added tool's definition where the client added it, in the form a tool_reference loads
                 # one (_tool_references): the prompt's start (its tool list) stays the same, and so does its cache
@@ -982,23 +1076,41 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     _order_chat_tool_results(messages)
     tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
     kwargs = {}
-    # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
-    # "output_config": {"effort": "low" | "medium" | "high"}
+    # Anthropic: "thinking": {"type": "disabled" | "enabled" | "adaptive" | "between_tools",
+    # "budget_tokens": N, "display": "summarized" | "omitted" | "updates"};
+    # "output_config": {"effort": "low" | "medium" | "high" | "xhigh" | "max"}
     thinking = req.get("thinking")
-    effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
+    if thinking is not None and not isinstance(thinking, dict):
+        raise ValueError("thinking must be an object")
+    t_type = None
+    if isinstance(thinking, dict):
+        t_type = thinking.get("type")
+        if t_type is not None and t_type not in ANTHROPIC_THINKING_TYPES:
+            raise ValueError(f"thinking.type must be one of {', '.join(ANTHROPIC_THINKING_TYPES)}")
+        t_disp = thinking.get("display")
+        if t_disp is not None and t_disp not in ANTHROPIC_THINKING_DISPLAYS:
+            raise ValueError(f"thinking.display must be one of {', '.join(ANTHROPIC_THINKING_DISPLAYS)}")
+    output_cfg = req.get("output_config")
+    if output_cfg is not None and not isinstance(output_cfg, dict):
+        raise ValueError("output_config must be an object")
+    effort = output_cfg.get("effort") if isinstance(output_cfg, dict) else None
     # 0.1.45: Anthropic's budget_tokens is a real budget, not only a level: the thinking is closed (wrap-up, </think>,
     # the answer) after that many tokens.  A reasoning_budget_tokens of the request's own wins.
-    bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and thinking.get("type") != "disabled" else None
+    bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and t_type != "disabled" else None
     if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0 and req.get("reasoning_budget_tokens") is None:
         req["reasoning_budget_tokens"] = bt
         if bt == CLIENT_DEFAULT_THINKING_BUDGET:
             req["strata_default_thinking_budget"] = True       # #7133: Claude Code's own default, not a number somebody chose (Service.reasoning_budget caps only this one)
-    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+    if t_type == "disabled":
         kwargs.update(_OFF_KWARGS)
-    elif effort:
+    elif t_type == "between_tools" and not (messages and messages[-1].get("role") == "tool"):
+        kwargs.update(_OFF_KWARGS)
+    elif effort not in (None, ""):
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
+    elif t_type == "adaptive":
+        pass
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
         # Opt-in (the config's "anthropic_thinking": "on_request"; the default thinks as 0.1.31 did, since a
         # client that never asks would otherwise lose the thinking on every turn).  Anthropic's thinking is
@@ -1422,11 +1534,26 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
             return kind, None
         if kind in ("any", "required"):
             return "required", None
-        if kind in ("function", "tool"):
-            fn = tool_choice.get("function")
-            name = (fn.get("name") if isinstance(fn, dict) else None) or tool_choice.get("name")
+        if kind in ("function", "tool", "custom"):
+            sub = tool_choice.get("function") if kind == "function" else tool_choice.get("custom") if kind == "custom" else None
+            name = (sub.get("name") if isinstance(sub, dict) else None) or tool_choice.get("name")
             if isinstance(name, str) and name:
                 return "named", name
+        if kind == "allowed_tools":
+            mode = tool_choice.get("mode", "auto")
+            allowed = tool_choice.get("tools") or []
+            if mode == "none":
+                return "none", None
+            if mode == "required":
+                if isinstance(allowed, list) and len(allowed) == 1 and isinstance(allowed[0], dict):
+                    a0 = allowed[0]
+                    sub = a0.get("function") or a0.get("custom")
+                    name = (sub.get("name") if isinstance(sub, dict) else None) or a0.get("name")
+                    if isinstance(name, str) and name:
+                        return "named", name
+                return "required", None
+            if mode == "auto":
+                return "auto", None
     return "unknown", None
 
 
@@ -1459,7 +1586,7 @@ def forced_call(tool_choice, tools: list[dict] | None, callable_tools: list[dict
 PARAM_START = "<parameter="
 
 
-def function_end(text: str) -> int:
+def function_end(text: str, hold: bool = False, names=None) -> int:
     """Where a `<function=NAME>...</function>` at the start of `text` ends (just past `</function>`), walking its
     parameters with param_end like call_end does; -1: not complete (or not in the call format)."""
     s = text.lstrip()
@@ -1470,6 +1597,7 @@ def function_end(text: str) -> int:
     if gt < 0:
         return -1
     pos = gt + 1
+    seen = set()
     while True:
         rest = text[pos:]
         s = rest.lstrip()
@@ -1478,10 +1606,13 @@ def function_end(text: str) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:], name=param_name(text[pos:gt].split("=", 1)[1]), hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
+            pname = param_name(text[pos:gt].split("=", 1)[1], names)
+            end = param_end(text[gt + 1:], name=pname, hold=hold, allow_reopen=True,
+                            names=(set(names) - seen - {pname}) if names else None)
             if end < 0:
                 return -1
-            pos = gt + 1 + end + len(PARAM_END)
+            seen.add(pname)
+            pos = gt + 1 + end + close_len(text[gt + 1:], end)
         elif s.startswith(FUNC_END):
             return pos + len(FUNC_END)
         else:
@@ -1562,8 +1693,9 @@ class _Lenient:
                     self.i += 5
                     continue
                 if e not in self._ESC:
-                    raise ValueError("bad escape")
-                out.append(self._ESC[e])
+                    out.append("\\" + e)
+                else:
+                    out.append(self._ESC[e])
             else:
                 out.append(c)
             self.i += 1
@@ -1724,7 +1856,9 @@ def coerce_value(value: str, declared, notes: list | None = None):
     object read with lenient_json (a note says so in `notes`); else the text itself, as before.  An array or object that
     arrived as a JSON string of itself is decoded once more.  #5493: a declared non-string parameter written empty or as
     a null placeholder (null / None) is null when its type allows null, else _SKIP (left out, not sent as the text)."""
-    if declared == "string" or declared == ["string"]:
+    if declared is not None and _declares(declared, "string"):
+        if _declares(declared, "null") and value.strip().lower() in ("null", "none"):
+            return None
         return value
     boolean = declared == "boolean" or (isinstance(declared, list) and "boolean" in declared and "string" not in declared)
     if boolean and value.strip().lower() in ("true", "false"):
@@ -2309,7 +2443,7 @@ class OutputParser:
             self._function_end_checked = len(self.buf)
             return -1
         self._restore_scan_body()
-        end = function_end(self.buf)
+        end = function_end(self.buf, hold=True, names=self._call_names())
         self._function_end_checked = -1 if end >= 0 else len(self.buf)
         return end
 
@@ -2439,7 +2573,7 @@ class OutputParser:
                             self.sheld[pname] = v
                             self.sset.add(pname)
                         continue
-                    if pname is not None and self.sdeclared.get(pname) == "string":
+                    if pname is not None and _declares(self.sdeclared.get(pname), "string") and not _declares(self.sdeclared.get(pname), "null"):
                         self.sset.add(pname)
                         args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ':"')
                         self.sfirst = False
@@ -3011,23 +3145,26 @@ class OutputParser:
                             nxt = self.buf[at:]
                         if nxt.startswith(FUNC_START):
                             i, drop, self.batch = f, 0, True
-                if self.stream_tools:
-                    if i >= 0:
-                        whole, self.buf = self.buf, self.buf[:i]     # scan only the body
-                        final, self._final = self._final, True       # #5040: its end is known, so no closing tag is still arriving
-                        out += self._scan()
-                        out += self._close_scan()
-                        self.buf, self._final = whole, final
-                    else:
-                        out += self._scan()
                 if i < 0 or drop is None:
                     if self.stream_tools:
+                        out += self._scan()
                         self._compact_scan_body()
                     return out
                 body = self.buf[:i]
                 self.buf = self.buf[i + drop:]
                 batch, self.batch = self.batch, False
-                out += self._finish_call(body)
+                if self.stream_tools:
+                    whole, self.buf = self.buf, body
+                    final, self._final = self._final, True       # #5040: its end is known, so no closing tag is still arriving
+                    scan_out = self._scan()
+                    scan_out += self._close_scan()
+                    self.buf, self._final = whole, final
+                    fin = self._finish_call(body)
+                    if fin and fin[-1].kind == "tool_call":
+                        out += scan_out
+                    out += fin
+                else:
+                    out += self._finish_call(body)
                 if batch and out[-1].kind == "tool_call":
                     self.state, self.lead = "call", False
 

@@ -364,7 +364,11 @@ def _order_tool_results(messages):
 def _declare(tool, param, tools, names, namespace=None, ns_description=""):
     """One function, custom or client-side tool_search tool -> its template declaration in `tools` and its template
     name in `names` ({template name: (namespace, name, kind)})."""
-    kind = tool.get("type")
+    kind = tool.get("type") or "function"
+    if kind == "function" and not tool.get("name") and isinstance(tool.get("function"), dict):
+        tool = {"type": "function", **tool["function"]}
+    elif kind == "custom" and not tool.get("name") and isinstance(tool.get("custom"), dict):
+        tool = {"type": "custom", **tool["custom"]}
     name = CLIENT_TOOL_SEARCH if kind == "tool_search" else tool.get("name")   # Codex's search has no name
     if not isinstance(name, str) or not name:
         raise ResponsesError("a tool needs a name", param + ".name")
@@ -373,7 +377,7 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
     if ns_description:
         description = ns_description + ("\n\n" + description if description else "")
     if kind in ("function", "tool_search"):
-        params = tool.get("parameters") or {"type": "object", "properties": {}}
+        params = tool.get("parameters") or tool.get("input_schema") or {"type": "object", "properties": {}}
     else:                                            # custom: free-form text, maybe in a grammar the model reads
         fmt = tool.get("format") or {}
         if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
@@ -393,6 +397,16 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
+        if kind is None:
+            if isinstance(tool.get("custom"), dict):
+                _declare({"type": "custom", **tool["custom"]}, param, tools, names)
+                continue
+            if isinstance(tool.get("function"), dict):
+                _declare({"type": "function", **tool["function"]}, param, tools, names)
+                continue
+            if isinstance(tool.get("name"), str) and tool.get("name"):
+                _declare({"type": "function", **tool}, param, tools, names)
+                continue
         if kind in ("function", "custom"):
             _declare(tool, param, tools, names)
         elif kind == "namespace":
@@ -793,7 +807,7 @@ def check_request(req: dict) -> None:
 
 def template_kwargs(req: dict, shared: dict) -> dict:
     effort = (req.get("reasoning") or {}).get("effort")
-    if effort is None:
+    if effort in (None, ""):
         effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
     try:
         return effort_kwargs(effort)
@@ -802,6 +816,67 @@ def template_kwargs(req: dict, shared: dict) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ output
+class _CustomInputStreamer:
+    """Incrementally extracts the first JSON string value (e.g. "input") from streamed tool_args JSON deltas."""
+    _ESC = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+    def __init__(self):
+        self.state = 0          # 0: seeking ':', 1: seeking '"', 2: inside string, 3: done
+        self.in_key_str = False
+        self.key_esc = False
+        self.esc = False
+        self.u_buf = None
+
+    def feed(self, chunk: str) -> str:
+        if self.state == 3 or not chunk:
+            return ""
+        out = []
+        for ch in chunk:
+            if self.state == 0:
+                if self.in_key_str:
+                    if self.key_esc:
+                        self.key_esc = False
+                    elif ch == "\\":
+                        self.key_esc = True
+                    elif ch == '"':
+                        self.in_key_str = False
+                elif ch == '"':
+                    self.in_key_str = True
+                elif ch == ":":
+                    self.state = 1
+            elif self.state == 1:
+                if ch in " \t\r\n":
+                    continue
+                if ch == '"':
+                    self.state = 2
+                else:
+                    self.state = 3
+                    break
+            elif self.state == 2:
+                if self.u_buf is not None:
+                    self.u_buf += ch
+                    if len(self.u_buf) == 4:
+                        try:
+                            out.append(chr(int(self.u_buf, 16)))
+                        except ValueError:
+                            out.append("\\u" + self.u_buf)
+                        self.u_buf = None
+                elif self.esc:
+                    self.esc = False
+                    if ch == "u":
+                        self.u_buf = ""
+                    else:
+                        out.append(self._ESC.get(ch, ch))
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.state = 3
+                    break
+                else:
+                    out.append(ch)
+        return "".join(out)
+
+
 class Assembler:
     """One response: its output items and its typed events, built from Service.run's events.  The non-streaming
     answer is the `response` of the last event, so both modes are the same items."""
@@ -812,6 +887,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._custom_streamer = None                 # incremental extractor for custom_tool_call input deltas
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -848,6 +924,7 @@ class Assembler:
     def _open(self, item) -> list[dict]:
         self.response["output"].append(item)
         self.item = item
+        self._custom_streamer = _CustomInputStreamer() if item.get("type") == "custom_tool_call" else None
         out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
@@ -940,10 +1017,16 @@ class Assembler:
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:
                 return out
-            if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
+            if item["type"] == "function_call":
                 item["arguments"] += ev.text
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=ev.text))
+            elif item["type"] == "custom_tool_call" and self._custom_streamer is not None:
+                chunk = self._custom_streamer.feed(ev.text)
+                if chunk:
+                    item["input"] += chunk
+                    out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
+                                          output_index=self.index, delta=chunk))
         elif kind == "tool_call":
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
@@ -956,10 +1039,25 @@ class Assembler:
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
-                value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
-                item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
-                out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
-                                      output_index=self.index, delta=item["input"]))
+                args = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
+                if isinstance(args.get("input"), str):
+                    value = args["input"]
+                elif len(args) == 1 and isinstance(next(iter(args.values())), str):
+                    value = next(iter(args.values()))
+                else:
+                    value = json.dumps(ev.call.arguments, ensure_ascii=False)
+                prev = item["input"]
+                item["input"] = value
+                if not prev:
+                    if value:
+                        out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
+                                              output_index=self.index, delta=value))
+                elif value.startswith(prev):
+                    rem = value[len(prev):]
+                    if rem:
+                        out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
+                                              output_index=self.index, delta=rem))
+                self._custom_streamer = None
             elif item["type"] == "tool_search_call":    # the client reads an object, sent whole: no argument deltas
                 item["arguments"] = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
             out += self.close("completed")

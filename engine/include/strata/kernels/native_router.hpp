@@ -24,6 +24,11 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 /// 256 / 8 only, q4_lite builds (qwen4-opt): top-8 on the logits, softmax over the 8 selected ones.  logits [n_tok, 256], ids / weights [n_tok, 8].
 void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
 #endif
+/// Fused 256 / 8 cache-aware router: ranks 0..r_lock-1 use unbiased logits; ranks >= r_lock either restrict to
+/// resident experts (`resident_only`) or add `lambda` to resident experts (`res[e] >= 0`).  Output weights are always
+/// softmax over the selected experts' unbiased logits.
+void native_router_topk_logits_prior(const float* logits, const int32_t* res, float lambda, int r_lock,
+                                     bool resident_only, int32_t* ids, float* weights, int n_tok, void* stream);
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,

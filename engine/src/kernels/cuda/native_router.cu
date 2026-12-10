@@ -259,6 +259,102 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
 #endif
+// Fused cache-aware top-K router on logits (256 / 8): ranks 0..r_lock-1 pick unbiased experts; ranks >= r_lock either
+// restrict to resident experts (`resident_only`) or add `lambda` to resident experts (`res[e] >= 0`). Output weights are
+// always softmax over the selected experts' unbiased logits.
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_topk_logits_prior(const float* __restrict__ logits, const int32_t* __restrict__ res,
+                                        float lambda, int r_lock, bool resident_only,
+                                        int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE;
+    ids += (size_t) tk * K;
+    weights += (size_t) tk * K;
+    const int lane = threadIdx.x;
+    float orig[V];
+    uint32_t res_mask = 0u;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        float v = logits[lane + i * 32];
+        if (__isnanf(v)) v = -FLT_MAX;
+        orig[i] = v;
+        if (res[lane + i * 32] >= 0) res_mask |= (1u << i);
+    }
+    float sel_orig = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        const bool apply_prior = (rank >= r_lock);
+        const bool res_only = apply_prior && resident_only;
+        const float bias = (apply_prior && !resident_only) ? lambda : 0.0f;
+        float best_score = -INFINITY;
+        float best_orig = -FLT_MAX;
+        int expert = -1;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            if (orig[i] == -INFINITY) continue;
+            const bool is_res = ((res_mask >> i) & 1u) != 0u;
+            if (res_only && !is_res) continue;
+            const float sc = orig[i] + (is_res ? bias : 0.0f);
+            if (sc > best_score) {
+                best_score = sc;
+                best_orig = orig[i];
+                expert = lane + i * 32;
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, best_score, mask, 32);
+            const float oo = __shfl_xor_sync(0xffffffffu, best_orig, mask, 32);
+            const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (os > best_score || (os == best_score && oi >= 0 && (expert < 0 || oi < expert))) {
+                best_score = os;
+                best_orig = oo;
+                expert = oi;
+            }
+        }
+        // Fallback if resident_only had fewer than K resident experts in this layer
+        if (expert < 0) {
+            best_score = -INFINITY;
+            best_orig = -FLT_MAX;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (orig[i] == -INFINITY) continue;
+                if (orig[i] > best_score) {
+                    best_score = orig[i];
+                    best_orig = orig[i];
+                    expert = lane + i * 32;
+                }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float os = __shfl_xor_sync(0xffffffffu, best_score, mask, 32);
+                const float oo = __shfl_xor_sync(0xffffffffu, best_orig, mask, 32);
+                const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (os > best_score || (os == best_score && oi >= 0 && (expert < 0 || oi < expert))) {
+                    best_score = os;
+                    best_orig = oo;
+                    expert = oi;
+                }
+            }
+        }
+        if ((expert & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) orig[i] = -INFINITY;
+            }
+            ids[rank] = expert;
+        }
+        if (rank == lane) sel_orig = best_orig;
+    }
+    const float max_orig = warp_max((lane < K) ? sel_orig : -INFINITY);
+    const float w_raw = (lane < K) ? expf(sel_orig - max_orig) : 0.0f;
+    const float selected_sum = fmaxf(warp_sum(w_raw), 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -314,6 +410,17 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 #endif
+void native_router_topk_logits_prior(const float* logits, const int32_t* res, float lambda, int r_lock,
+                                     bool resident_only, int32_t* ids, float* weights, int n_tok, void* stream) {
+    if (!stream || n_tok < 1 || !res || !valid(logits, (size_t) n_tok * 256 * 4) ||
+        !valid(ids, (size_t) n_tok * 8 * 4) || !valid(weights, (size_t) n_tok * 8 * 4))
+        throw std::invalid_argument("native_router_topk_logits_prior: stream, res, and aligned [n,256] / [n,8] buffers required");
+    route_topk_logits_prior<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0,
+                                      static_cast<cudaStream_t>(stream)>>>(
+        logits, res, lambda, r_lock, resident_only, ids, weights, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.
 // After the top-10: for the ranks lo..hi a non-resident expert is replaced by the best resident expert not already

@@ -324,7 +324,8 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, thinking_enabled)
+                            tool_choice_of, unmark_think_literals, thinking_enabled,
+                            anthropic_thinking_display, encode_thinking_signature)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
@@ -4596,6 +4597,318 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
+class _QueueWaiter:
+    __slots__ = ("seq", "prompt_tokens", "blocks", "arrival_ts", "cancel", "deadline")
+
+    def __init__(self, seq: int, prompt_tokens: int, blocks: tuple[int, ...], arrival_ts: float, cancel, deadline):
+        self.seq = seq
+        self.prompt_tokens = prompt_tokens
+        self.blocks = blocks
+        self.arrival_ts = arrival_ts
+        self.cancel = cancel
+        self.deadline = deadline
+
+
+def _prefix_block_hashes(ids, block_size: int = 256, max_tokens: int = 262144) -> tuple[int, ...]:
+    if not ids or block_size <= 0:
+        return ()
+    lim = min(len(ids), max_tokens) if max_tokens > 0 else len(ids)
+    n = lim // block_size
+    if n <= 0:
+        return ()
+    return tuple(hash(tuple(ids[i * block_size:(i + 1) * block_size])) for i in range(n))
+
+
+def _shared_prefix_tokens(a: tuple[int, ...], b: tuple[int, ...], block_size: int = 256) -> int:
+    if not a or not b:
+        return 0
+    lim = min(len(a), len(b))
+    matched = 0
+    for i in range(lim):
+        if a[i] != b[i]:
+            break
+        matched += 1
+    return matched * block_size
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
+
+class SmartRequestQueue:
+    """KV-prefix affinity + short-request fast-lane scheduler wrapping the single-turn `fifo` lock."""
+
+    def __init__(self, fifo: threading.Lock, *, enabled: bool | None = None,
+                 short_tokens: int | None = None, max_wait_s: float | None = None,
+                 affinity_min_tokens: int | None = None, block_size: int = 256,
+                 clock=time.monotonic):
+        self._fifo = fifo
+        self.enabled = _env_bool("STRATA_SMART_QUEUE", True) if enabled is None else bool(enabled)
+        self.short_tokens = _env_int("STRATA_QUEUE_SHORT_TOKENS", 2048, 0) if short_tokens is None else max(0, int(short_tokens))
+        self.max_wait_s = _env_float("STRATA_QUEUE_MAX_WAIT_S", 20.0, 0.0) if max_wait_s is None else max(0.0, float(max_wait_s))
+        self.affinity_min_tokens = _env_int("STRATA_QUEUE_AFFINITY_MIN", 2048, 0) if affinity_min_tokens is None else max(0, int(affinity_min_tokens))
+        self.block_size = max(1, int(block_size))
+        self._clock = clock
+        self._cv = threading.Condition()
+        self._seq = 0
+        self._waiters: list[_QueueWaiter] = []
+        self._active: _QueueWaiter | None = None
+        self._recent_prefixes: collections.deque[tuple[int, ...]] = collections.deque(maxlen=4)
+        self._stats = {
+            "admitted_total": 0,
+            "affinity_hits": 0,
+            "fast_lane_hits": 0,
+            "starvation_promotions": 0,
+            "pruned_cancelled": 0,
+            "pruned_expired": 0,
+            "wait_ms_sum": 0.0,
+            "max_wait_ms": 0.0,
+        }
+
+    def _max_shared_locked(self, blocks: tuple[int, ...]) -> int:
+        if not blocks or not self._recent_prefixes:
+            return 0
+        best = 0
+        for prev in self._recent_prefixes:
+            s = _shared_prefix_tokens(blocks, prev, self.block_size)
+            if s > best:
+                best = s
+        return best
+
+    def _classify_locked(self, waiter: _QueueWaiter, now: float) -> tuple[int, int]:
+        age = max(0.0, now - waiter.arrival_ts)
+        if self.max_wait_s > 0.0 and age >= self.max_wait_s:
+            return 0, 0
+        shared = self._max_shared_locked(waiter.blocks)
+        if self.affinity_min_tokens > 0 and shared >= self.affinity_min_tokens:
+            return 1, -shared
+        if self.short_tokens > 0 and waiter.prompt_tokens <= self.short_tokens:
+            return 2, 0
+        return 3, 0
+
+    def _priority_key_locked(self, waiter: _QueueWaiter, now: float) -> tuple[int, int, float, int]:
+        tier, sec = self._classify_locked(waiter, now)
+        return (tier, sec, waiter.arrival_ts, waiter.seq)
+
+    def _prune_locked(self, now: float, exclude: _QueueWaiter | None = None) -> None:
+        if not self._waiters:
+            return
+        kept: list[_QueueWaiter] = []
+        for w in self._waiters:
+            if w is not exclude and w is not self._active:
+                if w.cancel is not None and w.cancel.is_set():
+                    self._stats["pruned_cancelled"] += 1
+                    continue
+                if w.deadline is not None and now >= w.deadline:
+                    self._stats["pruned_expired"] += 1
+                    continue
+            kept.append(w)
+        self._waiters = kept
+
+    def _pick_best_locked(self, now: float) -> _QueueWaiter | None:
+        live = [
+            w for w in self._waiters
+            if not (w.cancel is not None and w.cancel.is_set())
+            and not (w.deadline is not None and now >= w.deadline)
+        ]
+        if not live:
+            return None
+        return min(live, key=lambda w: self._priority_key_locked(w, now))
+
+    def _wait_plain_fifo(self, cancel, deadline, beat_s: float):
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise QueueCancelled("the client disconnected while waiting for the engine")
+            left = deadline - self._clock() if deadline is not None else beat_s
+            if left <= 0:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            if self._fifo.acquire(timeout=min(beat_s, left)):
+                if cancel is not None and cancel.is_set():
+                    self._fifo.release()
+                    raise QueueCancelled("the client disconnected while waiting for the engine")
+                if deadline is not None and self._clock() >= deadline:
+                    self._fifo.release()
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                released = False
+
+                def _release_plain():
+                    nonlocal released
+                    if not released:
+                        released = True
+                        self._fifo.release()
+
+                yield "admitted", _release_plain
+                return
+            yield "ping", None
+
+    def wait_turn(self, ids, cancel, deadline=None, beat_s: float = QUEUE_BEAT_S):
+        """Yields `('ping', None)` heartbeats while queued, then `('admitted', release_fn)` with `fifo` held."""
+        if not self.enabled:
+            yield from self._wait_plain_fifo(cancel, deadline, beat_s)
+            return
+        blocks = _prefix_block_hashes(ids, self.block_size)
+        now0 = self._clock()
+        with self._cv:
+            self._seq += 1
+            entry = _QueueWaiter(self._seq, len(ids), blocks, now0, cancel, deadline)
+            self._waiters.append(entry)
+            self._cv.notify_all()
+        next_beat = now0 + float(beat_s)
+        admitted = False
+        try:
+            while True:
+                chosen_tier = -1
+                try_fifo_step = None
+                with self._cv:
+                    now = self._clock()
+                    if cancel is not None and cancel.is_set():
+                        if entry in self._waiters:
+                            self._waiters.remove(entry)
+                            self._stats["pruned_cancelled"] += 1
+                        self._cv.notify_all()
+                        raise QueueCancelled("the client disconnected while waiting for the engine")
+                    if deadline is not None and now >= deadline:
+                        if entry in self._waiters:
+                            self._waiters.remove(entry)
+                            self._stats["pruned_expired"] += 1
+                        self._cv.notify_all()
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    self._prune_locked(now, exclude=entry)
+                    if self._active is None and self._pick_best_locked(now) is entry:
+                        self._active = entry
+                        chosen_tier, _ = self._classify_locked(entry, now)
+                        left_dl = (deadline - now) if deadline is not None else 0.05
+                        left_bt = max(0.001, next_beat - now)
+                        try_fifo_step = max(0.001, min(0.05, left_dl, left_bt))
+                if try_fifo_step is not None:
+                    got = self._fifo.acquire(timeout=try_fifo_step)
+                    now_after = self._clock()
+                    if got:
+                        if (cancel is not None and cancel.is_set()) or (deadline is not None and now_after >= deadline):
+                            expired = not (cancel is not None and cancel.is_set())
+                            self._fifo.release()
+                            with self._cv:
+                                if self._active is entry:
+                                    self._active = None
+                                if entry in self._waiters:
+                                    self._waiters.remove(entry)
+                                    self._stats["pruned_expired" if expired else "pruned_cancelled"] += 1
+                                self._cv.notify_all()
+                            if expired:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            raise QueueCancelled("the client disconnected while waiting for the engine")
+                        with self._cv:
+                            if entry in self._waiters:
+                                self._waiters.remove(entry)
+                            wait_ms = max(0.0, (now_after - entry.arrival_ts) * 1000.0)
+                            self._stats["admitted_total"] += 1
+                            self._stats["wait_ms_sum"] += wait_ms
+                            if wait_ms > self._stats["max_wait_ms"]:
+                                self._stats["max_wait_ms"] = wait_ms
+                            if chosen_tier == 0:
+                                self._stats["starvation_promotions"] += 1
+                            elif chosen_tier == 1:
+                                self._stats["affinity_hits"] += 1
+                            elif chosen_tier == 2:
+                                self._stats["fast_lane_hits"] += 1
+                            if entry.blocks:
+                                min_blocks = max(1, self.affinity_min_tokens // self.block_size) if self.affinity_min_tokens > 0 else 1
+                                if len(entry.blocks) >= min_blocks:
+                                    if entry.blocks in self._recent_prefixes:
+                                        self._recent_prefixes.remove(entry.blocks)
+                                    self._recent_prefixes.append(entry.blocks)
+                        released = False
+
+                        def _release():
+                            nonlocal released
+                            with self._cv:
+                                if released:
+                                    return
+                                released = True
+                                if self._active is entry:
+                                    self._active = None
+                                try:
+                                    self._fifo.release()
+                                finally:
+                                    self._cv.notify_all()
+
+                        admitted = True
+                        yield "admitted", _release
+                        return
+                    with self._cv:
+                        if self._active is entry:
+                            self._active = None
+                        self._cv.notify_all()
+                else:
+                    with self._cv:
+                        now_w = self._clock()
+                        left_bt = max(0.0, next_beat - now_w)
+                        left_dl = max(0.0, deadline - now_w) if deadline is not None else left_bt
+                        until_starve = (
+                            max(0.005, self.max_wait_s - max(0.0, now_w - entry.arrival_ts))
+                            if self.max_wait_s > 0.0 else 0.25
+                        )
+                        wait_t = min(0.25, left_bt, left_dl, until_starve)
+                        if wait_t > 0.0:
+                            self._cv.wait(timeout=wait_t)
+                now2 = self._clock()
+                if now2 >= next_beat and (cancel is None or not cancel.is_set()) and (deadline is None or now2 < deadline):
+                    next_beat = now2 + float(beat_s)
+                    yield "ping", None
+        finally:
+            if not admitted:
+                with self._cv:
+                    if entry in self._waiters:
+                        self._waiters.remove(entry)
+                    if self._active is entry:
+                        self._active = None
+                    self._cv.notify_all()
+
+    def snapshot(self) -> dict:
+        with self._cv:
+            now = self._clock()
+            self._prune_locked(now)
+            admitted = self._stats["admitted_total"]
+            return {
+                "enabled": self.enabled,
+                "waiting": len(self._waiters),
+                "admitted_total": admitted,
+                "affinity_hits": self._stats["affinity_hits"],
+                "fast_lane_hits": self._stats["fast_lane_hits"],
+                "starvation_promotions": self._stats["starvation_promotions"],
+                "pruned_cancelled": self._stats["pruned_cancelled"],
+                "pruned_expired": self._stats["pruned_expired"],
+                "avg_wait_ms": round(self._stats["wait_ms_sum"] / admitted, 1) if admitted > 0 else 0.0,
+                "max_wait_ms": round(self._stats["max_wait_ms"], 1),
+                "short_tokens": self.short_tokens,
+                "affinity_min_tokens": self.affinity_min_tokens,
+                "max_wait_s": self.max_wait_s,
+            }
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4628,6 +4941,7 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
+        self.smart_queue = SmartRequestQueue(self.fifo)
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -5122,6 +5436,8 @@ class Service:
             value = self.reasoning_budget_tokens
             if not value and not self.reasoning_budget_configured and getattr(self, "family", None)=="gemma4":
                 effort=(req.get("reasoning") or {}).get("effort") if isinstance(req.get("reasoning"),dict) else None
+                if effort in (None, "") and isinstance(req.get("output_config"), dict):
+                    effort = req["output_config"].get("effort")
                 effort=str(req.get("reasoning_effort") or effort or "medium").strip().lower()
                 value={"none":0,"off":0,"disabled":0,"false":0,"minimal":512,"low":1024,"medium":2048,"high":4096,"xhigh":8192,"max":8192,"maximum":8192}.get(effort,2048)
             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
@@ -5681,14 +5997,23 @@ class Service:
         if effort:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
-                if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
+                r_obj = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else None
+                has_r_effort = r_obj is not None and r_obj.get("effort") not in (None, "")
+                if req.get("reasoning_effort") in (None, "") and not has_r_effort and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
-            elif not req.get("thinking") and not req.get("output_config"):
-                if effort == "none":
-                    req["thinking"] = {"type": "disabled"}
-                else:
-                    req["output_config"] = {"effort": effort}
+            else:
+                thinking = req.get("thinking") if isinstance(req.get("thinking"), dict) else {}
+                t_type = thinking.get("type")
+                oc = req.get("output_config") if isinstance(req.get("output_config"), dict) else {}
+                has_effort = oc.get("effort") not in (None, "")
+                has_budget = bool(thinking.get("budget_tokens"))
+                if not has_effort and t_type not in ("disabled", "between_tools") and not has_budget:
+                    if effort == "none":
+                        if not t_type:
+                            req["thinking"] = {"type": "disabled"}
+                    else:
+                        req["output_config"] = {**oc, "effort": effort}
         return req
 
     def start_telemetry(self):
@@ -5865,6 +6190,7 @@ class Service:
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "queue_scheduler": self.smart_queue.snapshot(),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -6897,7 +7223,7 @@ class Service:
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
@@ -6990,27 +7316,16 @@ class Service:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
             if not par:
-                # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
-                # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
-                # a client that left while queued gives its place up instead of taking the turn only to cancel there
-                got = False
-                while not got:
-                    if cancel.is_set():
-                        raise QueueCancelled("the client disconnected while waiting for the engine")
-                    left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
-                    if left <= 0:
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
-                    if got:
-                        if cancel.is_set():
-                            self.fifo.release()
-                            raise QueueCancelled("the client disconnected while waiting for the engine")
-                        if deadline is not None and time.monotonic() >= deadline:
-                            self.fifo.release()
-                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.callback(self.fifo.release)
-                    else:
-                        yield "ping", None
+                # #1619 + SmartRequestQueue: keep-alives every QUEUE_BEAT_S, KV-affinity + short fast-lane + starvation guard + fast cancel pruning
+                with contextlib.closing(self.smart_queue.wait_turn(
+                    ids=ids, cancel=cancel, deadline=deadline, beat_s=QUEUE_BEAT_S,
+                )) as q_wait:
+                    for q_kind, q_val in q_wait:
+                        if q_kind == "ping":
+                            yield "ping", None
+                        elif q_kind == "admitted":
+                            turn.callback(q_val)
+                            break
             with turn:
                 try:
                     with self.status_lock:
@@ -7836,6 +8151,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
+    custom_names = {t["name"] for t in (tools or []) if isinstance(t, dict) and t.get("_strata_kind") == "custom"}
+    streamed_custom = set()
     last_pp = None
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
@@ -7869,18 +8186,46 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
+                if ev.call.name in custom_names:
+                    streamed_custom.add(ev.call.id)
+                    yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "custom",
+                                                 "custom": {"name": ev.call.name, "input": ""}}]})
+                else:
+                    yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
+                                                 "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
+                if ev.call.id in streamed_custom:
+                    continue
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
+                if ev.call.id in streamed_custom:
+                    args = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
+                    if isinstance(args.get("input"), str):
+                        val = args["input"]
+                    elif len(args) == 1 and isinstance(next(iter(args.values())), str):
+                        val = next(iter(args.values()))
+                    else:
+                        val = json.dumps(ev.call.arguments, ensure_ascii=False)
+                    yield from first()
+                    yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "custom": {"input": val}}]})
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
                 yield from first()
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                if ev.call.name in custom_names:
+                    args = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
+                    if isinstance(args.get("input"), str):
+                        val = args["input"]
+                    elif len(args) == 1 and isinstance(next(iter(args.values())), str):
+                        val = next(iter(args.values()))
+                    else:
+                        val = json.dumps(ev.call.arguments, ensure_ascii=False)
+                    yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "custom",
+                                                 "custom": {"name": ev.call.name, "input": val}}]})
+                else:
+                    yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
+                                                 "function": {"name": ev.call.name,
+                                                              "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
                 calls += 1
         else:
             answered_done = True
@@ -7974,13 +8319,24 @@ def structured_chunks(chunks, validator):
 # ------------------------------------------------------------------------------------------------ Anthropic
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
+    display = anthropic_thinking_display(req)
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
+    thinking_buf: list[str] = []
+    omitted_sent = False
 
     def close():
-        return ("content_block_stop", {"type": "content_block_stop", "index": index})
+        nonlocal open_kind, omitted_sent
+        if open_kind == "thinking":
+            sig = encode_thinking_signature("".join(thinking_buf))
+            thinking_buf.clear()
+            omitted_sent = False
+            yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                          "delta": {"type": "signature_delta", "signature": sig}}
+        open_kind = None
+        yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
@@ -7996,6 +8352,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
+                if open_kind == "tool_use":
+                    yield from close()
                 continue
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
@@ -8005,17 +8363,27 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
-                    yield close()
+                    yield from close()
                 index += 1
                 open_kind = want
+                if want == "thinking":
+                    thinking_buf.clear()
+                    omitted_sent = False
                 block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
                          "text": {"type": "text", "text": ""},
                          "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
                                       ev.call.name if ev.call else "", "input": {}}}[want]
                 yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if want == "thinking":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "thinking_delta", "thinking": ev.text}}
+                thinking_buf.append(ev.text)
+                if display == "omitted":
+                    if not omitted_sent:
+                        omitted_sent = True
+                        yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                      "delta": {"type": "thinking_delta", "thinking": ""}}
+                else:
+                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                  "delta": {"type": "thinking_delta", "thinking": ev.text}}
             elif want == "text":
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                               "delta": {"type": "text_delta", "text": ev.text}}
@@ -8027,7 +8395,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
             if open_kind is not None:
-                yield close()
+                yield from close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
@@ -8037,7 +8405,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             reused = max(0, min(x.get("reused") or 0, whole - 1))
             read_now = whole - reused
             delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
-                           "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
+                           "usage": {"input_tokens": 1, "cache_creation_input_tokens": max(0, read_now - 1),
                                      "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
             if x.get("rejected_tool_calls"):
                 delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
@@ -8760,13 +9128,33 @@ def make_handler(svc: Service):
                     # meta.llamaswap.max_output_tokens.  Without them a client guesses (1,024, 32k, or its own default)
                     # the context size under the names other APIs use too (vLLM's max_model_len, OpenRouter's
                     # context_length), so a client that sizes its window from /v1/models reads it
+                    caps = getattr(getattr(svc, "template", None), "caps", None) or {}
                     model = {"id": svc.model, "object": "model", "created": created, "owned_by": "strata",
                              "status": {"value": "loaded"},
                              "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
                              "limit": {"context": ctx, "output": cap},
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
-                                              "output_modalities": ["text"]}}
+                                              "output_modalities": ["text"]},
+                             "capabilities": {
+                                 "tool_calling": bool(caps.get("supports_tools", True)),
+                                 "parallel_tool_calls": bool(caps.get("supports_parallel_tool_calls", True)),
+                                 "streaming": True,
+                                 "structured_outputs": True,
+                                 "vision": svc.has_vision(),
+                                 "reasoning": True,
+                                 "supports": {
+                                     "tool_calls": bool(caps.get("supports_tool_calls", True)),
+                                     "parallel_tool_calls": bool(caps.get("supports_parallel_tool_calls", True)),
+                                     "streaming": True,
+                                     "structured_outputs": True,
+                                     "vision": svc.has_vision(),
+                                 },
+                             },
+                             "supported_parameters": [
+                                 "tools", "tool_choice", "parallel_tool_calls",
+                                 "response_format", "reasoning_effort", "stop", "temperature", "top_p",
+                             ]}
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True

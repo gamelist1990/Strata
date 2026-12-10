@@ -145,6 +145,7 @@ void moe_combine_peer16(const float* D, const int32_t* slot, const float* w, con
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 /// dst[0, n) = FP32 of the FP16 src[0, n) (n a multiple of 8, 16-byte aligned; src may be mapped host memory)
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream);
+void bf16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).

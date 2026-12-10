@@ -3462,6 +3462,15 @@ __global__ void f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __
     dst[2 * i] = make_float4(a.x, a.y, b.x, b.y);
     dst[2 * i + 1] = make_float4(c.x, c.y, e.x, e.y);
 }
+__global__ void bf16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __restrict__ src, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // eight values
+    if (i >= n8) return;
+    const uint4 v = src[i];
+    auto lo = [](uint32_t w) { return __uint_as_float((w & 0xffffu) << 16); };
+    auto hi = [](uint32_t w) { return __uint_as_float(w & 0xffff0000u); };
+    dst[2 * i]     = make_float4(lo(v.x), hi(v.x), lo(v.y), hi(v.y));
+    dst[2 * i + 1] = make_float4(lo(v.z), hi(v.z), lo(v.w), hi(v.w));
+}
 }  // namespace
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
@@ -3486,6 +3495,12 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
     f16_to_f32_wide_kernel<<<blocks_for(n / 8), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<float4*>(dst),
                                                                                     reinterpret_cast<const uint4*>(src), n / 8);
     check("f16_to_f32_wide");
+}
+void bf16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_to_f32_wide_kernel<<<blocks_for(n / 8), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<float4*>(dst),
+                                                                                     reinterpret_cast<const uint4*>(src), n / 8);
+    check("bf16_to_f32_wide");
 }
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                       const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
