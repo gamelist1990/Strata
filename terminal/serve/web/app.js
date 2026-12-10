@@ -662,7 +662,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
       modePill.hidden = true;
     }
   }
-  let label = tr("engine.waiting", "Waiting for a request"), detail = "", pct = 0;
+  let label = tr("engine.waiting", "Waiting for a request"), detail = "", pct = 0, cachedPct = 0, readNewPct = 0;
   let phaseTag = "", phaseKey = "", rateTag = "";
   if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
     label = tr("engine.loading", "Loading");
@@ -682,8 +682,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     phaseKey = "reading";
     prog.dataset.tone = "info";
     if (live.prompt_total) {
-      pct = (100 * live.prompt_read) / live.prompt_total;
-      detail = tr("engine.tokensPct", "{read} / {total} tokens · {pct}%", {read: fmt(live.prompt_read), total: fmt(live.prompt_total), pct: fmt(pct)});
+      const reused = Math.max(0, Number(live.reused || 0));
+      const readTok = Math.max(reused, Number(live.prompt_read || 0));
+      pct = Math.min(100, (100 * readTok) / live.prompt_total);
+      cachedPct = Math.min(100, (100 * reused) / live.prompt_total);
+      readNewPct = Math.min(100 - cachedPct, (100 * Math.max(0, readTok - reused)) / live.prompt_total);
+      const hitSuffix = reused > 0 ? ` · KV HIT ${Math.round(cachedPct)}%` : "";
+      detail = tr("engine.tokensPct", "{read} / {total} tokens · {pct}%", {read: fmt(readTok), total: fmt(live.prompt_total), pct: fmt(pct)}) + hitSuffix;
     } else {
       detail = tr("cc.tokens", "{n} tokens", {n: fmt(live.prompt_tokens)});
     }
@@ -717,7 +722,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     ratePill.textContent = rateTag;
     ratePill.hidden = !rateTag;
   }
-  $("state-bar").style.width = `${pct}%`;
+  const barCached = $("state-bar-cached");
+  if (barCached) barCached.style.width = live.state === "reading" ? `${cachedPct}%` : "0%";
+  $("state-bar").style.width = live.state === "reading" ? `${readNewPct}%` : `${pct}%`;
 
   const singleRow = $("state-single-row");
   const pDeck = $("parallel-deck");
@@ -727,10 +734,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     pDeck.hidden = !isParallelDeck;
     if (isParallelDeck) {
       const slots = Array.isArray(live.slots) ? live.slots : [];
-      const activeCnt = Number(live.parallel_slots_active ?? slots.filter(s => s.state && s.state !== "idle").length);
+      const activeSlots = slots.filter(s => s.state && s.state !== "idle");
+      const activeCnt = Number(live.parallel_slots_active ?? activeSlots.length);
+      const idleCnt = Math.max(0, parN - activeCnt);
       const summaryEl = $("parallel-deck-summary");
       if (summaryEl) {
-        summaryEl.textContent = `並列実行デッキ · ${activeCnt} / ${parN} スロット稼働`;
+        summaryEl.textContent = activeCnt > 0
+          ? `動的並列実行 · ${activeCnt} / ${parN} 稼働中`
+          : `動的並列待機 · 最大 ${parN} 並列 (オンデマンド確保)`;
       }
       const aggEl = $("parallel-deck-agg");
       if (aggEl) {
@@ -747,10 +758,19 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
       if (ctxEl) {
         const maxCtx = Number(eng?.max_context || 0);
         if (maxCtx >= 1024) {
-          ctxEl.textContent = `各スロット ${Math.round(maxCtx / 1024)}K 弾性KV`;
+          ctxEl.textContent = `各 ${Math.round(maxCtx / 1024)}K 弾性KV`;
           ctxEl.hidden = false;
         } else {
           ctxEl.hidden = true;
+        }
+      }
+      const idleEl = $("parallel-deck-idle");
+      if (idleEl) {
+        if (idleCnt > 0 && activeCnt > 0) {
+          idleEl.textContent = `空き ${idleCnt} スロット · 0 MiB 待機`;
+          idleEl.hidden = false;
+        } else {
+          idleEl.hidden = true;
         }
       }
       const qEl = $("parallel-deck-queue");
@@ -769,56 +789,66 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
         if (txt != null) el.textContent = txt;
         return el;
       };
-      const slotList = slots.length ? slots : Array.from({length: parN}, (_, i) => ({slot: i, state: "idle"}));
-      $("parallel-slots").replaceChildren(...slotList.map((slot, idx) => {
-        const st = slot.state || "idle";
-        const card = mkP("li", "nslot-card");
-        card.dataset.state = st;
-        const head = mkP("div", "nslot-head");
-        const title = mkP("div", "nslot-title", `Slot ${(slot.slot ?? idx) + 1}`);
-        const pillTxt = st === "reading" ? "読込中" : st === "generating" ? "生成中" : "待機中";
-        title.append(mkP("span", `nslot-pill${st === "reading" ? " nslot-pill--reading" : st === "generating" ? " nslot-pill--generating" : ""}`, pillTxt));
-        if (slot.reused > 0 && slot.prompt_tokens > 0) {
-          title.append(mkP("span", "nslot-hit", `KV ${Math.round(100 * slot.reused / slot.prompt_tokens)}%`));
-        }
-        const elapsed = mkP("span", "muted", slot.elapsed_s != null ? `${fmt(slot.elapsed_s, 1)}s` : "–");
-        head.append(title, elapsed);
-        card.append(head);
+      if (activeSlots.length === 0) {
+        const empty = mkP("li", "parallel-deck__empty");
+        const left = mkP("span");
+        left.append(mkP("strong", null, "待機中"), document.createTextNode(" · リクエスト到着時にスロットを動的確保し、完了後に即時解放します"));
+        const right = mkP("span", null, `アイドル KV 0 MiB · 最大 ${parN} 並列`);
+        empty.append(left, right);
+        $("parallel-slots").replaceChildren(empty);
+      } else {
+        $("parallel-slots").replaceChildren(...activeSlots.map((slot, idx) => {
+          const st = slot.state || "reading";
+          const card = mkP("li", "nslot-card");
+          card.dataset.state = st;
+          const head = mkP("div", "nslot-head");
+          const title = mkP("div", "nslot-title", `Slot ${(slot.slot ?? idx) + 1}`);
+          const pillTxt = st === "reading" ? "読込中" : "生成中";
+          title.append(mkP("span", `nslot-pill${st === "reading" ? " nslot-pill--reading" : " nslot-pill--generating"}`, pillTxt));
+          if (slot.reused > 0 && slot.prompt_tokens > 0) {
+            title.append(mkP("span", "nslot-hit", `KV HIT ${Math.round(100 * slot.reused / slot.prompt_tokens)}%`));
+          }
+          const elapsed = mkP("span", "muted", slot.elapsed_s != null ? `${fmt(slot.elapsed_s, 1)}s` : "–");
+          head.append(title, elapsed);
+          card.append(head);
 
-        const bar = mkP("div", "nslot-bar");
-        if (st === "reading" && slot.prompt_tokens > 0) {
-          const cPct = Math.min(100, 100 * (slot.reused || 0) / slot.prompt_tokens);
-          const rPct = Math.min(100 - cPct, 100 * Math.max(0, (slot.prompt_read || 0) - (slot.reused || 0)) / slot.prompt_tokens);
-          const bc = mkP("div", "nslot-bar__cached"); bc.style.width = `${cPct}%`;
-          const ba = mkP("div", "nslot-bar__active"); ba.style.width = `${rPct}%`;
-          bar.append(bc, ba);
-        } else if (st === "generating") {
-          const gPct = slot.max_tokens ? Math.min(100, 100 * (slot.generated || 0) / slot.max_tokens) : 100;
-          const bg = mkP("div", "nslot-bar__gen"); bg.style.width = `${gPct}%`;
-          bar.append(bg);
-        }
-        card.append(bar);
+          const bar = mkP("div", "nslot-bar");
+          if (st === "reading" && slot.prompt_tokens > 0) {
+            const reused = Math.max(0, Number(slot.reused || 0));
+            const readTok = Math.max(reused, Number(slot.prompt_read || 0));
+            const cPct = Math.min(100, 100 * reused / slot.prompt_tokens);
+            const rPct = Math.min(100 - cPct, 100 * Math.max(0, readTok - reused) / slot.prompt_tokens);
+            const bc = mkP("div", "nslot-bar__cached"); bc.style.width = `${cPct}%`;
+            const ba = mkP("div", "nslot-bar__active"); ba.style.width = `${rPct}%`;
+            bar.append(bc, ba);
+          } else if (st === "generating") {
+            const gPct = slot.max_tokens ? Math.min(100, 100 * (slot.generated || 0) / slot.max_tokens) : 100;
+            const bg = mkP("div", "nslot-bar__gen"); bg.style.width = `${gPct}%`;
+            bar.append(bg);
+          }
+          card.append(bar);
 
-        const meta = mkP("div", "nslot-meta");
-        if (st === "idle") {
-          meta.append(mkP("span", null, "空きスロット (256K 対応)"));
-        } else {
+          const meta = mkP("div", "nslot-meta");
           const addM = (k, v) => {
             const sp = mkP("span");
             sp.append(document.createTextNode(`${k} `), mkP("strong", null, v));
             meta.append(sp);
           };
-          if (slot.prompt_tokens != null) addM("Prompt", `${fmt(slot.prompt_read ?? slot.prompt_tokens)} / ${fmt(slot.prompt_tokens)}`);
+          if (slot.prompt_tokens != null) {
+            const readTok = st === "reading" ? Math.max(Number(slot.reused || 0), Number(slot.prompt_read || 0)) : slot.prompt_tokens;
+            addM("Prompt", `${fmt(readTok)} / ${fmt(slot.prompt_tokens)}`);
+          }
+          if (slot.reused > 0) addM("Cache", `${fmt(slot.reused)} tok`);
           if (st === "generating") {
             addM("Gen", slot.max_tokens ? `${fmt(slot.generated)} / ${fmt(slot.max_tokens)}` : fmt(slot.generated));
             if (slot.tok_s != null) addM("速度", `${fmt(slot.tok_s, 1)} tok/s`);
           } else if (slot.prefill_tok_s != null) {
             addM("Prefill", `${fmt(slot.prefill_tok_s, 0)} tok/s`);
           }
-        }
-        card.append(meta);
-        return card;
-      }));
+          card.append(meta);
+          return card;
+        }));
+      }
     }
   }
   const native = live.native;

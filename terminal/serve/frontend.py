@@ -2408,7 +2408,7 @@ class OutputParser:
         shift = len(prefix)
         self.buf = prefix + self.buf
         self.sp += shift
-        if self.ss == "str" and self.sval_started:
+        if self.ss in ("str", "maybe_str") and self.sval_started:
             self.svstart += shift
         if self._call_end_checked >= 0:
             self._call_end_checked += shift
@@ -2419,7 +2419,7 @@ class OutputParser:
     def _compact_scan_body(self) -> None:
         """Move streamed, consumed call text out of the string that grows on every token."""
         cut = self.sp
-        if self.ss == "str" and self.sval_started:
+        if self.ss in ("str", "maybe_str") and self.sval_started:
             # the open string value is walked from its start (param_end over buf[svstart:]) each time a closer may have arrived: its text stays in
             # self.buf, so only what lies before it can move out (cutting at sp left svstart negative: buf[svstart:] then read the end of the
             # buffer, and the value's </parameter> was not seen once the scan position passed 4096)
@@ -2429,7 +2429,7 @@ class OutputParser:
         self._scan_parts.append(self.buf[:cut])
         self.buf = self.buf[cut:]
         self.sp -= cut
-        if self.ss == "str" and self.sval_started:
+        if self.ss in ("str", "maybe_str") and self.sval_started:
             self.svstart -= cut
         if self._call_end_checked >= 0:
             self._call_end_checked = max(0, self._call_end_checked - cut)
@@ -2447,6 +2447,11 @@ class OutputParser:
         self._function_end_checked = -1 if end >= 0 else len(self.buf)
         return end
 
+    def _schema_props(self, name: str) -> dict:
+        schema = self.schemas.get(name) or {}
+        params = schema.get("parameters") or schema.get("input_schema") or {}
+        return params.get("properties") or {} if isinstance(params, dict) else {}
+
     def _call_names(self):
         """#6032 R4 (recover): the declared parameters of the tool the call in self.buf names, for call_end's walk."""
         if not self.recover:
@@ -2456,7 +2461,7 @@ class OutputParser:
             return None
         name = m.group(1).strip()
         name = self.aliases.get(name, name)
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        props = self._schema_props(name)
         return set(props) or None
 
     def _wrapped_call_end(self) -> int:
@@ -2498,7 +2503,7 @@ class OutputParser:
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
                 self.scall = ToolCall(name=name, arguments={})
-                props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+                props = self._schema_props(name)
                 self.sdeclared = {k: declared_type(v) for k, v in props.items()}
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
@@ -2510,7 +2515,7 @@ class OutputParser:
                 got = None
                 if self.recover and stripped.startswith("{") and not self.sset:
                     # #6022: `<function=T>{"k": v}</function>`: the JSON object is the call's arguments (as parse_tool_call reads it), held until whole
-                    props = ((self.schemas.get(self.scall.name) or {}).get("parameters") or {}).get("properties") or {}
+                    props = self._schema_props(self.scall.name)
                     whole = json_args(ARGS_START + stripped, props)
                     if whole is None:
                         return out
@@ -2525,7 +2530,7 @@ class OutputParser:
                 if self.recover and (stripped.startswith(ARGS_START) or (stripped and ARGS_START.startswith(stripped))):
                     # #6032 R3: the arguments as one JSON object: held until it is whole, then sent with the call's
                     # other non-string values when it closes (as parse_tool_call reads it); a cut one sends nothing
-                    props = ((self.schemas.get(self.scall.name) or {}).get("parameters") or {}).get("properties") or {}
+                    props = self._schema_props(self.scall.name)
                     whole = json_args(stripped, props) if stripped.startswith(ARGS_START) else None
                     if whole is None:
                         return out
@@ -2573,11 +2578,14 @@ class OutputParser:
                             self.sheld[pname] = v
                             self.sset.add(pname)
                         continue
-                    if pname is not None and _declares(self.sdeclared.get(pname), "string") and not _declares(self.sdeclared.get(pname), "null"):
+                    declared = self.sdeclared.get(pname) if pname is not None else None
+                    if pname is not None and _declares(declared, "string") and not _declares(declared, "null"):
                         self.sset.add(pname)
                         args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ':"')
                         self.sfirst = False
                         self.ss, self.sval_started = "str", False
+                    elif pname is not None and (declared is None or _declares(declared, "string")):
+                        self.ss, self.sval_started = "maybe_str", False
                     else:
                         self.ss = "raw"
                 elif stripped.startswith("</function>"):
@@ -2585,6 +2593,53 @@ class OutputParser:
                     self.ss = "function_done"
                 else:
                     return out          # a tag still arriving (or trailing text): wait
+            elif self.ss == "maybe_str":
+                if not rest:
+                    return out
+                lead = 1 if rest.startswith("\n") else 0
+                body = rest[lead:]
+                declared = self.sdeclared.get(self.sraw_pname)
+                closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                end = param_end(body, self._final, name=self.spname, allow_reopen=True,
+                                names=self.snames, closer=self.scloser) if any(c in body for c in closers) else -1
+                if end >= 0:
+                    value = body[:end]
+                    if value.endswith("\n"):
+                        value = value[:-1]
+                    v = coerce_value(value, declared)
+                    if v is not _SKIP:
+                        self.sheld.pop(self.sraw_pname, None)
+                        self.sheld[self.sraw_pname] = v
+                        self.sset.add(self.sraw_pname)
+                    self.sp += lead + end + close_len(body, end, self.scloser)
+                    self.ss = "between"
+                    continue
+                safe_len = min(k for k in (body.find(c) for c in closers) if k >= 0) if end == -2 \
+                    else len(body) - self._hold(body, closers)
+                probe = body[:safe_len]
+                stripped_probe = probe.lstrip()
+                if not stripped_probe:
+                    return out
+                low = stripped_probe.lower()
+                low_trim = stripped_probe.rstrip().lower()
+                if declared is not None:
+                    if "null".startswith(low) or "none".startswith(low) or low_trim in ("null", "none"):
+                        return out
+                else:
+                    if stripped_probe[0] in '{["-0123456789':
+                        self.ss = "raw"
+                        continue
+                    if (any(lit.startswith(low) for lit in ("true", "false", "null", "none"))
+                            or low_trim in ("true", "false", "null", "none")):
+                        return out
+                self.sp += lead
+                self.sval_started = True
+                self.svstart = self.sp
+                self.sset.add(self.sraw_pname)
+                args(("" if self.sfirst else ",") + json.dumps(self.sraw_pname, ensure_ascii=False) + ':"')
+                self.sfirst = False
+                self.ss = "str"
+                continue
             elif self.ss == "str":
                 if not self.sval_started:
                     if not rest:
@@ -2648,7 +2703,7 @@ class OutputParser:
         tail = ""
         if self.ss == "str":
             tail += '"'
-        elif self.ss == "raw" and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
+        elif self.ss in ("raw", "maybe_str") and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
             self.sheld.pop(self.sraw_pname, None)
             self.sheld[self.sraw_pname] = self.buf[self.sp:].strip("\n")
         held = self.sheld

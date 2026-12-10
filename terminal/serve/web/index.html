@@ -150,13 +150,14 @@
             <span class="state-rate-pill" id="state-rate-pill" hidden></span>
           </span>
         </div>
-        <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        <div class="st-progress" id="state-progress"><div class="st-progress__bar st-progress__bar--cached" id="state-bar-cached" style="width:0%"></div><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
         <div id="parallel-deck" class="parallel-deck" hidden>
           <div class="parallel-deck__head">
             <span class="parallel-deck__summary" id="parallel-deck-summary"></span>
             <div class="parallel-deck__pills">
               <span class="parallel-deck__pill parallel-deck__pill--agg" id="parallel-deck-agg" hidden></span>
               <span class="parallel-deck__pill" id="parallel-deck-ctx" hidden></span>
+              <span class="parallel-deck__pill parallel-deck__pill--idle" id="parallel-deck-idle" hidden></span>
               <span class="parallel-deck__pill parallel-deck__pill--warn" id="parallel-deck-queue" hidden></span>
             </div>
           </div>

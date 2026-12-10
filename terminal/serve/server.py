@@ -2576,13 +2576,16 @@ class StrataEngine:
                     head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
                             else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
+                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0,
+                            "reused": 0, "max_tokens": left, "prefill_tok_s": None, "generated": 0,
                             "started": began, "first_token": None}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    self.progress, self.progress_ms, self.reused = None, 0, 0
+                    self.prefill_tok_s_mean = None
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
@@ -2610,8 +2613,13 @@ class StrataEngine:
 
                     def note_progress():
                         # the terminal layer's live prompt counter (the batch admission path)
-                        if self.progress and live["state"] == "reading":
-                            live["prompt_read"] = self.progress[0]
+                        if live["state"] == "reading":
+                            if self.reused:
+                                live["reused"] = self.reused
+                            if self.progress:
+                                live["prompt_read"] = self.progress[0]
+                            if self.prefill_tok_s_mean is not None:
+                                live["prefill_tok_s"] = round(self.prefill_tok_s_mean, 1)
                     try:
                         for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
                                                want_lp=want_lp, lines_q=lines_q):
@@ -2955,6 +2963,9 @@ class StrataEngine:
             ft = r.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                         "reused": int(r.get("reused") or 0),
+                         "max_tokens": r.get("max_tokens"),
+                         "prefill_tok_s": r.get("prefill_tok_s") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
@@ -4964,12 +4975,18 @@ _MOE_BATCH_PARALLEL_ENV = {
     "STRATA_SLOT_COPY_DIRECT": "1",
     "STRATA_SLOT_COPY_BATCHSYNC": "1",
     "STRATA_SLOT_CKPT_KV_DIRECT": "1",
-    "STRATA_KV_GROW_INIT_BATCH": "4096",
-    "STRATA_KV_GROW_INIT": "4096",
+    "STRATA_KV_GROW_INIT_BATCH": "0",
+    "STRATA_KV_GROW_INIT": "0",
     "STRATA_KV_GROW_STEP": "8192",
-    "STRATA_KV_GROW_FLOOR": "64",
+    "STRATA_KV_GROW_FLOOR": "0",
     "STRATA_KV_GROW_HOLD": "0",
     "STRATA_KV_GROW_DEMOTE_RAM": "1",
+    "STRATA_PREFILL_LAYER_MAJOR": "1",
+    "STRATA_PREFILL_LM_R": "auto",
+    "STRATA_PREFILL_LM_TOKENS": "24576",
+    "STRATA_PREFILL_LM_MARGIN_MIB": "48",
+    "STRATA_MMQ_TIER_SORT": "1",
+    "STRATA_PREFILL_CPU_SHARE_BATCH": "1",
 }
 _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_VERIFY_DEVICE_HITS": "1",
@@ -4978,9 +4995,14 @@ _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_BATCH_TOKEN_BUDGET": "0",
     "STRATA_BATCH_MAX_GRAPHS": "0",
     "STRATA_GRAPH_VRAM_FLOOR_MIB": "0",
-    "STRATA_KV_GROW_INIT": "16384",
+    "STRATA_KV_GROW_INIT": "4096",
     "STRATA_KV_GROW_STEP": "8192",
     "STRATA_KV_GROW_DEMOTE_RAM": "1",
+    "STRATA_PREFILL_LAYER_MAJOR": "1",
+    "STRATA_PREFILL_LM_R": "auto",
+    "STRATA_PREFILL_LM_TOKENS": "24576",
+    "STRATA_PREFILL_LM_MARGIN_MIB": "48",
+    "STRATA_MMQ_TIER_SORT": "1",
 }
 
 
@@ -5062,11 +5084,13 @@ def _resolve_parallel_profile(profile: dict, parallel: int | None = None) -> dic
 
     if p_opt and is_qwen4:
         args = _strip_cli_flags(args, {"--batch-mtp"}, {"--batch", "--slots", "--parallel"})
+        args = _set_cli_flag(args, "--vram-reserve-mib", "256")
+        args = _set_cli_flag(args, "--adapt-async", "1")
         if desired <= 1:
             env_out.update(_MOE_SOLO_PARALLEL_ENV)
         else:
-            # Per-slot elastic VMM KV (--kv-grow) + shared RoPE: every parallel slot keeps full 256K context
-            # while initially mapping only 4096 cells/slot (~42 MiB/slot) and growing/trimming on demand.
+            # Ephemeral 0-cell elastic VMM KV + elastic idx_pooled + shared RoPE: every parallel slot keeps
+            # full 256K context while idle slots map 0 cells (0 MiB KV / 0 MiB idx_pooled) and grow/trim on demand.
             if "--kv-grow" not in args:
                 args.append("--kv-grow")
             base_ctx = profile.get("context")
@@ -8588,8 +8612,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         if kind == "event":
             ev: Event = x
             if ev.kind == "tool_args":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "input_json_delta", "partial_json": ev.text}}
+                if open_kind == "tool_use" and ev.text:
+                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                  "delta": {"type": "input_json_delta", "partial_json": ev.text}}
                 continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
