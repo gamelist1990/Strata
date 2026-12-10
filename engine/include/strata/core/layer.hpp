@@ -305,6 +305,14 @@ int64_t qsa_kv_elastic_need(int64_t cells);
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+/// Per-session elastic K/V helpers (operate only on `states[0..count)` whose `kv_elastic >= 0`, enabling `--kv-grow`
+/// with `--batch` so each slot grows independently up to full `max_context` without mapping idle slots).
+int64_t qsa_kv_elastic_cells_states(const QsaState* states, int64_t count);
+int64_t qsa_kv_elastic_need_states(const QsaState* states, int64_t count, int64_t cells);
+bool qsa_kv_elastic_grow_states(const QsaState* states, int64_t count, int64_t cells,
+                                const std::function<VmmChunk()>& take);
+int64_t qsa_kv_elastic_shrink_states(const QsaState* states, int64_t count, int64_t cells,
+                                     const std::function<void(VmmChunk)>& give);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();

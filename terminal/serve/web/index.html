@@ -124,9 +124,13 @@
   <!-- ============================ Monitor ============================ -->
   <section class="view view--monitor" id="view-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor" hidden>
     <div class="monitor">
-      <div class="st-card state-card">
+      <div class="st-card state-card" id="state-card" data-state="idle">
         <div class="state-card__head">
-          <span class="card-title" data-i18n="idx.modelState">Model state</span>
+          <div class="state-card__title-wrap">
+            <span class="state-dot" id="state-dot" aria-hidden="true"></span>
+            <span class="card-title" data-i18n="idx.modelState">Model state</span>
+            <span class="state-mode-pill" id="state-mode-pill" hidden></span>
+          </div>
           <span class="badges" id="state-badges">
             <span class="st-badge" data-s="idle" data-i18n="idx.idle">Idle</span>
             <span class="st-badge" data-s="unloaded" data-i18n="idx.unloaded">Unloaded</span>
@@ -136,8 +140,28 @@
             <span class="st-badge st-badge--error" data-s="error" data-i18n="idx.error">Error</span>
           </span>
         </div>
-        <div class="state-card__row"><span id="state-label" data-i18n="engine.waiting">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
+        <div class="state-card__row" id="state-single-row">
+          <span class="state-card__label-wrap">
+            <span id="state-label" data-i18n="engine.waiting">Waiting for a request</span>
+            <span class="state-phase-pill" id="state-phase-pill" hidden></span>
+          </span>
+          <span class="state-card__detail-wrap">
+            <span class="muted" id="state-detail"></span>
+            <span class="state-rate-pill" id="state-rate-pill" hidden></span>
+          </span>
+        </div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        <div id="parallel-deck" class="parallel-deck" hidden>
+          <div class="parallel-deck__head">
+            <span class="parallel-deck__summary" id="parallel-deck-summary"></span>
+            <div class="parallel-deck__pills">
+              <span class="parallel-deck__pill parallel-deck__pill--agg" id="parallel-deck-agg" hidden></span>
+              <span class="parallel-deck__pill" id="parallel-deck-ctx" hidden></span>
+              <span class="parallel-deck__pill parallel-deck__pill--warn" id="parallel-deck-queue" hidden></span>
+            </div>
+          </div>
+          <ul class="parallel-slots" id="parallel-slots"></ul>
+        </div>
         <div id="native-status" class="muted" hidden>
           <p id="native-summary"></p>
           <ul id="native-slots"></ul>
@@ -249,6 +273,10 @@
             </div>
           </div>
           <div class="eval-opt-row">
+            <label class="eval-opt-field" id="eval-parallel-field" hidden>
+              <span class="eval-opt-label">並列数</span>
+              <select class="st-input eval-ctl" id="eval-parallel"></select>
+            </label>
             <label class="eval-opt-field">
               <span class="eval-opt-label">思考レベル</span>
               <select class="st-input eval-ctl eval-effort-select" id="eval-effort">

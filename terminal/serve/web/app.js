@@ -639,12 +639,31 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
   const imageNow = imageLive(live);
   const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
+  const stateCard = $("state-card");
+  if (stateCard) stateCard.dataset.state = on || "idle";
   for (const b of document.querySelectorAll("#state-badges .st-badge")) {
     const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
     b.classList.toggle("on", lit);
   }
   const prog = $("state-progress");
+  const modePill = $("state-mode-pill");
+  const phasePill = $("state-phase-pill");
+  const ratePill = $("state-rate-pill");
+  const parN = Number(live.parallel || 0);
+  const isParallelDeck = !live.native && parN > 1;
+  if (modePill) {
+    if (isParallelDeck) {
+      modePill.textContent = `${parN} 並列モード`;
+      modePill.hidden = false;
+    } else if (live.native && live.native.slots_capacity > 1) {
+      modePill.textContent = `${live.native.slots_capacity} 並列 (CUDA)`;
+      modePill.hidden = false;
+    } else {
+      modePill.hidden = true;
+    }
+  }
   let label = tr("engine.waiting", "Waiting for a request"), detail = "", pct = 0;
+  let phaseTag = "", phaseKey = "", rateTag = "";
   if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
     label = tr("engine.loading", "Loading");
     delete prog.dataset.tone;
@@ -659,6 +678,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     detail = tr("engine.unloadingDetail", "Freeing the GPU.");
   } else if (live.state === "reading") {
     label = tr("engine.readingPrompt", "Reading prompt");
+    phaseTag = "Prefill";
+    phaseKey = "reading";
     prog.dataset.tone = "info";
     if (live.prompt_total) {
       pct = (100 * live.prompt_read) / live.prompt_total;
@@ -666,11 +687,17 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     } else {
       detail = tr("cc.tokens", "{n} tokens", {n: fmt(live.prompt_tokens)});
     }
+    if (live.prefill_tok_s_mean != null) rateTag = `${fmt(live.prefill_tok_s_mean, 0)} tok/s`;
   } else if (live.state === "generating") {
+    const rawPhase = String(live.phase || "").toLowerCase();
     label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : tr("idx.generating", "Generating");
+    if (rawPhase.includes("think")) { phaseTag = "Thinking"; phaseKey = "thinking"; }
+    else if (rawPhase.includes("tool")) { phaseTag = "Tool Use"; phaseKey = "tool"; }
+    else { phaseTag = "Decode"; phaseKey = "generating"; }
     delete prog.dataset.tone;
     pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
-    detail = tr("engine.genDetail", "{n} tokens · {speed} tok/s", {n: fmt(live.generated), speed: fmt(live.tok_s, 1)});
+    detail = `${fmt(live.generated)}${live.max_tokens ? ` / ${fmt(live.max_tokens)}` : ""} tokens`;
+    if (live.tok_s != null) rateTag = `${fmt(live.tok_s, 1)} tok/s`;
   } else if (live.state === "unloaded") {
     label = tr("idx.unloaded", "Unloaded");
     delete prog.dataset.tone;
@@ -681,7 +708,119 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
   }
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
+  if (phasePill) {
+    phasePill.textContent = phaseTag;
+    phasePill.dataset.phase = phaseKey;
+    phasePill.hidden = !phaseTag;
+  }
+  if (ratePill) {
+    ratePill.textContent = rateTag;
+    ratePill.hidden = !rateTag;
+  }
   $("state-bar").style.width = `${pct}%`;
+
+  const singleRow = $("state-single-row");
+  const pDeck = $("parallel-deck");
+  if (singleRow) singleRow.hidden = isParallelDeck;
+  if (prog) prog.hidden = isParallelDeck;
+  if (pDeck) {
+    pDeck.hidden = !isParallelDeck;
+    if (isParallelDeck) {
+      const slots = Array.isArray(live.slots) ? live.slots : [];
+      const activeCnt = Number(live.parallel_slots_active ?? slots.filter(s => s.state && s.state !== "idle").length);
+      const summaryEl = $("parallel-deck-summary");
+      if (summaryEl) {
+        summaryEl.textContent = `並列実行デッキ · ${activeCnt} / ${parN} スロット稼働`;
+      }
+      const aggEl = $("parallel-deck-agg");
+      if (aggEl) {
+        const agg = live.aggregate_tok_s != null ? Number(live.aggregate_tok_s)
+          : slots.reduce((acc, s) => acc + (s.state === "generating" && s.tok_s ? Number(s.tok_s) : 0), 0);
+        if (agg > 0) {
+          aggEl.textContent = `合計 ${fmt(agg, 1)} tok/s`;
+          aggEl.hidden = false;
+        } else {
+          aggEl.hidden = true;
+        }
+      }
+      const ctxEl = $("parallel-deck-ctx");
+      if (ctxEl) {
+        const maxCtx = Number(eng?.max_context || 0);
+        if (maxCtx >= 1024) {
+          ctxEl.textContent = `各スロット ${Math.round(maxCtx / 1024)}K 弾性KV`;
+          ctxEl.hidden = false;
+        } else {
+          ctxEl.hidden = true;
+        }
+      }
+      const qEl = $("parallel-deck-queue");
+      if (qEl) {
+        const waitN = Number(live.queued || 0) + Number(live.waiting || 0);
+        if (waitN > 0) {
+          qEl.textContent = `${waitN} 件待機中`;
+          qEl.hidden = false;
+        } else {
+          qEl.hidden = true;
+        }
+      }
+      const mkP = (tag, cls, txt) => {
+        const el = document.createElement(tag);
+        if (cls) el.className = cls;
+        if (txt != null) el.textContent = txt;
+        return el;
+      };
+      const slotList = slots.length ? slots : Array.from({length: parN}, (_, i) => ({slot: i, state: "idle"}));
+      $("parallel-slots").replaceChildren(...slotList.map((slot, idx) => {
+        const st = slot.state || "idle";
+        const card = mkP("li", "nslot-card");
+        card.dataset.state = st;
+        const head = mkP("div", "nslot-head");
+        const title = mkP("div", "nslot-title", `Slot ${(slot.slot ?? idx) + 1}`);
+        const pillTxt = st === "reading" ? "読込中" : st === "generating" ? "生成中" : "待機中";
+        title.append(mkP("span", `nslot-pill${st === "reading" ? " nslot-pill--reading" : st === "generating" ? " nslot-pill--generating" : ""}`, pillTxt));
+        if (slot.reused > 0 && slot.prompt_tokens > 0) {
+          title.append(mkP("span", "nslot-hit", `KV ${Math.round(100 * slot.reused / slot.prompt_tokens)}%`));
+        }
+        const elapsed = mkP("span", "muted", slot.elapsed_s != null ? `${fmt(slot.elapsed_s, 1)}s` : "–");
+        head.append(title, elapsed);
+        card.append(head);
+
+        const bar = mkP("div", "nslot-bar");
+        if (st === "reading" && slot.prompt_tokens > 0) {
+          const cPct = Math.min(100, 100 * (slot.reused || 0) / slot.prompt_tokens);
+          const rPct = Math.min(100 - cPct, 100 * Math.max(0, (slot.prompt_read || 0) - (slot.reused || 0)) / slot.prompt_tokens);
+          const bc = mkP("div", "nslot-bar__cached"); bc.style.width = `${cPct}%`;
+          const ba = mkP("div", "nslot-bar__active"); ba.style.width = `${rPct}%`;
+          bar.append(bc, ba);
+        } else if (st === "generating") {
+          const gPct = slot.max_tokens ? Math.min(100, 100 * (slot.generated || 0) / slot.max_tokens) : 100;
+          const bg = mkP("div", "nslot-bar__gen"); bg.style.width = `${gPct}%`;
+          bar.append(bg);
+        }
+        card.append(bar);
+
+        const meta = mkP("div", "nslot-meta");
+        if (st === "idle") {
+          meta.append(mkP("span", null, "空きスロット (256K 対応)"));
+        } else {
+          const addM = (k, v) => {
+            const sp = mkP("span");
+            sp.append(document.createTextNode(`${k} `), mkP("strong", null, v));
+            meta.append(sp);
+          };
+          if (slot.prompt_tokens != null) addM("Prompt", `${fmt(slot.prompt_read ?? slot.prompt_tokens)} / ${fmt(slot.prompt_tokens)}`);
+          if (st === "generating") {
+            addM("Gen", slot.max_tokens ? `${fmt(slot.generated)} / ${fmt(slot.max_tokens)}` : fmt(slot.generated));
+            if (slot.tok_s != null) addM("速度", `${fmt(slot.tok_s, 1)} tok/s`);
+          } else if (slot.prefill_tok_s != null) {
+            addM("Prefill", `${fmt(slot.prefill_tok_s, 0)} tok/s`);
+          }
+        }
+        card.append(meta);
+        return card;
+      }));
+    }
+  }
   const native = live.native;
   $("native-status").hidden = !native;
   if (native) {
@@ -2233,6 +2372,7 @@ function renderMainModelsUI() {
   if ($("main-model-desc")) $("main-model-desc").textContent = pickedAbout?.description || "";
   if ($("o-drawer-model")) $("o-drawer-model").textContent = `${st.current_model_name || activeObj.model_name}${parBadge}`;
   syncMainModelButtons();
+  syncEvalParallelSelect();
 }
 
 function _canApplyModelChoice(selEl, parEl) {
@@ -2478,6 +2618,30 @@ function selectedEvalCategories() {
   return checked;
 }
 
+function syncEvalParallelSelect() {
+  const field = $("eval-parallel-field");
+  const sel = $("eval-parallel");
+  if (!field || !sel) return;
+  const st = mainModelsState;
+  const activeObj = st?.models?.find(m => m.id === st.active_model) || null;
+  const pOpt = Boolean(activeObj?.parallel_optimized);
+  const rawOpts = Array.isArray(activeObj?.parallel_options) && activeObj.parallel_options.length
+    ? activeObj.parallel_options.map(Number).filter(n => Number.isFinite(n) && n >= 1)
+    : (pOpt ? [1, 2, 3, 4, 5] : [Number(st?.active_parallel || activeObj?.parallel || 1)]);
+  const opts = [...new Set(rawOpts)].sort((a, b) => a - b);
+  const show = pOpt || opts.length > 1;
+  field.hidden = !show;
+  if (!show) return;
+  const prev = Number(sel.value);
+  const activePar = Number(st?.active_parallel || activeObj?.parallel || opts[0] || 1);
+  sel.replaceChildren(...opts.map(n => new Option(n === 1 ? "1 (単発)" : `${n} 並列`, String(n))));
+  if (Number.isFinite(prev) && opts.includes(prev)) {
+    sel.value = String(prev);
+  } else {
+    sel.value = String(opts.includes(activePar) ? activePar : opts[0]);
+  }
+}
+
 function getEvalRunOptions() {
   const cats = selectedEvalCategories();
   const effort = $("eval-effort") ? $("eval-effort").value : "default";
@@ -2485,12 +2649,19 @@ function getEvalRunOptions() {
   const mtRaw = $("eval-max-tokens") ? Number($("eval-max-tokens").value) : 2048;
   const max_tokens = unlimited ? 0 : (Number.isFinite(mtRaw) && mtRaw >= 128 ? Math.round(mtRaw) : 2048);
   const opts = { unlimited, max_tokens };
+  const parField = $("eval-parallel-field");
+  const parSel = $("eval-parallel");
+  if (parField && !parField.hidden && parSel) {
+    const pVal = Number(parSel.value);
+    if (Number.isFinite(pVal) && pVal >= 1) opts.parallel_slots = pVal;
+  }
   if (effort && effort !== "default") opts.reasoning_effort = effort;
   if (cats && cats.length > 0 && cats.length < 5) opts.categories = cats;
   return opts;
 }
 
 function syncEvalControls() {
+  syncEvalParallelSelect();
   const busy = !!lastEvalStatus?.running;
   const cats = selectedEvalCategories();
   const noCat = cats !== null && cats.length === 0;
@@ -2500,6 +2671,7 @@ function syncEvalControls() {
     const cnt = evalQuestions.filter(q => cats.includes(q.category)).length;
     $("eval-run-btn").textContent = cnt ? `ベンチマークを実行 (${cnt}問)` : "カテゴリを選択してください";
   }
+  if ($("eval-parallel")) $("eval-parallel").disabled = busy || mainModelSwitchBusy;
   if ($("eval-effort")) $("eval-effort").disabled = busy;
   if ($("eval-unlimited")) $("eval-unlimited").disabled = busy;
   if ($("eval-max-tokens")) $("eval-max-tokens").disabled = busy || unlimited;
@@ -2521,12 +2693,13 @@ async function startEval(extra, suffix) {
     const modelName = lastEvalStatus?.model || health?.model || "model";
     const opts = getEvalRunOptions();
     const isSingle = Array.isArray(extra?.question_ids) && extra.question_ids.length > 0;
+    const parTag = opts.parallel_slots && opts.parallel_slots > 1 ? `-p${opts.parallel_slots}` : "";
     const payload = {
       ...opts,
       ...extra,
-      label: modelName + suffix + (opts.unlimited ? "-unlim" : "") + (opts.reasoning_effort ? "-" + opts.reasoning_effort : ""),
+      label: modelName + suffix + parTag + (opts.unlimited ? "-unlim" : "") + (opts.reasoning_effort ? "-" + opts.reasoning_effort : ""),
       preset_id: activeEvalSet.id,
-      parallel_slots: "all",
+      parallel_slots: opts.parallel_slots || "all",
     };
     if (isSingle) delete payload.categories;
     if (lastEvalStatus) {

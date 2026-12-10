@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -96,10 +97,34 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool with_rope = true);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// When `share_rope` is non-null, every QSA layer borrows that state's read-only RoPE table (saving 64 MiB per
+/// batch slot at 256K context).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr);
+/// Per-session elastic K/V wrappers (operate only on `s`'s QSA pools).
+inline int64_t session_kv_elastic_cells(const SessionState& s) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0
+               ? qsa_kv_elastic_cells_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc)
+               : std::numeric_limits<int64_t>::max();
+}
+inline int64_t session_kv_elastic_need(const SessionState& s, int64_t cells) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0
+               ? qsa_kv_elastic_need_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc, cells)
+               : 0;
+}
+inline bool session_kv_elastic_grow(const SessionState& s, int64_t cells,
+                                    const std::function<VmmChunk()>& take) {
+    return s.qsa_states == nullptr || s.qsa_alloc <= 0 ||
+           qsa_kv_elastic_grow_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc, cells, take);
+}
+inline int64_t session_kv_elastic_shrink(const SessionState& s, int64_t cells,
+                                         const std::function<void(VmmChunk)>& give) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0
+               ? qsa_kv_elastic_shrink_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc, cells, give)
+               : 0;
+}
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

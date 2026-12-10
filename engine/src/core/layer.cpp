@@ -729,6 +729,64 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
     }
     return n;
 }
+int64_t qsa_kv_elastic_cells_states(const QsaState* states, int64_t count) {
+    int64_t cells = std::numeric_limits<int64_t>::max();
+    if (states == nullptr || count <= 0) return cells;
+    for (int64_t i = 0; i < count; ++i) {
+        const int32_t idx = states[i].kv_elastic;
+        if (idx < 0 || (size_t) idx >= g_pools.size()) continue;
+        const auto& p = g_pools[(size_t) idx];
+        cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    }
+    return cells;
+}
+int64_t qsa_kv_elastic_need_states(const QsaState* states, int64_t count, int64_t cells) {
+    if (states == nullptr || count <= 0) return 0;
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        const int32_t idx = states[i].kv_elastic;
+        if (idx < 0 || (size_t) idx >= g_pools.size()) continue;
+        const auto& p = g_pools[(size_t) idx];
+        const int64_t slots = pool_slots(*p, cells);
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
+        }
+    }
+    return n;
+}
+bool qsa_kv_elastic_grow_states(const QsaState* states, int64_t count, int64_t cells,
+                                const std::function<strata::core::VmmChunk()>& take) {
+    if (states == nullptr || count <= 0) return true;
+    bool touched = false;
+    for (int64_t i = 0; i < count; ++i) {
+        const int32_t idx = states[i].kv_elastic;
+        if (idx < 0 || (size_t) idx >= g_pools.size()) continue;
+        touched = true;
+        if (!pool_grow(*g_pools[(size_t) idx], cells, take)) return false;
+    }
+    return !touched || cudaDeviceSynchronize() == cudaSuccess;
+}
+int64_t qsa_kv_elastic_shrink_states(const QsaState* states, int64_t count, int64_t cells,
+                                     const std::function<void(strata::core::VmmChunk)>& give) {
+    if (states == nullptr || count <= 0) return 0;
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        const int32_t idx = states[i].kv_elastic;
+        if (idx < 0 || (size_t) idx >= g_pools.size()) continue;
+        auto& p = g_pools[(size_t) idx];
+        const int64_t slots = pool_slots(*p, cells);
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
+            for (int64_t c = c1; c < end; ++c)
+                if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
+        }
+    }
+    return n;
+}
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
     for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();

@@ -164,11 +164,14 @@ class ParallelModelSwitchTests(unittest.TestCase):
             p4 = launched[-1]
             self.assertIn("--batch", p4["args"])
             self.assertEqual(p4["args"][p4["args"].index("--batch") + 1], "4")
-            self.assertNotIn("--kv-grow", p4["args"])
-            self.assertEqual(p4["args"][p4["args"].index("--context") + 1], str(srv._QWEN4_PARALLEL_CONTEXTS[4]))
+            self.assertIn("--kv-grow", p4["args"])
+            self.assertEqual(p4["args"][p4["args"].index("--context") + 1], "262144")
             self.assertEqual(p4["args"][p4["args"].index("--conversation-cache-mib") + 1], "512")
             self.assertEqual(p4["args"][p4["args"].index("--adapt-every") + 1], "8")
             self.assertEqual(p4["args"][p4["args"].index("--vram-reserve-mib") + 1], "512")
+            self.assertEqual(p4["env"]["STRATA_KV_GROW_INIT"], "4096")
+            self.assertEqual(p4["env"]["STRATA_KV_GROW_STEP"], "8192")
+            self.assertEqual(p4["env"]["STRATA_KV_GROW_DEMOTE_RAM"], "1")
             self.assertEqual(p4["env"]["STRATA_COOP_ROUTE"], "1")
             self.assertEqual(p4["env"]["STRATA_COOP_ALPHA_RES"], "1.25")
             self.assertEqual(p4["env"]["STRATA_COOP_P_CORE"], "0.0")
@@ -178,8 +181,9 @@ class ParallelModelSwitchTests(unittest.TestCase):
             self.assertEqual(p4["env"]["STRATA_VERIFY_DEVICE_PLAN"], "1")
             self.assertEqual(p4["env"]["STRATA_BATCH_WIDE_DF2"], "0")
             self.assertEqual(p4["env"]["STRATA_BATCH_TOKEN_BUDGET"], "8")
-            self.assertEqual(p4["env"]["STRATA_BATCH_MAX_GRAPHS"], "12")
-            self.assertEqual(p4["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "288")
+            self.assertEqual(p4["env"]["STRATA_BATCH_MAX_GRAPHS"], "20")
+            self.assertEqual(p4["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "256")
+            self.assertEqual(p4["env"]["STRATA_SLOT_COPY_DIRECT"], "1")
 
             with mock.patch("serve.server.time.sleep"):
                 v2 = svc.switch_main_model("qwen4-35b-a3b", parallel=2)
@@ -188,8 +192,8 @@ class ParallelModelSwitchTests(unittest.TestCase):
             self.assertEqual(p2["args"][p2["args"].index("--vram-reserve-mib") + 1], "512")
             self.assertEqual(p2["env"]["STRATA_BATCH_WIDE_DF2"], "0")
             self.assertEqual(p2["env"]["STRATA_BATCH_TOKEN_BUDGET"], "8")
-            self.assertEqual(p2["env"]["STRATA_BATCH_MAX_GRAPHS"], "12")
-            self.assertEqual(p2["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "288")
+            self.assertEqual(p2["env"]["STRATA_BATCH_MAX_GRAPHS"], "20")
+            self.assertEqual(p2["env"]["STRATA_GRAPH_VRAM_FLOOR_MIB"], "256")
 
             saved = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["models"][0]["parallel"], 2)
@@ -234,6 +238,29 @@ class ParallelModelSwitchTests(unittest.TestCase):
             self.assertEqual(svc.active_model_id, "qwen4-35b-a3b")
             self.assertEqual(svc.requested_slots, 3)
             self.assertEqual(svc.main_models_view()["active_parallel"], 3)
+
+    def test_thread_local_last_prevents_parallel_decode_tok_s_clobber(self) -> None:
+        import threading
+
+        eng = object.__new__(srv.StrataEngine)
+        eng._tls = threading.local()
+        eng.last = {}
+        results: dict[int, dict] = {}
+        barrier = threading.Barrier(2)
+
+        def worker(idx: int, tok_s: float) -> None:
+            eng._set_last({"decode_tok_s": tok_s, "output_tokens": 100 + idx})
+            barrier.wait()
+            results[idx] = eng.thread_last()
+
+        t1 = threading.Thread(target=worker, args=(1, 35.5))
+        t2 = threading.Thread(target=worker, args=(2, 42.2))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(results[1]["decode_tok_s"], 35.5)
+        self.assertEqual(results[2]["decode_tok_s"], 42.2)
 
 
 if __name__ == "__main__":

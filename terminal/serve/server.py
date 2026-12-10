@@ -930,6 +930,7 @@ class StrataEngine:
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
+        self._tls = threading.local()    # per-request thread-local last stats (prevents B=2..5 BDONE clobbering)
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
@@ -1439,27 +1440,43 @@ class StrataEngine:
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
 
+    def thread_last(self):
+        tl = getattr(self, "_tls", None)
+        if tl is not None:
+            v = getattr(tl, "last", None)
+            if isinstance(v, dict):
+                return v
+        return self.last
+
+    def _set_last(self, val: dict) -> dict:
+        self.last = val
+        tl = getattr(self, "_tls", None)
+        if tl is not None:
+            tl.last = val
+        return val
+
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+        d = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+             "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            d.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            d.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+            d.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
         if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
+            d.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+            d.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
                 try:
-                    self.last[key] = int(value)
+                    d[key] = int(value)
                 except ValueError:
                     pass
+        self._set_last(d)
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -1915,23 +1932,33 @@ class StrataEngine:
 
     def _apply_bdone(self, f: list[str]) -> None:
         """BDONE counts the admission token too, but its clock starts after the admission's DONE."""
-        if len(f) >= 5 and isinstance(self.last, dict):
-            admission_ms = self.last.get("decode_ms")
-            self.last = {**self.last, "finish": f[3],
-                         "decode_ms": admission_ms + float(f[4]) if admission_ms is not None else None,
-                         "generated": int(f[2]) if f[2].isdigit() else None}
+        base = self.thread_last()
+        if len(f) >= 5 and isinstance(base, dict):
+            admission_ms = base.get("decode_ms")
+            try:
+                bdone_ms = float(f[4])
+            except ValueError:
+                bdone_ms = None
+            if bdone_ms is not None:
+                total_decode_ms = (admission_ms + bdone_ms) if admission_ms is not None else bdone_ms
+            else:
+                total_decode_ms = admission_ms
+            updated = {**base, "finish": f[3],
+                       "decode_ms": total_decode_ms,
+                       "generated": int(f[2]) if f[2].isdigit() else None}
             for tok in f[5:]:                                # read=<ms>: the turn's read in the slot itself (slot_read)
                 key, eq, value = tok.partition("=")
                 if eq and key == "read":
                     try:
-                        self.last["prompt_ms"] = (self.last.get("prompt_ms") or 0.0) + float(value)
+                        updated["prompt_ms"] = (updated.get("prompt_ms") or 0.0) + float(value)
                     except ValueError:
                         pass
                 elif eq and key == "drafts":                 # drafts=<checked>:<kept>: the slot's own --batch-mtp counters (#5890)
                     offered, colon, accepted = value.partition(":")
                     if colon and offered.isdigit() and accepted.isdigit():
-                        self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
-                        self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+                        updated["drafts_offered"] = (updated.get("drafts_offered") or 0) + int(offered)
+                        updated["drafts_accepted"] = (updated.get("drafts_accepted") or 0) + int(accepted)
+            self._set_last(updated)
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
@@ -2739,17 +2766,18 @@ class StrataEngine:
                     self._apply_bdone(bd.split())
                     admission_pending = False
                     bdone_in = True
-            ended_on_yield = bool(yielded_legs and self.last is yielded_legs[-1])
-            if admission_pending and isinstance(self.last, dict) and (self.last is not admission_before or carry):
+            cur_last = self.thread_last()
+            ended_on_yield = bool(yielded_legs and cur_last is yielded_legs[-1])
+            if admission_pending and isinstance(cur_last, dict) and (cur_last is not admission_before or carry):
                 # A background drain owns the rest. The admission's one token and time are not this request's totals.
-                self.last = {**self.last, "generated": None, "decode_ms": None}
-            if reused0 is not None and isinstance(self.last, dict):
-                self.last = {**self.last, "reused": reused0}
-            if carry and isinstance(self.last, dict):
-                self.last = add_carry(carry, self.last)
+                cur_last = self._set_last({**cur_last, "generated": None, "decode_ms": None})
+            if reused0 is not None and isinstance(cur_last, dict):
+                cur_last = self._set_last({**cur_last, "reused": reused0})
+            if carry and isinstance(cur_last, dict):
+                cur_last = self._set_last(add_carry(carry, cur_last))
             earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
-            if earlier_reads and isinstance(self.last, dict):
-                self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
+            if earlier_reads and isinstance(cur_last, dict):
+                cur_last = self._set_last(prefill_leg_stats(earlier_reads, cur_last, len(ids)))
             if holding:
                 self.ctl.release()
             if admit_wait:
@@ -4909,7 +4937,7 @@ class SmartRequestQueue:
             }
 
 
-_QWEN4_PARALLEL_CONTEXTS = {2: 32768, 3: 24576, 4: 16384, 5: 12288}
+_QWEN4_PARALLEL_CONTEXTS = {2: 262144, 3: 262144, 4: 262144, 5: 262144}
 _MOE_BATCH_PARALLEL_ENV = {
     "STRATA_VERIFY_DEVICE_HITS": "0",
     "STRATA_VERIFY_DEVICE_PLAN": "1",
@@ -4928,11 +4956,20 @@ _MOE_BATCH_PARALLEL_ENV = {
     "STRATA_WATERFILL_MISS": "1",
     "STRATA_WATERFILL_SOLVE": "0",
     "STRATA_WATERFILL_PCIE_GBPS": "3.2",
-    "STRATA_WATERFILL_CPU_GBPS": "13.6",
+    "STRATA_WATERFILL_CPU_GBPS": "35.0",
     "STRATA_WATERFILL_VRAM_GBPS": "496.0",
     "STRATA_BATCH_TOKEN_BUDGET": "8",
-    "STRATA_BATCH_MAX_GRAPHS": "12",
-    "STRATA_GRAPH_VRAM_FLOOR_MIB": "288",
+    "STRATA_BATCH_MAX_GRAPHS": "20",
+    "STRATA_GRAPH_VRAM_FLOOR_MIB": "256",
+    "STRATA_SLOT_COPY_DIRECT": "1",
+    "STRATA_SLOT_COPY_BATCHSYNC": "1",
+    "STRATA_SLOT_CKPT_KV_DIRECT": "1",
+    "STRATA_KV_GROW_INIT_BATCH": "4096",
+    "STRATA_KV_GROW_INIT": "4096",
+    "STRATA_KV_GROW_STEP": "8192",
+    "STRATA_KV_GROW_FLOOR": "64",
+    "STRATA_KV_GROW_HOLD": "0",
+    "STRATA_KV_GROW_DEMOTE_RAM": "1",
 }
 _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_VERIFY_DEVICE_HITS": "1",
@@ -4941,6 +4978,9 @@ _MOE_SOLO_PARALLEL_ENV = {
     "STRATA_BATCH_TOKEN_BUDGET": "0",
     "STRATA_BATCH_MAX_GRAPHS": "0",
     "STRATA_GRAPH_VRAM_FLOOR_MIB": "0",
+    "STRATA_KV_GROW_INIT": "16384",
+    "STRATA_KV_GROW_STEP": "8192",
+    "STRATA_KV_GROW_DEMOTE_RAM": "1",
 }
 
 
@@ -5025,8 +5065,14 @@ def _resolve_parallel_profile(profile: dict, parallel: int | None = None) -> dic
         if desired <= 1:
             env_out.update(_MOE_SOLO_PARALLEL_ENV)
         else:
-            args = _strip_cli_flags(args, {"--kv-grow"}, set())
-            ctx = int(_QWEN4_PARALLEL_CONTEXTS.get(desired, 16384))
+            # Per-slot elastic VMM KV (--kv-grow) + shared RoPE: every parallel slot keeps full 256K context
+            # while initially mapping only 4096 cells/slot (~42 MiB/slot) and growing/trimming on demand.
+            if "--kv-grow" not in args:
+                args.append("--kv-grow")
+            base_ctx = profile.get("context")
+            ctx = int(base_ctx) if base_ctx is not None and not isinstance(base_ctx, bool) else int(
+                _QWEN4_PARALLEL_CONTEXTS.get(desired, 262144)
+            )
             args = _set_cli_flag(args, "--context", str(ctx), aliases=("--max-context", "--max-ctx"))
             eff["context"] = ctx
             if "--conversation-cache-mib" in args:
@@ -6308,9 +6354,12 @@ class Service:
             slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
             # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
+            agg_tok_s = round(sum(float(x.get("tok_s") or 0.0) for x in slots if x.get("state") == "generating"), 1)
             if PAR_COUNTERS:
                 live["par_counters"] = dict(self.par_counters)
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
+                        parallel_slots_active=in_slots,
+                        aggregate_tok_s=agg_tok_s if agg_tok_s > 0 else None,
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
@@ -7569,7 +7618,8 @@ class Service:
                         and (_at_raw is None or abs(float(_tt_raw) - float(_at_raw)) > 1e-6)
                     )
                     while True:
-                        segment_before = getattr(self.engine, "last", None)
+                        segment_before = (self.engine.thread_last() if hasattr(self.engine, "thread_last")
+                                          else getattr(self.engine, "last", None))
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         held = hold_end is not None and budget is not None
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
@@ -7718,7 +7768,8 @@ class Service:
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
-                            segment_done = getattr(self.engine, "last", None)
+                            segment_done = (self.engine.thread_last() if hasattr(self.engine, "thread_last")
+                                            else getattr(self.engine, "last", None))
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
                                 if (getattr(self.template,"native_gemma",False) and
@@ -7985,8 +8036,15 @@ class Service:
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
-                                "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                                if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
+                                "decode_tok_s": (
+                                    round(last["generated"] / (last["decode_ms"] / 1000), 1)
+                                    if n and (last.get("generated") or 0) >= 2 and (last.get("decode_ms") or 0) > 0
+                                    else (
+                                        round(n / max(0.01, time.time() - st["first_token"]), 1)
+                                        if n >= 2 and st.get("first_token")
+                                        else None
+                                    )
+                                ),
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
@@ -9533,6 +9591,19 @@ def make_handler(svc: Service):
                     raw_mt = body.get("max_tokens")
                     unlimited = bool(body.get("unlimited")) or (raw_mt is not None and int(raw_mt) <= 0)
                     eff_mt = 0 if unlimited else int(raw_mt or 1024)
+                    req_par = body.get("parallel_slots")
+                    if (
+                        req_par is not None
+                        and not isinstance(req_par, bool)
+                        and str(req_par).strip().isdigit()
+                        and svc.active_model_id
+                        and svc.active_model_id in svc.model_profiles
+                    ):
+                        want_par = max(1, int(str(req_par).strip()))
+                        p_opt, _, p_opts = _profile_parallel_meta(svc.model_profiles[svc.active_model_id])
+                        cur_par = max(1, int(getattr(svc, "active_parallel", 1) or 1))
+                        if p_opt and want_par in p_opts and want_par != cur_par:
+                            svc.switch_main_model(svc.active_model_id, parallel=want_par)
                     with LAB.control:
                         ok, msg = svc.eval_manager().start(
                             preset_id=body.get("preset_id", "builtin"),
@@ -9544,8 +9615,8 @@ def make_handler(svc: Service):
                             loop_cfg=req_loop_cfg,
                             compare=req_compare,
                             reasoning_effort=body.get("reasoning_effort"),
-                            parallel_slots=body.get("parallel_slots"),
-                            max_slots=max(1, int(getattr(getattr(svc, "engine", None), "batch", 0) or getattr(svc, "parallel", 0) or 1)),
+                            parallel_slots=req_par,
+                            max_slots=max(1, int(getattr(getattr(svc, "engine", None), "batch", 0) or getattr(svc, "active_parallel", 0) or getattr(svc, "parallel", 0) or 1)),
                             authorization=(self.headers.get("Authorization","") or
                                            ("Bearer "+self.headers.get("x-api-key") if self.headers.get("x-api-key") else "")),
                             model_name=svc.model,

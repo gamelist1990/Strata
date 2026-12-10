@@ -8380,13 +8380,19 @@ int main(int argc, char** argv) {
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && (!o.resident_cpu_experts || allow_resident) && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
-                            // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
-                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+                            // --vram-elastic's cache is not one VMM range; --batch uses per-slot elastic pools
+                            !o.vram_elastic && o.peer_device < 0;
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+                                     "every expert in RAM, no --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
-            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            const char* ivb = std::getenv("STRATA_KV_GROW_INIT_BATCH");
+            const int64_t init_cells =
+                o.batch > 0
+                    ? (ivb != nullptr && std::atoll(ivb) > 0 ? std::atoll(ivb)
+                       : (iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 4096))
+                    : (iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            strata::core::qsa_set_kv_elastic(on, init_cells);
             strata::core::ExpertCache::set_vmm(on);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
@@ -8738,12 +8744,18 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const strata::core::SessionState& stage_main_ss = k == 0 ? ss : stages[k - 1]->ss;
+            const strata::core::QsaState* share_rope =
+                (g.n_qsa_layers() > 0 && stage_main_ss.qsa_states != nullptr)
+                    ? &stage_main_ss.qsa_states[stage_main_ss.qsa_primary()]
+                    : nullptr;
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, share_rope == nullptr);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, share_rope) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -12389,11 +12401,18 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
-    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        if (!kvg.on || cells <= kvg.cells) return true;
+    // When `target_ss` is non-null (--batch mode), only that specific session's elastic pools are grown.
+    auto kvg_ensure_session = [&](const strata::core::SessionState* target_ss, int64_t cells,
+                                  const std::function<void()>& quiesce) -> bool {
+        const int64_t cur_cells = target_ss != nullptr ? strata::core::session_kv_elastic_cells(*target_ss) : kvg.cells;
+        if (!kvg.on || cells <= cur_cells) return true;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
-        const int64_t need = strata::core::qsa_kv_elastic_need(target);
-        if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+        const int64_t need = target_ss != nullptr ? strata::core::session_kv_elastic_need(*target_ss, target)
+                                                  : strata::core::qsa_kv_elastic_need(target);
+        if (need == 0) {
+            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            return true;
+        }
         quiesce();
         int64_t gave = 0, moved = 0, demoted = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
@@ -12518,18 +12537,21 @@ int main(int argc, char** argv) {
             kvg.spare.pop_back();
             return h;
         };
-        bool ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+        bool ok = target_ss != nullptr ? strata::core::session_kv_elastic_grow(*target_ss, target, grow_take)
+                                       : strata::core::qsa_kv_elastic_grow(target, grow_take);
         // STRATA_PARK_VRAM_MIB: the parked conversations' VRAM copies of their K/V give way to the K/V itself
         if (!ok && strata::core::conversation_park_vram_release_all() > 0) {
             (void) cudaGetLastError();
-            ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+            ok = target_ss != nullptr ? strata::core::session_kv_elastic_grow(*target_ss, target, grow_take)
+                                      : strata::core::qsa_kv_elastic_grow(target, grow_take);
         }
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
+        const int64_t after_cells = target_ss != nullptr ? strata::core::session_kv_elastic_cells(*target_ss) : kvg.cells;
         ++kvg.grows;
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots, %lld demoted to RAM (%lld of %lld slots hold experts)%s\n",
-                     (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                     (long long) after_cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) demoted, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
                      fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
@@ -12538,17 +12560,26 @@ int main(int argc, char** argv) {
                          cudaGetErrorString(cudaGetLastError()));
         return ok;
     };
+    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+        return kvg_ensure_session(o.batch > 0 ? &ss : nullptr, cells, quiesce);
+    };
     // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
-    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
+    auto kvg_trim_session = [&](const strata::core::SessionState* target_ss, int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
+        const int64_t cur_cells = target_ss != nullptr ? strata::core::session_kv_elastic_cells(*target_ss) : kvg.cells;
         const int64_t want = std::max<int64_t>(cells, hold);
-        const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
-        if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
-        strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        const int64_t min_floor = (target_ss != nullptr && o.batch > 0) ? 4096 : kvg.step;
+        const int64_t target = want <= min_floor ? min_floor : std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
+        const int64_t hyst = (target_ss != nullptr && o.batch > 0) ? kvg.step : 2 * kvg.step;
+        if (cur_cells < target + hyst || kvg.lo >= kvg.top) return true;
+        if (target_ss != nullptr)
+            strata::core::session_kv_elastic_shrink(*target_ss, target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        else
+            strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
@@ -12606,8 +12637,12 @@ int main(int argc, char** argv) {
         kvg.spare.clear();
         ++kvg.trims;
         std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+                             "the profile\n", (long long) (target_ss != nullptr ? strata::core::session_kv_elastic_cells(*target_ss) : kvg.cells),
+                     (long long) (kvg.lo - lo0));
         return true;
+    };
+    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {
+        return kvg_trim_session(o.batch > 0 ? &ss : nullptr, cells, hold);
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
     // hold are copied from experts.bin into RAM once, so no decode or prompt step reads the file (the plain mmap
@@ -18061,6 +18096,18 @@ int main(int argc, char** argv) {
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
+            if (kvg.on && !bslot_ss.empty() && b >= 0 && b < (int) bslot_ss[0].size()) {
+                const strata::core::SessionState* slot_ss = bslot_ss[0][(size_t) b].get();
+                if (!kvg_ensure_session(slot_ss, upto + 256, adapt_quiesce)) {
+                    e = "batch admission: the slot's elastic K/V could not grow (no VRAM left)";
+                    return false;
+                }
+                if (strata::core::session_kv_elastic_cells(*slot_ss) >=
+                    std::max<int64_t>(kvg.step, (upto + 256 + kvg.step - 1) / kvg.step * kvg.step) + 2 * kvg.step) {
+                    adapt_quiesce();
+                    (void) kvg_trim_session(slot_ss, upto + 256, 0);
+                }
+            }
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
@@ -18108,6 +18155,10 @@ int main(int argc, char** argv) {
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
+            if (kvg.on) {
+                adapt_quiesce();
+                kvg_trim_session(&ss, 4096, 0);
+            }
             return true;
         };
         // slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
@@ -18117,6 +18168,10 @@ int main(int argc, char** argv) {
             // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+            if (kvg.on && !kvg_ensure_session(&ss, upto + 256, adapt_quiesce)) {
+                e = "batch slot resume: the main session's elastic K/V could not grow (no VRAM left)";
+                return false;
+            }
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
 #if defined(STRATA_GPU_METAL)
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
@@ -18507,6 +18562,18 @@ int main(int argc, char** argv) {
                 if (ps.pen_n <= 0 || (t > 0 && rows[t - 1] == rows[t])) continue;
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
+            }
+            if (kvg.on && !bslot_ss.empty()) {
+                for (int a = 0; a < A; ++a) {
+                    const int b = active[a];
+                    const int64_t need_cells = bs[(size_t) b].p + nrow[a] + 64;
+                    if (need_cells > strata::core::session_kv_elastic_cells(*bslot_ss[0][(size_t) b])) {
+                        if (!kvg_ensure_session(bslot_ss[0][(size_t) b].get(), need_cells, adapt_quiesce)) {
+                            std::printf("ERR the K/V cannot grow for batch slot %d: no VRAM is left\n", b);
+                            return false;
+                        }
+                    }
+                }
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
@@ -22424,6 +22491,9 @@ int main(int argc, char** argv) {
 #endif
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
+                        if (kvg.on && !bslot_ss.empty() && (size_t) c->slot < bslot_ss[0].size() && bslot_ss[0][(size_t) c->slot]) {
+                            kvg_ensure_session(bslot_ss[0][(size_t) c->slot].get(), (int64_t) c->ids.size() + 256, adapt_quiesce);
+                        }
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
@@ -24619,7 +24689,7 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
-                if (kvg.on && p + T + 64 > kvg.cells &&
+                if (kvg.on && p + T + 64 > (o.batch > 0 ? strata::core::session_kv_elastic_cells(ss) : kvg.cells) &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
