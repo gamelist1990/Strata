@@ -6024,9 +6024,10 @@ class Service:
             self.tok = rt["tok"]
             self.template = rt["template"]
             self.stop_ids = set(rt["stop_ids"])
-            self.gemma_vision = rt.get("vision")
+            self.gemma_vision = rt.get("gemma_vision") if "gemma_vision" in rt else (rt.get("vision") if arch != "qwen4exp" else None)
+            self.vision = rt.get("strata_vision") if arch == "qwen4exp" else None
             if hasattr(self.template, "allow_images"):
-                self.template.allow_images = bool(self.gemma_vision is not None)
+                self.template.allow_images = bool(self.gemma_vision is not None or self.vision is not None)
             self.model_arch = arch
             self.set_family(rt.get("family"))
             self.sampling_defaults = dict(rt.get("sampling_defaults") or {})
@@ -6038,9 +6039,19 @@ class Service:
             self.model_arch = arch
             self.set_family(st.get("family") if arch == "gemma4" else None)
             self.gemma_vision = st.get("gemma_vision") if arch == "gemma4" else None
+            self.vision = st.get("vision") if arch != "gemma4" else None
             if hasattr(self.template, "allow_images"):
-                self.template.allow_images = bool(self.gemma_vision is not None)
+                self.template.allow_images = bool(self.gemma_vision is not None or self.vision is not None)
             self.sampling_defaults = dict(profile.get("sampling") if profile.get("sampling") is not None else st.get("sampling_defaults", {}))
+        self.literals = literal_tags(getattr(self.tok, "control_tokens", ()))
+        self.prompts = None
+        if hasattr(self.tok, "encode_marked") and hasattr(self.tok, "max_special_len"):
+            try:
+                from strata_tokenizer import PromptEncoder
+                cslots = conversation_slots(self.engine)
+                self.prompts = PromptEncoder(self.tok, keep=cslots) if cslots is not None and cslots > 0 else PromptEncoder(self.tok)
+            except Exception:
+                self.prompts = None
         slots = int(getattr(self.engine, "batch", 0) or profile.get("parallel") or 1)
         self.requested_slots = slots
 
@@ -6092,6 +6103,13 @@ class Service:
                         old_engine.unload()
                 except Exception as e:
                     print(f"[strata] warning while unloading previous engine: {e}", flush=True)
+                try:
+                    if self.vision is not None and hasattr(self.vision, "unload"):
+                        self.vision.unload()
+                    elif self.vision is not None and hasattr(self.vision, "close"):
+                        self.vision.close()
+                except Exception as e:
+                    print(f"[strata] warning while unloading previous vision encoder: {e}", flush=True)
                 self._clear_prompt_caches()
                 time.sleep(0.5)
                 try:
@@ -6999,6 +7017,15 @@ class Service:
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
+                    _tt_raw = (sampling or {}).get("thinking_temperature")
+                    _at_raw = (sampling or {}).get("temperature")
+                    _in_think_temp_phase = bool(
+                        thinking
+                        and not getattr(self.engine, "_is_dense_text_engine", False)
+                        and type(self.engine).__name__ != "DenseTextEngine"
+                        and isinstance(_tt_raw, (int, float)) and not isinstance(_tt_raw, bool) and float(_tt_raw) > 0.0
+                        and (_at_raw is None or abs(float(_tt_raw) - float(_at_raw)) > 1e-6)
+                    )
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -7010,6 +7037,8 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        if _in_think_temp_phase:
+                            pass_sampling = {**(pass_sampling or {}), "temperature": float(_tt_raw)}
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
@@ -7031,6 +7060,7 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
+                        temp_switch = False             # two-stage thinking temperature: </think> hit -> drop to answer temperature
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -7116,6 +7146,9 @@ class Service:
                                     elif parser.state == "content" and parser.clean and not detok.pending():
                                         opens = True
                                         break
+                                if _in_think_temp_phase and parser.state == "content" and not detok.pending():
+                                    temp_switch = True
+                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -7190,6 +7223,10 @@ class Service:
                             print(f"[strata] repeated reasoning detected at {n} tokens "
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
+                            continue
+                        if temp_switch and not cancel.is_set() and n < max_new:
+                            _in_think_temp_phase = False
+                            prompt = list(prompt) + seg
                             continue
                         if (self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
                                 and not repeated and not looped and (stops is None or stops.hit is None) and not cancel.is_set()
@@ -10855,7 +10892,53 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         "template": p_tpl,
                         "stop_ids": p_stops,
                         "family": None,
-                        "vision": p_vis,
+                        "gemma_vision": p_vis,
+                        "strata_vision": None,
+                        "sampling_defaults": dict(profile.get("sampling") or {}),
+                    }
+                    profile_runtimes[pid] = rt
+                    return rt
+                if p_arch == "qwen4exp" or profile.get("backend") == "strata_qwen4":
+                    import strata_tokenizer as ST
+                    p_tok_dir = Path(_resolve_path(profile.get("tokenizer")) or str(Path(_resolve_path(profile["pack"])) / "tokenizer"))
+                    vocab = json.loads((p_tok_dir / "vocab.json").read_text(encoding="utf-8"))
+                    tokens = [None] * len(vocab)
+                    for t_str, idx in vocab.items():
+                        tokens[idx] = t_str
+                    merges = (p_tok_dir / "merges.txt").read_text(encoding="utf-8").split("\n")
+                    types = json.loads((p_tok_dir / "token_type.json").read_text())
+                    tcfg_q = {}
+                    try:
+                        tcfg_q = json.loads((p_tok_dir / "tokenizer.json").read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        pass
+                    p_tok = ST.Tokenizer(tokens, merges, types, tcfg_q.get("pre") or "qwen4", tcfg_q.get("special_ids") or None, normalizer=tcfg_q.get("normalizer"))
+                    tpl_file = p_tok_dir / "chat_template.jinja"
+                    p_tpl = ChatTemplate(tpl_file if tpl_file.exists() else ROOT / "serve/chat_template.jinja")
+                    p_stops = tuple(sorted(set(qwen4_dialect.EOS_IDS) | set(EOS_IDS)))
+                    p_vis = None
+                    if isinstance(profile.get("vision"), dict):
+                        vcfg_p = dict(profile["vision"])
+                        for vk in ("exe", "mmproj", "model"):
+                            if isinstance(vcfg_p.get(vk), str):
+                                vcfg_p[vk] = _resolve_path(vcfg_p[vk])
+                        if not vcfg_p.get("model"):
+                            p_args_v = profile.get("args") or []
+                            if "--native" in p_args_v and p_args_v.index("--native") + 1 < len(p_args_v):
+                                vcfg_p["model"] = _resolve_path(p_args_v[p_args_v.index("--native") + 1])
+                        if vcfg_p.get("exe") and os.path.isfile(vcfg_p["exe"]) and vcfg_p.get("mmproj") and os.path.isfile(vcfg_p["mmproj"]) and vcfg_p.get("model"):
+                            v_env = dict(env)
+                            for ek, ev in (profile.get("env") or {}).items():
+                                v_env[str(ek)] = str(ev)
+                            p_vis = Vision(vcfg_p, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                                           env=v_env, lazy=True)
+                    rt = {
+                        "tok": p_tok,
+                        "template": p_tpl,
+                        "stop_ids": p_stops,
+                        "family": "qwen4",
+                        "gemma_vision": None,
+                        "strata_vision": p_vis,
                         "sampling_defaults": dict(profile.get("sampling") or {}),
                     }
                     profile_runtimes[pid] = rt
@@ -10869,6 +10952,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 p_ctx = int(profile.get("context") or context)
                 p_slots = int(profile.get("parallel") or slots)
                 p_env = dict(env)
+                if p_arch == "qwen4exp" or profile.get("backend") == "strata_qwen4":
+                    _ensure_profile_runtime(profile)
+                    for ek, ev in (profile.get("env") or {}).items():
+                        p_env[str(ek)] = str(ev)
+                    p_args = [str(x) for x in (profile.get("args") or [])]
+                    p_cwd = _resolve_path(profile.get("cwd")) or cfg.get("cwd")
+                    p_log = _resolve_path(profile.get("log")) or cfg.get("log")
+                    eng = StrataEngine(p_exe, p_args, cwd=p_cwd, log=p_log, env=p_env)
+                    eng.silence_s = silence
+                    return eng
                 if p_arch == "nanbeige":
                     rt = _ensure_profile_runtime(profile)
                     df_path = _resolve_path(profile.get("dflash_gguf"))
@@ -10886,8 +10979,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         embed_width=3072,
                         full_kv_budget_mib=int(profile.get("full_kv_budget_mib", 0)),
                         prefill_chunk=int(profile.get("prefill_chunk", 512)),
-                        prefix_cache_mib=0,
-                        local_snapshot_mib=int(profile.get("local_snapshot_mib", 0)),
+                        prefix_cache_mib=int(profile.get("prefix_cache_mib", 512)),
+                        local_snapshot_mib=int(profile.get("local_snapshot_mib", 2048)),
                         prefix_wmma=False,
                         pending_limit=max_queue if max_queue and max_queue > 0 else 32,
                     )
@@ -11016,6 +11109,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 "model_arch": svc.model_arch,
                 "family": svc.family,
                 "gemma_vision": getattr(svc, "gemma_vision", None),
+                "vision": getattr(svc, "vision", None),
                 "allow_images": bool(getattr(svc.template, "allow_images", False)),
                 "sampling_defaults": dict(svc.sampling_defaults),
             }

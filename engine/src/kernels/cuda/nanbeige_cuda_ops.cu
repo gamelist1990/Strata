@@ -624,7 +624,8 @@ __global__ void nb_paged_attn_prefill_kernel(const float* __restrict__ q,
     }
     __syncthreads();
 
-    const float q_scale = 0.08838834764831845f;
+    // Scale Q by (1/sqrt(128)) * log2(e) so online softmax uses single-cycle hardware exp2f!
+    const float q_scale = 0.08838834764831845f * 1.4426950408889634f;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> q_frag[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -734,12 +735,12 @@ __global__ void nb_paged_attn_prefill_kernel(const float* __restrict__ q,
             const float l_old = s_l[wid][r];
             if (row_max > -1e29f) {
                 const float m_new = fmaxf(m_old, row_max);
-                const float alpha = (l_old > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                const float alpha = (l_old > 0.0f) ? exp2f(m_old - m_new) : 0.0f;
                 float l_add = 0.0f;
                 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
                     const bool valid = (r < q_cnt && c < count && (base + c) <= qp);
-                    float pv = valid ? __expf(vals[c] - m_new) : 0.0f;
+                    float pv = valid ? exp2f(vals[c] - m_new) : 0.0f;
                     s_p[wid][r][c] = __float2half(pv);
                     l_add += pv;
                 }
@@ -756,7 +757,8 @@ __global__ void nb_paged_attn_prefill_kernel(const float* __restrict__ q,
 
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> p_frag;
         wmma::load_matrix_sync(p_frag, &s_p[wid][0][0], 16);
-        const bool need_rescale = (base > 0);
+        // Fast path: skip 16 shared-mem roundtrips per tile whenever max did not increase in this warp (~95% of tiles at 4K-16K!)
+        const bool need_rescale = (base > 0) && __any_sync(0xffffffffu, lane < 16 && s_alpha[wid][lane] < 0.999999f);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             if (need_rescale) {

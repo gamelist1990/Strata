@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -862,6 +863,62 @@ public:
             snap_used_bytes_ -= it->second.bytes();
             snaps_.erase(it);
         }
+    }
+
+    bool export_prefix(uint64_t handle, const std::string& path) override {
+        auto it = snaps_.find(handle);
+        if (it == snaps_.end()) return false;
+        const auto& snap = it->second;
+        std::ofstream os(path, std::ios::binary | std::ios::trunc);
+        if (!os) return false;
+        const char magic[8] = {'N','B','K','V','0','0','0','1'};
+        const uint32_t hdr[6] = {
+            snap.pos,
+            static_cast<uint32_t>(kv_pool_.k_is_q8 ? 1u : 0u),
+            static_cast<uint32_t>(snap.k_codes.size()),
+            static_cast<uint32_t>(snap.k_scales.size()),
+            static_cast<uint32_t>(snap.v_codes.size()),
+            static_cast<uint32_t>(snap.v_scales.size()),
+        };
+        os.write(magic, 8);
+        os.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        os.write(reinterpret_cast<const char*>(snap.k_codes.data()), static_cast<std::streamsize>(snap.k_codes.size()));
+        os.write(reinterpret_cast<const char*>(snap.k_scales.data()), static_cast<std::streamsize>(snap.k_scales.size() * sizeof(uint16_t)));
+        os.write(reinterpret_cast<const char*>(snap.v_codes.data()), static_cast<std::streamsize>(snap.v_codes.size()));
+        os.write(reinterpret_cast<const char*>(snap.v_scales.data()), static_cast<std::streamsize>(snap.v_scales.size() * sizeof(uint16_t)));
+        return os.good();
+    }
+
+    std::pair<uint64_t, unsigned> import_prefix(const std::string& path) override {
+        if (snap_budget_bytes_ == 0) return {0, 0};
+        std::ifstream is(path, std::ios::binary);
+        if (!is) return {0, 0};
+        char magic[8] = {};
+        uint32_t hdr[6] = {};
+        is.read(magic, 8);
+        is.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (!is || std::memcmp(magic, "NBKV0001", 8) != 0) return {0, 0};
+        const unsigned pos = hdr[0];
+        const bool file_q8 = (hdr[1] != 0);
+        if (file_q8 != kv_pool_.k_is_q8 || pos == 0 || pos > max_ctx_) return {0, 0};
+        const size_t kc = hdr[2], ks = hdr[3], vc = hdr[4], vs = hdr[5];
+        const size_t need = kc + ks * 2 + vc + vs * 2;
+        if (snap_used_bytes_ + need > snap_budget_bytes_) return {0, 0};
+        PrefixSnap snap;
+        snap.pos = pos;
+        snap.k_codes.resize(kc);
+        snap.k_scales.resize(ks);
+        snap.v_codes.resize(vc);
+        snap.v_scales.resize(vs);
+        is.read(reinterpret_cast<char*>(snap.k_codes.data()), static_cast<std::streamsize>(kc));
+        is.read(reinterpret_cast<char*>(snap.k_scales.data()), static_cast<std::streamsize>(ks * sizeof(uint16_t)));
+        is.read(reinterpret_cast<char*>(snap.v_codes.data()), static_cast<std::streamsize>(vc));
+        is.read(reinterpret_cast<char*>(snap.v_scales.data()), static_cast<std::streamsize>(vs * sizeof(uint16_t)));
+        if (!is) return {0, 0};
+        const uint64_t id = next_snap_id_++;
+        snap_used_bytes_ += snap.bytes();
+        snaps_.emplace(id, std::move(snap));
+        return {id, pos};
     }
 
     size_t active_kv_bytes() const override {

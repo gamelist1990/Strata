@@ -118,6 +118,8 @@ class _Job:
     reused: int = 0
     in_thinking: bool = False
     saw_channel_open: bool = False
+    thinking_temp: float | None = None
+    active_temp: float | None = None
 
     def cancelled(self):
         return self.cancel.is_set() or self.abandoned.is_set()
@@ -152,12 +154,14 @@ class DenseTextEngine:
         if (type(prefix_cache_mib) is not int or type(local_snapshot_mib) is not int or
                 not 0 <= prefix_cache_mib <= 2048 or not 0 <= local_snapshot_mib <= 4096 or
                 (self._arch == "gemma4" and bool(prefix_cache_mib) != bool(local_snapshot_mib)) or
-                (prefix_cache_mib and (not full_kv_budget_mib or prefix_cache_mib < 8 or
-                                       full_kv_budget_mib + prefix_cache_mib > 32768))):
+                (self._arch == "gemma4" and prefix_cache_mib and (not full_kv_budget_mib or prefix_cache_mib < 8 or
+                                                                   full_kv_budget_mib + prefix_cache_mib > 32768))):
             raise ValueError("invalid native prefix budgets")
         if type(prefix_wmma) is not bool or (prefix_wmma and
                 (not prefix_cache_mib or prefill_chunk not in _WMMA_WIDTHS)):
             raise ValueError("WMMA prefix requires private cache and 16- or 128-column prefill")
+        self._page_tokens = _PAGE_TOKENS
+        self._page_group_bytes = _PAGE_GROUP_BYTES if self._arch == "gemma4" else (_PAGE_TOKENS * 44 * 8 * 144)
         self._prefix_profile = f"WMMA{prefill_chunk}" if prefix_wmma else "FP32"
         self._prefix_limit = prefix_cache_mib * 1024**2
         self._prefix_local_limit = local_snapshot_mib * 1024**2
@@ -388,7 +392,15 @@ class DenseTextEngine:
                 "sample_window_s": 2,
                 "kv_layout": "paged_q4_0",
                 "dflash": self._has_dflash,
-                "kv_shared_prefix_reuse": False,
+                "kv_shared_prefix_reuse": self._prefix_index is not None,
+                "prefix_cache_entries": len(self._prefix_index._items) if self._prefix_index is not None else 0,
+                "prefix_cache_bytes": self._prefix_index._used if self._prefix_index is not None else 0,
+                "prefix_cache_limit_bytes": self._prefix_limit,
+                "prefix_ram_entries": len(self._ram_index),
+                "prefix_ram_bytes": self._ram_used_bytes(),
+                "prefix_ram_hits": self._ram_hits,
+                "prefix_nvme_hits": self._nvme_hits,
+                "prefix_disk_files": len(self._disk_index),
             }
         config = "paged_f16" if self._page_groups else "fixed_f32"
         # Pinned Dense E4B layout: 20 local owner layers × 256 width,
@@ -475,6 +487,36 @@ class DenseTextEngine:
                 job.in_thinking = True
         elif token == 100:
             job.saw_channel_open = True
+
+    def _init_job_thinking_arch(self, prompt: tuple[int, ...]) -> tuple[bool, bool]:
+        if self._arch == "nanbeige":
+            n = len(prompt)
+            for idx in range(n - 1, max(-1, n - 64), -1):
+                tok = prompt[idx]
+                if tok == 166104:  # </think>
+                    return False, False
+                if tok == 166103:  # <think>
+                    return True, False
+            return False, False
+        return self._init_job_thinking(prompt)
+
+    def _update_job_thinking_arch(self, job: _Job, token: int) -> None:
+        if self._arch == "nanbeige":
+            if token == 166104:  # </think>
+                job.in_thinking = False
+            elif token == 166103:  # <think>
+                job.in_thinking = True
+            return
+        self._update_job_thinking(job, token)
+
+    def _sync_slot_temperature(self, slot: int, job: _Job) -> None:
+        if job.thinking_temp is None or job.params[0] <= 0.0:
+            return
+        want = job.thinking_temp if job.in_thinking else job.params[0]
+        if job.active_temp != want:
+            _, top_p, top_k, seed = job.params
+            self._rpc(f"PARAM {slot} {want} {top_p} {top_k} {seed}")
+            job.active_temp = want
 
     def _sync_slot_loops(self, nxt) -> None:
         cfg = self._worker_loop_cfg
@@ -601,6 +643,14 @@ class DenseTextEngine:
         # two growing requests from each holding the other's last pages.
         groups = (len(prompt)+max_new-1 + _PAGE_TOKENS-1)//_PAGE_TOKENS if self._page_groups else 0
         job = _Job(prompt, max_new, self._sampling(sampling), cancel, rows, groups)
+        _tt = (sampling or {}).get("thinking_temperature")
+        if _tt is not None and job.params[0] > 0.0:
+            try:
+                _ttf = float(_tt)
+                if math.isfinite(_ttf) and 0.0 < _ttf <= 2.5:
+                    job.thinking_temp = _ttf
+            except (TypeError, ValueError):
+                pass
         job.loop_cfg = getattr(cancel, '_strata_eval_loop', None)
         # Internal capability only. Public HTTP adapters must not
         # populate trusted_prefix_scope from arbitrary headers/body fields.
@@ -620,15 +670,16 @@ class DenseTextEngine:
             effective_scope = trusted_prefix_scope if trusted_prefix_scope is not None else self._default_prefix_scope
         if self._prefix_index is not None and effective_scope is not None:
             text_limit = min(rows) if rows else len(prompt)
-            max_tokens = min(len(prompt)-1, text_limit, (_PAGE_TOKENS*(self._prefix_limit//_PAGE_GROUP_BYTES)))
-            stop = max_tokens//_PAGE_TOKENS*_PAGE_TOKENS
+            pt = self._page_tokens
+            pgb = self._page_group_bytes
+            max_tokens = min(len(prompt)-1, text_limit, (pt*(self._prefix_limit//pgb)))
+            stop = max_tokens//pt*pt
             if stop:
                 job.prefix_scope = effective_scope
                 job.prefix_text_limit = text_limit if rows else None
                 if isinstance(effective_scope, VerifiedPrefixScope) and effective_scope.tiered:
-                    job.prefix_checkpoints.extend(
-                        mark for mark in (512,1024,2048,3072,4096,5120,6144,7168,8192,10240,12288,16384,20480,24576,28672) if mark < stop
-                    )
+                    marks = (256,512,1024,2048,3072,4096,5120,6144,7168,8192,10240,12288,16384,20480,24576,28672) if pt <= 64 else (512,1024,2048,3072,4096,5120,6144,7168,8192,10240,12288,16384,20480,24576,28672)
+                    job.prefix_checkpoints.extend(mark for mark in marks if mark < stop)
                     job.prefix_ttl = self._prefix_ttl
                 job.prefix_checkpoints.append(stop)
         self._local.last = {}
@@ -839,7 +890,7 @@ class DenseTextEngine:
             if existing is not None and existing[2].exists():
                 self._ram_index[key] = (existing[0], existing[1], existing[2], existing[3], time.monotonic())
                 return key, existing[2]
-        est = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES + 85 * 1024 * 1024
+        est = (pos // self._page_tokens) * self._page_group_bytes + (85 * 1024 * 1024 if self._arch == "gemma4" else 1024 * 1024)
         if not self._ram_prune(reserve_bytes=est):
             return None
         try:
@@ -975,12 +1026,10 @@ class DenseTextEngine:
         job.prefix_checkpoints.popleft()
         index.collect()
         index.take_retired(self._prefix_drop)
-        cost = job.read//_PAGE_TOKENS*_PAGE_GROUP_BYTES
+        cost = job.read//self._page_tokens*self._page_group_bytes
         ring = min(self.max_context,512 + max(16,self._prefill_chunk)-1)
-        # Pinned E4B has twenty 256-wide local owners. Two heads and K/V
-        # are FP32 in the local ring, separate from paged global FP16 KV.
         def local_cost(pos):
-            return 20*min(ring,pos)*256*2*2*4
+            return (20*min(ring,pos)*256*2*2*4) if self._arch == "gemma4" else (pos//self._page_tokens*self._page_group_bytes)
         if not index.prepare_capture(job.prefix_scope,job.prompt,job.read,cost,
                                      self._prefix_local_limit,local_cost,evict_others=True):
             return
@@ -1053,8 +1102,8 @@ class DenseTextEngine:
             scope = self._default_prefix_scope
             ring = min(self.max_context, 512 + max(16, self._prefill_chunk) - 1)
             def local_cost(p):
-                return 20 * min(ring, p) * 256 * 2 * 2 * 4
-            cost = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES
+                return (20 * min(ring, p) * 256 * 2 * 2 * 4) if self._arch == "gemma4" else (p // self._page_tokens * self._page_group_bytes)
+            cost = (pos // self._page_tokens) * self._page_group_bytes
             index.collect()
             index.take_retired(self._prefix_drop)
             if not index.prepare_capture(scope, tokens, pos, cost, self._prefix_local_limit, local_cost, evict_others=evict_others):
@@ -1097,7 +1146,7 @@ class DenseTextEngine:
                 os.utime(meta_path, None)
                 self._disk_index[key] = (tuple(tokens), pos, kv_path)
                 return
-            est = (pos // _PAGE_TOKENS) * _PAGE_GROUP_BYTES + 85 * 1024 * 1024
+            est = (pos // self._page_tokens) * self._page_group_bytes + (85 * 1024 * 1024 if self._arch == "gemma4" else 1024 * 1024)
             self._persist_prune(reserve_bytes=est)
             reply = self._worker.command(f"EXPORT_PREFIX {handle} {kv_path}")
             if reply != "OK":
@@ -1135,7 +1184,7 @@ class DenseTextEngine:
                     continue
                 tokens = tuple(meta["tokens"])
                 pos = int(meta["pos"])
-                if pos != len(tokens) or pos < _PAGE_TOKENS or pos % _PAGE_TOKENS != 0:
+                if pos != len(tokens) or pos < self._page_tokens or pos % self._page_tokens != 0:
                     continue
                 self._disk_index[kv.stem] = (tokens, pos, kv)
                 self._persist_import_one(tokens, pos, kv, evict_others=False)
@@ -1261,8 +1310,10 @@ class DenseTextEngine:
                 self._rpc(f"RESET {i}")
                 if self._arch == "gemma4":
                     self._slot_loop_R[i] = -1
-                    job.in_thinking, job.saw_channel_open = self._init_job_thinking(job.prompt)
-                self._rpc("PARAM " + " ".join(map(str, (i, *job.params))))
+                job.in_thinking, job.saw_channel_open = self._init_job_thinking_arch(job.prompt)
+                init_temp = job.thinking_temp if (job.thinking_temp is not None and job.in_thinking and job.params[0] > 0.0) else job.params[0]
+                job.active_temp = init_temp
+                self._rpc("PARAM " + " ".join(map(str, (i, init_temp, job.params[1], job.params[2], job.params[3]))))
                 job.started = time.monotonic()
                 self._prefix_restore(i,job)
             pref, nxt = [], []
@@ -1314,8 +1365,8 @@ class DenseTextEngine:
                         job.generated += 1
                         job.last_token_at = time.monotonic()
                         job.next_token = token
-                        if self._arch == "gemma4":
-                            self._update_job_thinking(job, token)
+                        self._update_job_thinking_arch(job, token)
+                        self._sync_slot_temperature(i, job)
                         job.result.put(("token", (token, self._job_timing(job, "partial"))))
                         if job.generated >= job.max_new:
                             self._finish(i, job, "length")
@@ -1343,8 +1394,8 @@ class DenseTextEngine:
                         job.generated += 1
                         job.last_token_at=time.monotonic()
                         job.next_token = token
-                        if self._arch == "gemma4":
-                            self._update_job_thinking(job, token)
+                        self._update_job_thinking_arch(job, token)
+                        self._sync_slot_temperature(i, job)
                         # Keep measured clocks even when the API stops consuming
                         # at a text/tool delimiter before reaching the worker's DONE.
                         job.result.put(("token",(token,self._job_timing(job,"partial"))))
@@ -1355,7 +1406,9 @@ class DenseTextEngine:
         try:
             self._loop()
         except Exception as exc:
-            self.dead = exc if isinstance(exc, EngineDied) else EngineDied("Gemma scheduler failed")
+            import traceback
+            print(f"[strata-dense] scheduler failed ({self._arch}): {exc!r}\n{traceback.format_exc()}", flush=True)
+            self.dead = exc if isinstance(exc, EngineDied) else EngineDied(f"Gemma scheduler failed: {exc}")
         finally:
             with self._cv:
                 for job in (*self._pending, *self._slots):

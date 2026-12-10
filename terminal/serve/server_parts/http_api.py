@@ -539,6 +539,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or value < 0:
                 raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
+        elif key == "thinking_temperature":
+            if not number or value < 0:
+                raise SystemExit(f"[strata] config sampling.thinking_temperature={value!r}: expected a number >= 0")
+            out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
                 raise SystemExit(f"[strata] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
