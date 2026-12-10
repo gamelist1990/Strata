@@ -7,7 +7,7 @@
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
-<link rel="stylesheet" href="web/app.css?v=kv-cache-v2">
+<link rel="stylesheet" href="web/app.css?v=kv-cache-v3">
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
@@ -251,7 +251,7 @@
           <div class="eval-opt-row">
             <label class="eval-opt-field">
               <span class="eval-opt-label">思考レベル</span>
-              <select class="st-select" id="eval-effort">
+              <select class="st-input eval-ctl eval-effort-select" id="eval-effort">
                 <option value="default">モデル既定</option>
                 <option value="low">low（軽量）</option>
                 <option value="medium">medium（標準）</option>
@@ -261,7 +261,7 @@
             </label>
             <label class="eval-opt-field">
               <span class="eval-opt-label">トークン上限</span>
-              <input class="st-input eval-num-input" id="eval-max-tokens" type="number" min="128" max="262144" step="256" value="2048">
+              <input class="st-input eval-ctl eval-num-input" id="eval-max-tokens" type="number" min="128" max="262144" step="256" value="2048">
             </label>
             <label class="eval-chip eval-unlimited-chip">
               <input type="checkbox" id="eval-unlimited">
