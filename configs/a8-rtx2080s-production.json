@@ -262,7 +262,14 @@
         "STRATA_PREFILL_MERGE_ROOT": "1",
         "STRATA_QSA_PF_EPS": "0.0001",
         "STRATA_QSA_PF_MIN_TOPK": "256",
-        "STRATA_SSD_SPILL_CANCEL": "1"
+        "STRATA_SSD_SPILL_CANCEL": "1",
+        "STRATA_PREFILL_LM_MIN_TOKENS": "2049",
+        "STRATA_LM_PREFETCH_MIN_TOKENS": "2048",
+        "STRATA_KV_SPILL_NO_PAGECACHE": "1",
+        "STRATA_ADAPT_KKT_SSD_WEIGHT": "2.5",
+        "STRATA_ADAPT_UNIQUE_WINDOW": "1",
+        "STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY": "1",
+        "STRATA_COLD_OVERLAP": "3"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",
@@ -353,7 +360,14 @@
             "STRATA_PREFILL_MERGE_ROOT": "1",
             "STRATA_QSA_PF_EPS": "0.0001",
             "STRATA_QSA_PF_MIN_TOPK": "256",
-            "STRATA_SSD_SPILL_CANCEL": "1"
+            "STRATA_SSD_SPILL_CANCEL": "1",
+            "STRATA_PREFILL_LM_MIN_TOKENS": "2049",
+            "STRATA_LM_PREFETCH_MIN_TOKENS": "2048",
+            "STRATA_KV_SPILL_NO_PAGECACHE": "1",
+            "STRATA_ADAPT_KKT_SSD_WEIGHT": "2.5",
+            "STRATA_ADAPT_UNIQUE_WINDOW": "1",
+            "STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY": "1",
+            "STRATA_COLD_OVERLAP": "3"
           }
         },
         "2": {
@@ -426,7 +440,14 @@
             "STRATA_PREFILL_MERGE_ROOT": "1",
             "STRATA_QSA_PF_EPS": "0.0001",
             "STRATA_QSA_PF_MIN_TOPK": "256",
-            "STRATA_SSD_SPILL_CANCEL": "1"
+            "STRATA_SSD_SPILL_CANCEL": "1",
+            "STRATA_PREFILL_LM_MIN_TOKENS": "2049",
+            "STRATA_LM_PREFETCH_MIN_TOKENS": "2048",
+            "STRATA_KV_SPILL_NO_PAGECACHE": "1",
+            "STRATA_ADAPT_KKT_SSD_WEIGHT": "2.5",
+            "STRATA_ADAPT_UNIQUE_WINDOW": "1",
+            "STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY": "1",
+            "STRATA_COLD_OVERLAP": "3"
           }
         },
         "3": {
@@ -499,7 +520,14 @@
             "STRATA_PREFILL_MERGE_ROOT": "1",
             "STRATA_QSA_PF_EPS": "0.0001",
             "STRATA_QSA_PF_MIN_TOPK": "256",
-            "STRATA_SSD_SPILL_CANCEL": "1"
+            "STRATA_SSD_SPILL_CANCEL": "1",
+            "STRATA_PREFILL_LM_MIN_TOKENS": "2049",
+            "STRATA_LM_PREFETCH_MIN_TOKENS": "2048",
+            "STRATA_KV_SPILL_NO_PAGECACHE": "1",
+            "STRATA_ADAPT_KKT_SSD_WEIGHT": "2.5",
+            "STRATA_ADAPT_UNIQUE_WINDOW": "1",
+            "STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY": "1",
+            "STRATA_COLD_OVERLAP": "3"
           }
         },
         "5": {
@@ -572,7 +600,14 @@
             "STRATA_PREFILL_MERGE_ROOT": "1",
             "STRATA_QSA_PF_EPS": "0.0001",
             "STRATA_QSA_PF_MIN_TOPK": "256",
-            "STRATA_SSD_SPILL_CANCEL": "1"
+            "STRATA_SSD_SPILL_CANCEL": "1",
+            "STRATA_PREFILL_LM_MIN_TOKENS": "2049",
+            "STRATA_LM_PREFETCH_MIN_TOKENS": "2048",
+            "STRATA_KV_SPILL_NO_PAGECACHE": "1",
+            "STRATA_ADAPT_KKT_SSD_WEIGHT": "2.5",
+            "STRATA_ADAPT_UNIQUE_WINDOW": "1",
+            "STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY": "1",
+            "STRATA_COLD_OVERLAP": "3"
           }
         }
       },

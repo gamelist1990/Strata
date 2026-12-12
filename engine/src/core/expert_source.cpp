@@ -5541,9 +5541,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
-    if (!d.usage.empty())
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    static const bool adapt_unique_win = [] {
+        const char* v = std::getenv("STRATA_ADAPT_UNIQUE_WINDOW");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!d.usage.empty()) {
+        float* u = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+        if (adapt_unique_win) {
+            for (int64_t i = 0; i < n_tok * k; ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert) continue;
+                bool dup = false;
+                for (int64_t j = 0; j < i; ++j)
+                    if (ids[j] == e) { dup = true; break; }
+                if (!dup) u[(size_t) e] += 1.0f;
+            }
+        } else {
+            for (int64_t i = 0; i < n_tok * k; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) u[(size_t) ids[i]] += 1.0f;
+        }
+    }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
@@ -5561,6 +5578,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return false;
         };
         for (int64_t i = 0; i < n; ++i) {
+            if (ids[i] == -2) {
+                first_of[i] = -1;
+                kind[i] = -2;
+                continue;
+            }
             first_of[i] = i;
             for (int64_t j = 0; j < i; ++j)
                 if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
@@ -5579,7 +5601,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
         // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
         // STRATA_ROUTE_TAIL_SKIP, and the owner's default for the skip is off; the peer-resident test below stays, it is right)
-        if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
+        if (tail_rank > 0 && !d.plan->bounded_miss_tail && d.peer == nullptr && d.remote_count == 0) {
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
@@ -5845,20 +5867,27 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
-            kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+            kind[i] = e == -2 ? -2 : (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
+    // The legacy device-plan graph copies every CPU row. The device-hits-only
+    // graph instead masks its hits in copy_rows_from_mapped when dec_batch is on.
     static const bool device_plan = [] {
         const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    static const bool device_hit_zero = [] {
+        const char* v = std::getenv("STRATA_VERIFY_DEVICE_HIT_ZERO");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool device_masks_local_hits = device_hit_zero && d.plan != nullptr && d.plan->device_hits_only &&
+        d.peer == nullptr && d.remote_count == 0 && d.fs == nullptr;
+    const bool gpu_zeroes_hits = d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap &&
+        dec_batch && (!device_plan || device_masks_local_hits);
     bool any_cpu = false;
     bool any_tail = false;
     for (int64_t i = 0; i < n; ++i) {
@@ -5895,15 +5924,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
-            published = ids[i] < 0 || ids[i] >= d.n_expert ||
-                        d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0;
+            published = ids[i] != -2 && (ids[i] < 0 || ids[i] >= d.n_expert ||
+                        d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0);
         if (!published) ++d.stale_x;
     }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
+        static const bool quantize_cpu_rows_only = [] {
+            const char* v = std::getenv("STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
         for (int64_t t = 0; t < n_tok; ++t) {
+            if (quantize_cpu_rows_only &&
+                std::find(kind + t * k, kind + (t + 1) * k, -1) == kind + (t + 1) * k) continue;
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
@@ -5964,6 +5999,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!first_pass && (e < 0 || e >= d.n_expert || kind[i] != -1 || !take(e, want)))
                 continue;   // a later batch: only the CPU entries of the experts that just landed
             if (first_pass && kind[i] == -1 && e >= 0 && e < d.n_expert && !take(e, 0)) continue;   // being read: a later batch
+            if (kind[i] == -2) {            // Pruned routes and skipped tail experts contribute zero.
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                if (e == -2) ++d.mass_pruned_entries;
+                else ++d.tail_skipped;
+                continue;
+            }
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 static thread_local char oor_buf[160];
@@ -5974,11 +6015,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_layer = d.layers;
                 d.fail_expert = e;
                 return;
-            }
-            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
-                std::memset(row, 0, (size_t) H * sizeof(float));
-                ++d.tail_skipped;
-                continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;

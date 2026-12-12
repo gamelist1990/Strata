@@ -429,6 +429,13 @@ public:
     }
     bool close() {
         if (fd_ < 0) return true;
+        static const bool drop_pc = [] {
+            const char* e = std::getenv("STRATA_KV_SPILL_NO_PAGECACHE");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (drop_pc && !direct_) {
+            (void) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+        }
         const bool ok = ::close(fd_) == 0;
         if (!ok) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
         fd_ = -1;
@@ -527,7 +534,9 @@ bool free_space(const std::string& path, uint64_t& out) {
 
 class FileSink {
 public:
-    explicit FileSink(RawFile& f) : buf_(aligned_block()), f_(f) {}
+    explicit FileSink(RawFile& f, const SessionWriteOptions& opt)
+        : buf_(aligned_block()), f_(f), cancel_(opt.cancel), image_lock_(opt.image_lock),
+          block_bytes_(cancel_ ? size_t(4) << 20 : kBlock) {}
     bool ok() const { return buf_ != nullptr; }
     std::string error() const {
         if (!buf_) return "out of memory for the write buffer";
@@ -535,20 +544,23 @@ public:
     }
     SessionError kind() const { return buf_ ? (fault_ ? fault_kind_ : f_.kind()) : SessionError::memory; }
     // room in the block for in-place production (avoids a staging copy)
-    uint8_t* span(size_t& room) { room = kBlock - used_; return buf_.get() + used_; }
-    bool commit(size_t n) { used_ += n; total_ += n; return used_ < kBlock || drain(); }
+    uint8_t* span(size_t& room) { room = block_bytes_ - used_; return buf_.get() + used_; }
+    bool commit(size_t n) { used_ += n; total_ += n; return used_ < block_bytes_ || drain(); }
     bool write(const void* p, size_t n) {
         const uint8_t* s = static_cast<const uint8_t*>(p);
         while (n) {
+            if (cancelled()) return false;
             size_t room = 0;
             uint8_t* d = span(room);
-            const size_t c = std::min(room, n);
+            const size_t c = std::min(room, chunk_size(n));
             std::memcpy(d, s, c);
-            if (!commit(c)) return false;
+            if (!commit(c) || cancelled()) return false;
             s += c; n -= c;
         }
         return true;
     }
+    bool cancelled() const { return cancel_ && cancel_->load(std::memory_order_relaxed); }
+    size_t chunk_size(size_t n) const { return cancel_ ? std::min(n, block_bytes_) : n; }
     // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
@@ -572,6 +584,7 @@ private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
         if (write_fault) { fail_with(write_fault); return false; }
+        session_detail::UnlockImageForIo unlocked(image_lock_);
         if (!f_.write_all(buf_.get(), used_)) return false;
         used_ = 0;
         if (progress) (*progress)(total_, expected);
@@ -579,6 +592,9 @@ private:
     }
     Aligned buf_;
     RawFile& f_;
+    const std::atomic<bool>* cancel_;
+    std::unique_lock<std::mutex>* image_lock_;
+    size_t block_bytes_;
     bool fault_ = false;
     SessionError fault_kind_ = SessionError::io;
     std::string fault_msg_;
@@ -626,6 +642,8 @@ private:
 };
 
 // ---- serialization: the same walk counts (f == nullptr) and writes
+struct WriteCancelled {};
+
 struct Out {
     FileSink* f = nullptr;
     SessionHasher* hash = nullptr;
@@ -638,8 +656,18 @@ struct Out {
     void raw(const void* p, size_t c) {
         count(c);
         if (!f || !ok || !c) return;
-        if (hash) hash->update(p, c);
-        ok = f->write(p, c);
+        const auto* bytes = static_cast<const uint8_t*>(p);
+        while (c != 0 && ok) {
+            if (f->cancelled()) throw WriteCancelled{};
+            const size_t n = f->chunk_size(c);
+            if (hash) hash->update(bytes, n);
+            ok = f->write(bytes, n);
+            // Unwind immediately: put_payload's iterators can refer into the image
+            // that the request took while drain() was in the OS.
+            if (f->cancelled()) throw WriteCancelled{};
+            bytes += n;
+            c -= n;
+        }
     }
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
@@ -1103,6 +1131,8 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
                 SessionStatus& st) {
     st = {};
+    auto check_cancel = [&] { if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) throw WriteCancelled{}; };
+    check_cancel();
     st.error = SessionError::invalid;   // refusals before any disk access
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
@@ -1116,6 +1146,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
+        session_detail::UnlockImageForIo unlocked(opt.image_lock);
         uint64_t avail = 0;
         if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
         if (avail < total || avail - total < opt.min_free_bytes) {
@@ -1127,14 +1158,18 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         }
     }
     Publisher pub;
-    if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
-    if (!pub.create_temp(raw, error)) {
-        st.error = raw.kind();
-        error = "session file: cannot create a temporary file beside " + path + ": " + error;
-        return false;
+    {
+        session_detail::UnlockImageForIo unlocked(opt.image_lock);
+        if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
+        if (!pub.create_temp(raw, error)) {
+            st.error = raw.kind();
+            error = "session file: cannot create a temporary file beside " + path + ": " + error;
+            return false;
+        }
     }
-    FileSink f(raw);
+    check_cancel();
+    FileSink f(raw, opt);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     if (opt.progress) f.progress.emplace(opt.progress);
     f.phase = opt.phase;
@@ -1156,13 +1191,19 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         const uint64_t ph = hash.digest();
         ok = f.write(&ph, 8) && f.write(kEnd, 8);
     }
-    ok = f.finish(opt.durable) && ok;
+    check_cancel();
+    {
+        session_detail::UnlockImageForIo unlocked(opt.image_lock);
+        ok = f.finish(opt.durable) && ok;
+    }
+    check_cancel();
     std::string why;
     if (!ok) {
         why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
                               : f.error();
         st.error = out.read_failed ? SessionError::io : f.kind();
     } else {
+        session_detail::UnlockImageForIo unlocked(opt.image_lock);
         if (opt.phase) opt.phase("publish", total);
         if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
@@ -1182,6 +1223,9 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
     bool ok = false;
     try {
         ok = write_impl(path, image, sources, id, bytes, error, opt, st);
+    } catch (const WriteCancelled&) {
+        error = "session file: write cancelled";
+        st.error = SessionError::io;
     } catch (const std::bad_alloc&) {
         error = "session file: out of memory while writing " + path;
         st.error = SessionError::memory;
