@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import tempfile
@@ -153,6 +154,41 @@ class ParallelModelSwitchTests(unittest.TestCase):
             self.assertEqual(qwen["parallel"], 1)
             self.assertFalse(bolt["parallel_optimized"])
             self.assertEqual(bolt["parallel_options"], [2])
+
+    def test_benchmark_accepts_explicit_parallel_slots(self) -> None:
+        for requested, initial_batch, model_id, expected_batch, launches in (
+            (1, 1, "qwen4-35b-a3b", 1, 1),
+            (2, 2, "qwen4-35b-a3b", 2, 1),
+            (2, 1, "qwen4-35b-a3b", 2, 2),
+            (2, 1, "unconfigured", 1, 1),
+        ):
+            with self.subTest(requested=requested, initial_batch=initial_batch, model_id=model_id):
+                with tempfile.TemporaryDirectory() as td:
+                    svc, _, launched = self._make_service(Path(td))
+                    svc.active_model_id = model_id
+                    svc.engine.batch = initial_batch
+                    manager = mock.Mock()
+                    manager.start.return_value = (True, "Started 1 questions")
+                    with mock.patch.object(svc, "start_telemetry"):
+                        httpd = srv.serve(svc, port=0)
+                    conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+                    try:
+                        with mock.patch.object(svc, "eval_manager", return_value=manager):
+                            conn.request("POST", "/api/eval/run",
+                                         body=json.dumps({"question_ids": ["math_01"], "parallel_slots": requested}),
+                                         headers={"Content-Type": "application/json"})
+                            res = conn.getresponse()
+                            body = json.loads(res.read())
+                        self.assertEqual(res.status, 200, body)
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(len(launched), launches)
+                        manager.start.assert_called_once()
+                        self.assertEqual(manager.start.call_args.kwargs["parallel_slots"], requested)
+                        self.assertEqual(manager.start.call_args.kwargs["max_slots"], expected_batch)
+                    finally:
+                        conn.close()
+                        httpd.shutdown()
+                        httpd.server_close()
 
     def test_same_model_parallel_switch_reconfigures_engine_and_persists(self) -> None:
         with tempfile.TemporaryDirectory() as td:

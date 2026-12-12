@@ -9749,18 +9749,20 @@ def make_handler(svc: Service):
                     unlimited = bool(body.get("unlimited")) or (raw_mt is not None and int(raw_mt) <= 0)
                     eff_mt = 0 if unlimited else int(raw_mt or 1024)
                     req_par = body.get("parallel_slots")
+                    active_profile = next(
+                        (m for m in svc.main_models if m["id"] == svc.active_model_id), None
+                    )
                     if (
                         req_par is not None
                         and not isinstance(req_par, bool)
                         and str(req_par).strip().isdigit()
-                        and svc.active_model_id
-                        and svc.active_model_id in svc.model_profiles
+                        and active_profile is not None
                     ):
                         want_par = max(1, int(str(req_par).strip()))
-                        p_opt, _, p_opts = _profile_parallel_meta(svc.model_profiles[svc.active_model_id])
-                        cur_par = max(1, int(getattr(svc, "active_parallel", 1) or 1))
+                        p_opt, _, p_opts = _profile_parallel_meta(active_profile)
+                        cur_par = int(getattr(svc.engine, "batch", 0) or getattr(svc, "requested_slots", 0) or 1)
                         if p_opt and want_par in p_opts and want_par != cur_par:
-                            svc.switch_main_model(svc.active_model_id, parallel=want_par)
+                            svc.switch_main_model(active_profile["id"], parallel=want_par)
                     with LAB.control:
                         ok, msg = svc.eval_manager().start(
                             preset_id=body.get("preset_id", "builtin"),
