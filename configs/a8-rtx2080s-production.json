@@ -134,7 +134,9 @@
         "--draft-conf",
         "0.45",
         "--conversation-cache-park-gain",
-        "4096"
+        "4096",
+        "--pcie-frac",
+        "0"
       ],
       "env": {
         "STRATA_ARENA_RAM_WAIT_S": "0",
@@ -248,7 +250,19 @@
         "STRATA_LOOKAHEAD": "1",
         "STRATA_LOOKAHEAD_K": "12",
         "STRATA_ROUTE_RESIDENT": "4.0",
-        "STRATA_ROUTE_RESIDENT_RANKS": "2-7"
+        "STRATA_ROUTE_RESIDENT_RANKS": "2-7",
+        "STRATA_BATCH_DEVICE_HITS": "1",
+        "STRATA_BATCH_SOLO_FULL_CAP": "1",
+        "STRATA_ROUTE_MISS_MASS": "0.90",
+        "STRATA_ROUTE_MISS_MIN_P": "0.03",
+        "STRATA_ROUTE_MISS_LOCK": "2",
+        "STRATA_KV_PTR_DRAFT": "1",
+        "STRATA_KV_PTR_MIN_MASS": "0.25",
+        "STRATA_DRAFT_MARGINAL_OPT": "1",
+        "STRATA_PREFILL_MERGE_ROOT": "1",
+        "STRATA_QSA_PF_EPS": "0.0001",
+        "STRATA_QSA_PF_MIN_TOPK": "256",
+        "STRATA_SSD_SPILL_CANCEL": "1"
       },
       "vision": {
         "exe": "/home/pexserver-home/WorkSpace/AI-Inference/releases/strata-q4-lite-0.1.77/strata-vision",
@@ -327,7 +341,19 @@
             "STRATA_LOOKAHEAD": "1",
             "STRATA_LOOKAHEAD_K": "12",
             "STRATA_ROUTE_RESIDENT": "4.0",
-            "STRATA_ROUTE_RESIDENT_RANKS": "2-7"
+            "STRATA_ROUTE_RESIDENT_RANKS": "2-7",
+            "STRATA_BATCH_DEVICE_HITS": "1",
+            "STRATA_BATCH_SOLO_FULL_CAP": "1",
+            "STRATA_ROUTE_MISS_MASS": "0.90",
+            "STRATA_ROUTE_MISS_MIN_P": "0.03",
+            "STRATA_ROUTE_MISS_LOCK": "2",
+            "STRATA_KV_PTR_DRAFT": "1",
+            "STRATA_KV_PTR_MIN_MASS": "0.25",
+            "STRATA_DRAFT_MARGINAL_OPT": "1",
+            "STRATA_PREFILL_MERGE_ROOT": "1",
+            "STRATA_QSA_PF_EPS": "0.0001",
+            "STRATA_QSA_PF_MIN_TOPK": "256",
+            "STRATA_SSD_SPILL_CANCEL": "1"
           }
         },
         "2": {
@@ -388,7 +414,19 @@
             "STRATA_LOOKAHEAD": "1",
             "STRATA_LOOKAHEAD_K": "12",
             "STRATA_ROUTE_RESIDENT": "4.0",
-            "STRATA_ROUTE_RESIDENT_RANKS": "2-7"
+            "STRATA_ROUTE_RESIDENT_RANKS": "2-7",
+            "STRATA_BATCH_DEVICE_HITS": "1",
+            "STRATA_BATCH_SOLO_FULL_CAP": "1",
+            "STRATA_ROUTE_MISS_MASS": "0.90",
+            "STRATA_ROUTE_MISS_MIN_P": "0.03",
+            "STRATA_ROUTE_MISS_LOCK": "2",
+            "STRATA_KV_PTR_DRAFT": "1",
+            "STRATA_KV_PTR_MIN_MASS": "0.25",
+            "STRATA_DRAFT_MARGINAL_OPT": "1",
+            "STRATA_PREFILL_MERGE_ROOT": "1",
+            "STRATA_QSA_PF_EPS": "0.0001",
+            "STRATA_QSA_PF_MIN_TOPK": "256",
+            "STRATA_SSD_SPILL_CANCEL": "1"
           }
         },
         "3": {
@@ -449,7 +487,19 @@
             "STRATA_LOOKAHEAD": "1",
             "STRATA_LOOKAHEAD_K": "12",
             "STRATA_ROUTE_RESIDENT": "4.0",
-            "STRATA_ROUTE_RESIDENT_RANKS": "2-7"
+            "STRATA_ROUTE_RESIDENT_RANKS": "2-7",
+            "STRATA_BATCH_DEVICE_HITS": "1",
+            "STRATA_BATCH_SOLO_FULL_CAP": "1",
+            "STRATA_ROUTE_MISS_MASS": "0.90",
+            "STRATA_ROUTE_MISS_MIN_P": "0.03",
+            "STRATA_ROUTE_MISS_LOCK": "2",
+            "STRATA_KV_PTR_DRAFT": "1",
+            "STRATA_KV_PTR_MIN_MASS": "0.25",
+            "STRATA_DRAFT_MARGINAL_OPT": "1",
+            "STRATA_PREFILL_MERGE_ROOT": "1",
+            "STRATA_QSA_PF_EPS": "0.0001",
+            "STRATA_QSA_PF_MIN_TOPK": "256",
+            "STRATA_SSD_SPILL_CANCEL": "1"
           }
         },
         "5": {
@@ -510,7 +560,19 @@
             "STRATA_LOOKAHEAD": "1",
             "STRATA_LOOKAHEAD_K": "12",
             "STRATA_ROUTE_RESIDENT": "4.0",
-            "STRATA_ROUTE_RESIDENT_RANKS": "2-7"
+            "STRATA_ROUTE_RESIDENT_RANKS": "2-7",
+            "STRATA_BATCH_DEVICE_HITS": "1",
+            "STRATA_BATCH_SOLO_FULL_CAP": "1",
+            "STRATA_ROUTE_MISS_MASS": "0.90",
+            "STRATA_ROUTE_MISS_MIN_P": "0.03",
+            "STRATA_ROUTE_MISS_LOCK": "2",
+            "STRATA_KV_PTR_DRAFT": "1",
+            "STRATA_KV_PTR_MIN_MASS": "0.25",
+            "STRATA_DRAFT_MARGINAL_OPT": "1",
+            "STRATA_PREFILL_MERGE_ROOT": "1",
+            "STRATA_QSA_PF_EPS": "0.0001",
+            "STRATA_QSA_PF_MIN_TOPK": "256",
+            "STRATA_SSD_SPILL_CANCEL": "1"
           }
         }
       },
