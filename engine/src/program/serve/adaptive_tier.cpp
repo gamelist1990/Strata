@@ -436,8 +436,9 @@ void AdaptiveTierController::a_pick() {
             }
             if ((int64_t) aswaps.size() < eff_a_cap && max_ssd_swaps > 0) {
                 const auto mem_s = strata::core::pc_lock::sample_system_memory();
-                const bool allow_ssd = !mem_s.valid_meminfo || mem_s.mem_free_bytes >= (512ull << 20);
-                const int eff_max_ssd = (mem_s.valid_meminfo && mem_s.mem_free_bytes < (768ull << 20))
+                // W122-B: Raise SSD-swap MemFree floor to 640 MiB (matching W116-B) so 32K decode stays pswpout == 0.
+                const bool allow_ssd = !mem_s.valid_meminfo || mem_s.mem_free_bytes >= (640ull << 20);
+                const int eff_max_ssd = (mem_s.valid_meminfo && mem_s.mem_free_bytes < (896ull << 20))
                     ? std::min(max_ssd_swaps, 2)
                     : max_ssd_swaps;
                 if (allow_ssd) {
