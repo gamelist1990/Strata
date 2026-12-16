@@ -1847,6 +1847,437 @@ STRATA_FORCE_INLINE void q80_prep(const void* const* act, int nt, int nb, float*
         default: FN<8>(__VA_ARGS__); break; \
     }
 
+
+// ============================================================================
+// Wave 111 (W111-B / W111-C): Q2_K (type 10) & Q3_K (type 11) x Q8_K
+// Zero-spill AVX-512 VNNI multi-token (NT=1..8, tiled for NT>8), 2-row fused GU
+// and 4-row/2-row/1-row Down. 0-ULP bit-exact to dot_q2_K_q8_K / dot_q3_K_q8_K.
+// ============================================================================
+
+template <int NT, int HalfIdx>
+STRATA_FORCE_INLINE void q2k_row_accum(const block_q2_K& blk, int i,
+                                       const void* const* act, Zmm8& acc) noexcept {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0xF);
+    const float xd = half_at(&blk, 40);
+    const float xdmin = half_at(&blk, 41);
+    const __m128i mins_and_scales = _mm_loadu_si128((const __m128i*) blk.scales);
+    const __m128i scales8 = _mm_and_si128(mins_and_scales, m4);
+    const __m128i mins8 = _mm_and_si128(_mm_srli_epi16(mins_and_scales, 4), m4);
+    const __m256i mins16 = _mm256_cvtepi8_epi16(mins8);
+    const __m256i qa = _mm256_loadu_si256((const __m256i*) (blk.qs + 0));
+    const __m256i qb = _mm256_loadu_si256((const __m256i*) (blk.qs + 32));
+    const __m512i w0 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(qa, m3)),
+                                          _mm256_and_si256(_mm256_srli_epi16(qa, 2), m3), 1);
+    const __m512i w1 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(_mm256_srli_epi16(qa, 4), m3)),
+                                          _mm256_and_si256(_mm256_srli_epi16(qa, 6), m3), 1);
+    const __m512i w2 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(qb, m3)),
+                                          _mm256_and_si256(_mm256_srli_epi16(qb, 2), m3), 1);
+    const __m512i w3 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(_mm256_srli_epi16(qb, 4), m3)),
+                                          _mm256_and_si256(_mm256_srli_epi16(qb, 6), m3), 1);
+    const __m512i zero = _mm512_setzero_si512();
+    constexpr __mmask16 kAccMask = HalfIdx == 0 ? (__mmask16) 0x00FFu : (__mmask16) 0xFF00u;
+    unroll_nt<NT>([&]<int T>() {
+        const block_q8_K* y = (const block_q8_K*) act[T] + i;
+        const float yd = y->d;
+        const __m256i prod = _mm256_madd_epi16(mins16, _mm256_loadu_si256((const __m256i*) y->bsums));
+        const __m512i p512 = HalfIdx == 0 ? _mm512_castsi256_si512(prod) : _mm512_broadcast_i64x4(prod);
+        at<T>(acc) = _mm512_mask3_fmadd_ps(_mm512_set1_ps(-yd * xdmin), _mm512_cvtepi32_ps(p512), at<T>(acc), kAccMask);
+        __m512i sumi0 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales8, 0, 1),
+                                            _mm512_maddubs_epi16(w0, _mm512_loadu_si512((const void*) (y->qs))));
+        __m512i sumi1 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales8, 2, 3),
+                                            _mm512_maddubs_epi16(w1, _mm512_loadu_si512((const void*) (y->qs + 64))));
+        sumi0 = _mm512_dpwssd_epi32(sumi0, q6k_scale_zmm(scales8, 4, 5),
+                                    _mm512_maddubs_epi16(w2, _mm512_loadu_si512((const void*) (y->qs + 128))));
+        sumi1 = _mm512_dpwssd_epi32(sumi1, q6k_scale_zmm(scales8, 6, 7),
+                                    _mm512_maddubs_epi16(w3, _mm512_loadu_si512((const void*) (y->qs + 192))));
+        const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+        const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+        const __m512i s512 = HalfIdx == 0 ? _mm512_castsi256_si512(sumi) : _mm512_broadcast_i64x4(sumi);
+        at<T>(acc) = _mm512_mask3_fmadd_ps(_mm512_set1_ps(yd * xd), _mm512_cvtepi32_ps(s512), at<T>(acc), kAccMask);
+    });
+}
+
+template <int NT>
+STRATA_NOINLINE void q2k_gu_direct_2row(const block_q2_K* wg0, const block_q2_K* wg1,
+                                        const block_q2_K* wu0, const block_q2_K* wu1,
+                                        int nb, const void* const* act,
+                                        float* g0_out, float* g1_out, float* u0_out, float* u1_out) {
+    Zmm8 acc_g, acc_u;
+    zero_regs<NT>(acc_g); zero_regs<NT>(acc_u);
+    for (int i = 0; i < nb; ++i) {
+        kq_pf_k_cl((const uint8_t*) wg0, i, nb, sizeof(block_q2_K));
+        q2k_row_accum<NT, 0>(wg0[i], i, act, acc_g);
+        kq_pf_k_cl((const uint8_t*) wg1, i, nb, sizeof(block_q2_K));
+        q2k_row_accum<NT, 1>(wg1[i], i, act, acc_g);
+        kq_pf_k_cl((const uint8_t*) wu0, i, nb, sizeof(block_q2_K));
+        q2k_row_accum<NT, 0>(wu0[i], i, act, acc_u);
+        kq_pf_k_cl((const uint8_t*) wu1, i, nb, sizeof(block_q2_K));
+        q2k_row_accum<NT, 1>(wu1[i], i, act, acc_u);
+    }
+    unroll_nt<NT>([&]<int T>() {
+        g0_out[T] = kq_hsum8_lo(at<T>(acc_g)); g1_out[T] = kq_hsum8_hi(at<T>(acc_g));
+        u0_out[T] = kq_hsum8_lo(at<T>(acc_u)); u1_out[T] = kq_hsum8_hi(at<T>(acc_u));
+    });
+}
+
+template <int NT>
+STRATA_NOINLINE void q2k_gu_direct(const block_q2_K* wg, const block_q2_K* wu, int nb, const void* const* act,
+                                   float* g_out, float* u_out) {
+    Zmm8 acc_gu;
+    zero_regs<NT>(acc_gu);
+    for (int i = 0; i < nb; ++i) {
+        kq_pf_k_cl((const uint8_t*) wg, i, nb, sizeof(block_q2_K));
+        q2k_row_accum<NT, 0>(wg[i], i, act, acc_gu);
+        kq_pf_k_cl((const uint8_t*) wu, i, nb, sizeof(block_q2_K));
+        q2k_row_accum<NT, 1>(wu[i], i, act, acc_gu);
+    }
+    unroll_nt<NT>([&]<int T>() {
+        g_out[T] = kq_hsum8_lo(at<T>(acc_gu));
+        u_out[T] = kq_hsum8_hi(at<T>(acc_gu));
+    });
+}
+
+template <int NT>
+STRATA_NOINLINE void q2k_rows_direct(const block_q2_K* w, int nb, const void* const* act, float* out) {
+    Ymm8 acc;
+    zero_regs<NT>(acc);
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0xF);
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nb; ++i) {
+        kq_pf_k_cl((const uint8_t*) w, i, nb, sizeof(block_q2_K));
+        const float xd = half_at(&w[i], 40);
+        const float xdmin = half_at(&w[i], 41);
+        const __m128i mins_and_scales = _mm_loadu_si128((const __m128i*) w[i].scales);
+        const __m128i scales8 = _mm_and_si128(mins_and_scales, m4);
+        const __m128i mins8 = _mm_and_si128(_mm_srli_epi16(mins_and_scales, 4), m4);
+        const __m256i mins16 = _mm256_cvtepi8_epi16(mins8);
+        const __m256i qa = _mm256_loadu_si256((const __m256i*) (w[i].qs + 0));
+        const __m256i qb = _mm256_loadu_si256((const __m256i*) (w[i].qs + 32));
+        const __m512i w0 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(qa, m3)),
+                                              _mm256_and_si256(_mm256_srli_epi16(qa, 2), m3), 1);
+        const __m512i w1 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(_mm256_srli_epi16(qa, 4), m3)),
+                                              _mm256_and_si256(_mm256_srli_epi16(qa, 6), m3), 1);
+        const __m512i w2 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(qb, m3)),
+                                              _mm256_and_si256(_mm256_srli_epi16(qb, 2), m3), 1);
+        const __m512i w3 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(_mm256_srli_epi16(qb, 4), m3)),
+                                              _mm256_and_si256(_mm256_srli_epi16(qb, 6), m3), 1);
+        unroll_nt<NT>([&]<int T>() {
+            const block_q8_K* y = (const block_q8_K*) act[T] + i;
+            const float yd = y->d;
+            const __m256i prod = _mm256_madd_epi16(mins16, _mm256_loadu_si256((const __m256i*) y->bsums));
+            at<T>(acc) = _mm256_fmadd_ps(_mm256_set1_ps(-yd * xdmin), _mm256_cvtepi32_ps(prod), at<T>(acc));
+            __m512i sumi0 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales8, 0, 1),
+                                                _mm512_maddubs_epi16(w0, _mm512_loadu_si512((const void*) (y->qs))));
+            __m512i sumi1 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales8, 2, 3),
+                                                _mm512_maddubs_epi16(w1, _mm512_loadu_si512((const void*) (y->qs + 64))));
+            sumi0 = _mm512_dpwssd_epi32(sumi0, q6k_scale_zmm(scales8, 4, 5),
+                                        _mm512_maddubs_epi16(w2, _mm512_loadu_si512((const void*) (y->qs + 128))));
+            sumi1 = _mm512_dpwssd_epi32(sumi1, q6k_scale_zmm(scales8, 6, 7),
+                                        _mm512_maddubs_epi16(w3, _mm512_loadu_si512((const void*) (y->qs + 192))));
+            const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+            at<T>(acc) = _mm256_fmadd_ps(_mm256_set1_ps(yd * xd), _mm256_cvtepi32_ps(sumi), at<T>(acc));
+        });
+    }
+    unroll_nt<NT>([&]<int T>() { out[T] = hsum_float_8(at<T>(acc)); });
+}
+
+template <int NT>
+STRATA_NOINLINE void q2k_gu_direct_loop(const uint8_t* blob, size_t gu_row, size_t up_off, int nb,
+                                        const void* const* act, float* const* ff, int r0, int r1) {
+    int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 1 < r1; r += 2) {
+            kq_pf_row_ahead(blob, gu_row, r, 2, r1);
+            kq_pf_row_ahead(blob + up_off, gu_row, r, 2, r1);
+            const auto* wg0 = (const block_q2_K*) (blob + (size_t) (r + 0) * gu_row);
+            const auto* wg1 = (const block_q2_K*) (blob + (size_t) (r + 1) * gu_row);
+            const auto* wu0 = (const block_q2_K*) (blob + up_off + (size_t) (r + 0) * gu_row);
+            const auto* wu1 = (const block_q2_K*) (blob + up_off + (size_t) (r + 1) * gu_row);
+            float g0[NT], g1[NT], u0[NT], u1[NT];
+            q2k_gu_direct_2row<NT>(wg0, wg1, wu0, wu1, nb, act, g0, g1, u0, u1);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r + 0] = (g0[t] / (1.f + std::exp(-g0[t]))) * u0[t];
+                ff[t][r + 1] = (g1[t] / (1.f + std::exp(-g1[t]))) * u1[t];
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        kq_pf_row_ahead(blob, gu_row, r, 1, r1);
+        kq_pf_row_ahead(blob + up_off, gu_row, r, 1, r1);
+        const auto* wg = (const block_q2_K*) (blob + (size_t) r * gu_row);
+        const auto* wu = (const block_q2_K*) (blob + up_off + (size_t) r * gu_row);
+        float g[NT], u[NT];
+        q2k_gu_direct<NT>(wg, wu, nb, act, g, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
+template <int NT>
+STRATA_NOINLINE void q2k_rows_direct_loop(const uint8_t* w, size_t row_bytes, int nb,
+                                          const void* const* act, float* const* out, int r0, int r1) {
+    int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 3 < r1; r += 4) {
+            kq_pf_row_ahead(w, row_bytes, r, 4, r1);
+            const auto* w0 = (const block_q2_K*) (w + (size_t) (r + 0) * row_bytes);
+            const auto* w1 = (const block_q2_K*) (w + (size_t) (r + 1) * row_bytes);
+            const auto* w2 = (const block_q2_K*) (w + (size_t) (r + 2) * row_bytes);
+            const auto* w3 = (const block_q2_K*) (w + (size_t) (r + 3) * row_bytes);
+            float o0[NT], o1[NT], o2[NT], o3[NT];
+            q2k_gu_direct_2row<NT>(w0, w1, w2, w3, nb, act, o0, o1, o2, o3);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r + 0] = o0[t]; out[t][r + 1] = o1[t];
+                out[t][r + 2] = o2[t]; out[t][r + 3] = o3[t];
+            }
+        }
+    }
+    for (; r + 1 < r1; r += 2) {
+        kq_pf_row_ahead(w, row_bytes, r, 2, r1);
+        const auto* w0 = (const block_q2_K*) (w + (size_t) (r + 0) * row_bytes);
+        const auto* w1 = (const block_q2_K*) (w + (size_t) (r + 1) * row_bytes);
+        float o0[NT], o1[NT];
+        q2k_gu_direct<NT>(w0, w1, nb, act, o0, o1);
+        for (int t = 0; t < NT; ++t) { out[t][r + 0] = o0[t]; out[t][r + 1] = o1[t]; }
+    }
+    for (; r < r1; ++r) {
+        const auto* row = (const block_q2_K*) (w + (size_t) r * row_bytes);
+        float s[NT];
+        q2k_rows_direct<NT>(row, nb, act, s);
+        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+    }
+}
+
+STRATA_FORCE_INLINE __m128i q3k_unpack_scales_128(const uint8_t* sc) noexcept {
+    uint32_t aux[3];
+    std::memcpy(aux, sc, 12);
+    const uint32_t kmask1 = 0x03030303u;
+    const uint32_t kmask2 = 0x0f0f0f0fu;
+    const __m128i s = _mm_set_epi32(
+        (int) (((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4)),
+        (int) (((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4)),
+        (int) ((aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4)),
+        (int) ((aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4)));
+    return _mm_sub_epi8(s, _mm_set1_epi8(32));
+}
+
+template <int NT, int HalfIdx>
+STRATA_FORCE_INLINE void q3k_row_accum(const block_q3_K& blk, int i,
+                                       const void* const* act, Zmm8& acc) noexcept {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m512i m4 = _mm512_set1_epi8(4);
+    const float xd = h2f(blk.d);
+    const __m128i scales = q3k_unpack_scales_128(blk.scales);
+    const __m256i hbits = _mm256_loadu_si256((const __m256i*) blk.hmask);
+    const __m256i qa = _mm256_loadu_si256((const __m256i*) (blk.qs + 0));
+    const __m256i qb = _mm256_loadu_si256((const __m256i*) (blk.qs + 32));
+    const __m256i q0 = _mm256_or_si256(_mm256_and_si256(qa, m3),
+                                       _mm256_slli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(1)), 2));
+    const __m256i q1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qa, 2), m3),
+                                       _mm256_slli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(2)), 1));
+    const __m256i q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qa, 4), m3),
+                                       _mm256_and_si256(hbits, _mm256_set1_epi8(4)));
+    const __m256i q3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qa, 6), m3),
+                                       _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(8)), 1));
+    const __m256i q4 = _mm256_or_si256(_mm256_and_si256(qb, m3),
+                                       _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(16)), 2));
+    const __m256i q5 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qb, 2), m3),
+                                       _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(32)), 3));
+    const __m256i q6 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qb, 4), m3),
+                                       _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(64)), 4));
+    const __m256i q7 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qb, 6), m3),
+                                       _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8((char) 0x80)), 5));
+    const __m512i w0 = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+    const __m512i w1 = _mm512_inserti64x4(_mm512_castsi256_si512(q2), q3, 1);
+    const __m512i w2 = _mm512_inserti64x4(_mm512_castsi256_si512(q4), q5, 1);
+    const __m512i w3 = _mm512_inserti64x4(_mm512_castsi256_si512(q6), q7, 1);
+    const __m512i zero = _mm512_setzero_si512();
+    constexpr __mmask16 kAccMask = HalfIdx == 0 ? (__mmask16) 0x00FFu : (__mmask16) 0xFF00u;
+    unroll_nt<NT>([&]<int T>() {
+        const block_q8_K* y = (const block_q8_K*) act[T] + i;
+        const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
+        const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
+        const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
+        const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+        __m512i sumi0 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales, 0, 1),
+                                            _mm512_sub_epi16(_mm512_maddubs_epi16(w0, y0), _mm512_maddubs_epi16(m4, y0)));
+        __m512i sumi1 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales, 2, 3),
+                                            _mm512_sub_epi16(_mm512_maddubs_epi16(w1, y1), _mm512_maddubs_epi16(m4, y1)));
+        sumi0 = _mm512_dpwssd_epi32(sumi0, q6k_scale_zmm(scales, 4, 5),
+                                    _mm512_sub_epi16(_mm512_maddubs_epi16(w2, y2), _mm512_maddubs_epi16(m4, y2)));
+        sumi1 = _mm512_dpwssd_epi32(sumi1, q6k_scale_zmm(scales, 6, 7),
+                                    _mm512_sub_epi16(_mm512_maddubs_epi16(w3, y3), _mm512_maddubs_epi16(m4, y3)));
+        const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+        const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+        const __m512i s512 = HalfIdx == 0 ? _mm512_castsi256_si512(sumi) : _mm512_broadcast_i64x4(sumi);
+        at<T>(acc) = _mm512_mask3_fmadd_ps(_mm512_set1_ps(y->d * xd), _mm512_cvtepi32_ps(s512), at<T>(acc), kAccMask);
+    });
+}
+
+template <int NT>
+STRATA_NOINLINE void q3k_gu_direct_2row(const block_q3_K* wg0, const block_q3_K* wg1,
+                                        const block_q3_K* wu0, const block_q3_K* wu1,
+                                        int nb, const void* const* act,
+                                        float* g0_out, float* g1_out, float* u0_out, float* u1_out) {
+    Zmm8 acc_g, acc_u;
+    zero_regs<NT>(acc_g); zero_regs<NT>(acc_u);
+    for (int i = 0; i < nb; ++i) {
+        kq_pf_k_cl((const uint8_t*) wg0, i, nb, sizeof(block_q3_K));
+        q3k_row_accum<NT, 0>(wg0[i], i, act, acc_g);
+        kq_pf_k_cl((const uint8_t*) wg1, i, nb, sizeof(block_q3_K));
+        q3k_row_accum<NT, 1>(wg1[i], i, act, acc_g);
+        kq_pf_k_cl((const uint8_t*) wu0, i, nb, sizeof(block_q3_K));
+        q3k_row_accum<NT, 0>(wu0[i], i, act, acc_u);
+        kq_pf_k_cl((const uint8_t*) wu1, i, nb, sizeof(block_q3_K));
+        q3k_row_accum<NT, 1>(wu1[i], i, act, acc_u);
+    }
+    unroll_nt<NT>([&]<int T>() {
+        g0_out[T] = kq_hsum8_lo(at<T>(acc_g)); g1_out[T] = kq_hsum8_hi(at<T>(acc_g));
+        u0_out[T] = kq_hsum8_lo(at<T>(acc_u)); u1_out[T] = kq_hsum8_hi(at<T>(acc_u));
+    });
+}
+
+template <int NT>
+STRATA_NOINLINE void q3k_gu_direct(const block_q3_K* wg, const block_q3_K* wu, int nb, const void* const* act,
+                                   float* g_out, float* u_out) {
+    Zmm8 acc_gu;
+    zero_regs<NT>(acc_gu);
+    for (int i = 0; i < nb; ++i) {
+        kq_pf_k_cl((const uint8_t*) wg, i, nb, sizeof(block_q3_K));
+        q3k_row_accum<NT, 0>(wg[i], i, act, acc_gu);
+        kq_pf_k_cl((const uint8_t*) wu, i, nb, sizeof(block_q3_K));
+        q3k_row_accum<NT, 1>(wu[i], i, act, acc_gu);
+    }
+    unroll_nt<NT>([&]<int T>() {
+        g_out[T] = kq_hsum8_lo(at<T>(acc_gu));
+        u_out[T] = kq_hsum8_hi(at<T>(acc_gu));
+    });
+}
+
+template <int NT>
+STRATA_NOINLINE void q3k_rows_direct(const block_q3_K* w, int nb, const void* const* act, float* out) {
+    Ymm8 acc;
+    zero_regs<NT>(acc);
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m512i m4 = _mm512_set1_epi8(4);
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nb; ++i) {
+        kq_pf_k_cl((const uint8_t*) w, i, nb, sizeof(block_q3_K));
+        const float xd = h2f(w[i].d);
+        const __m128i scales = q3k_unpack_scales_128(w[i].scales);
+        const __m256i hbits = _mm256_loadu_si256((const __m256i*) w[i].hmask);
+        const __m256i qa = _mm256_loadu_si256((const __m256i*) (w[i].qs + 0));
+        const __m256i qb = _mm256_loadu_si256((const __m256i*) (w[i].qs + 32));
+        const __m256i q0 = _mm256_or_si256(_mm256_and_si256(qa, m3),
+                                           _mm256_slli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(1)), 2));
+        const __m256i q1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qa, 2), m3),
+                                           _mm256_slli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(2)), 1));
+        const __m256i q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qa, 4), m3),
+                                           _mm256_and_si256(hbits, _mm256_set1_epi8(4)));
+        const __m256i q3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qa, 6), m3),
+                                           _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(8)), 1));
+        const __m256i q4 = _mm256_or_si256(_mm256_and_si256(qb, m3),
+                                           _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(16)), 2));
+        const __m256i q5 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qb, 2), m3),
+                                           _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(32)), 3));
+        const __m256i q6 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qb, 4), m3),
+                                           _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8(64)), 4));
+        const __m256i q7 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qb, 6), m3),
+                                           _mm256_srli_epi16(_mm256_and_si256(hbits, _mm256_set1_epi8((char) 0x80)), 5));
+        const __m512i w0 = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+        const __m512i w1 = _mm512_inserti64x4(_mm512_castsi256_si512(q2), q3, 1);
+        const __m512i w2 = _mm512_inserti64x4(_mm512_castsi256_si512(q4), q5, 1);
+        const __m512i w3 = _mm512_inserti64x4(_mm512_castsi256_si512(q6), q7, 1);
+        unroll_nt<NT>([&]<int T>() {
+            const block_q8_K* y = (const block_q8_K*) act[T] + i;
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            __m512i sumi0 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales, 0, 1),
+                                                _mm512_sub_epi16(_mm512_maddubs_epi16(w0, y0), _mm512_maddubs_epi16(m4, y0)));
+            __m512i sumi1 = _mm512_dpwssd_epi32(zero, q6k_scale_zmm(scales, 2, 3),
+                                                _mm512_sub_epi16(_mm512_maddubs_epi16(w1, y1), _mm512_maddubs_epi16(m4, y1)));
+            sumi0 = _mm512_dpwssd_epi32(sumi0, q6k_scale_zmm(scales, 4, 5),
+                                        _mm512_sub_epi16(_mm512_maddubs_epi16(w2, y2), _mm512_maddubs_epi16(m4, y2)));
+            sumi1 = _mm512_dpwssd_epi32(sumi1, q6k_scale_zmm(scales, 6, 7),
+                                        _mm512_sub_epi16(_mm512_maddubs_epi16(w3, y3), _mm512_maddubs_epi16(m4, y3)));
+            const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+            at<T>(acc) = _mm256_fmadd_ps(_mm256_set1_ps(y->d * xd), _mm256_cvtepi32_ps(sumi), at<T>(acc));
+        });
+    }
+    unroll_nt<NT>([&]<int T>() { out[T] = hsum_float_8(at<T>(acc)); });
+}
+
+template <int NT>
+STRATA_NOINLINE void q3k_gu_direct_loop(const uint8_t* blob, size_t gu_row, size_t up_off, int nb,
+                                        const void* const* act, float* const* ff, int r0, int r1) {
+    int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 1 < r1; r += 2) {
+            kq_pf_row_ahead(blob, gu_row, r, 2, r1);
+            kq_pf_row_ahead(blob + up_off, gu_row, r, 2, r1);
+            const auto* wg0 = (const block_q3_K*) (blob + (size_t) (r + 0) * gu_row);
+            const auto* wg1 = (const block_q3_K*) (blob + (size_t) (r + 1) * gu_row);
+            const auto* wu0 = (const block_q3_K*) (blob + up_off + (size_t) (r + 0) * gu_row);
+            const auto* wu1 = (const block_q3_K*) (blob + up_off + (size_t) (r + 1) * gu_row);
+            float g0[NT], g1[NT], u0[NT], u1[NT];
+            q3k_gu_direct_2row<NT>(wg0, wg1, wu0, wu1, nb, act, g0, g1, u0, u1);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r + 0] = (g0[t] / (1.f + std::exp(-g0[t]))) * u0[t];
+                ff[t][r + 1] = (g1[t] / (1.f + std::exp(-g1[t]))) * u1[t];
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        kq_pf_row_ahead(blob, gu_row, r, 1, r1);
+        kq_pf_row_ahead(blob + up_off, gu_row, r, 1, r1);
+        const auto* wg = (const block_q3_K*) (blob + (size_t) r * gu_row);
+        const auto* wu = (const block_q3_K*) (blob + up_off + (size_t) r * gu_row);
+        float g[NT], u[NT];
+        q3k_gu_direct<NT>(wg, wu, nb, act, g, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
+template <int NT>
+STRATA_NOINLINE void q3k_rows_direct_loop(const uint8_t* w, size_t row_bytes, int nb,
+                                          const void* const* act, float* const* out, int r0, int r1) {
+    int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 3 < r1; r += 4) {
+            kq_pf_row_ahead(w, row_bytes, r, 4, r1);
+            const auto* w0 = (const block_q3_K*) (w + (size_t) (r + 0) * row_bytes);
+            const auto* w1 = (const block_q3_K*) (w + (size_t) (r + 1) * row_bytes);
+            const auto* w2 = (const block_q3_K*) (w + (size_t) (r + 2) * row_bytes);
+            const auto* w3 = (const block_q3_K*) (w + (size_t) (r + 3) * row_bytes);
+            float o0[NT], o1[NT], o2[NT], o3[NT];
+            q3k_gu_direct_2row<NT>(w0, w1, w2, w3, nb, act, o0, o1, o2, o3);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r + 0] = o0[t]; out[t][r + 1] = o1[t];
+                out[t][r + 2] = o2[t]; out[t][r + 3] = o3[t];
+            }
+        }
+    }
+    for (; r + 1 < r1; r += 2) {
+        kq_pf_row_ahead(w, row_bytes, r, 2, r1);
+        const auto* w0 = (const block_q3_K*) (w + (size_t) (r + 0) * row_bytes);
+        const auto* w1 = (const block_q3_K*) (w + (size_t) (r + 1) * row_bytes);
+        float o0[NT], o1[NT];
+        q3k_gu_direct<NT>(w0, w1, nb, act, o0, o1);
+        for (int t = 0; t < NT; ++t) { out[t][r + 0] = o0[t]; out[t][r + 1] = o1[t]; }
+    }
+    for (; r < r1; ++r) {
+        const auto* row = (const block_q3_K*) (w + (size_t) r * row_bytes);
+        float s[NT];
+        q3k_rows_direct<NT>(row, nb, act, s);
+        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+    }
+}
+
 }  // namespace
 
 // (kq512_supported is native_expert.cpp's, next to kq256_supported: #795)
@@ -1891,6 +2322,20 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         return;
     }
     const int nb = n / QK_K;
+    if (type == 10) {
+        for (int t0 = 0; t0 < nt; t0 += kTile) {
+            const int k = nt - t0 < kTile ? nt - t0 : kTile;
+            KQ_DISPATCH_NT(k, q2k_gu_direct_loop, blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1);
+        }
+        return;
+    }
+    if (type == 11) {
+        for (int t0 = 0; t0 < nt; t0 += kTile) {
+            const int k = nt - t0 < kTile ? nt - t0 : kTile;
+            KQ_DISPATCH_NT(k, q3k_gu_direct_loop, blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1);
+        }
+        return;
+    }
     if (type == 12 && (nb <= kMaxNbK || direct)) {
         __m128i q8s_stack[kQ8sStack];
         const size_t need = (size_t) nt * (size_t) nb;
@@ -1984,6 +2429,22 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1, bool direct) {
+    if (type == 10) {
+        const int nb = n / QK_K;
+        for (int t0 = 0; t0 < nt; t0 += kTile) {
+            const int k = nt - t0 < kTile ? nt - t0 : kTile;
+            KQ_DISPATCH_NT(k, q2k_rows_direct_loop, w, row_bytes, nb, act + t0, out + t0, r0, r1);
+        }
+        return;
+    }
+    if (type == 11) {
+        const int nb = n / QK_K;
+        for (int t0 = 0; t0 < nt; t0 += kTile) {
+            const int k = nt - t0 < kTile ? nt - t0 : kTile;
+            KQ_DISPATCH_NT(k, q3k_rows_direct_loop, w, row_bytes, nb, act + t0, out + t0, r0, r1);
+        }
+        return;
+    }
     if (type == 12) {
         const int nb = n / QK_K;
         __m128i q8s_stack[kQ8sStack];

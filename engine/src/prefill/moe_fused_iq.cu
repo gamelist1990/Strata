@@ -3526,7 +3526,7 @@ template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
 bool w110_fused_q3k_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_W110_FUSED_Q3K");
-        return v == nullptr || v[0] != '0';
+        return v != nullptr && v[0] != '0';
     }();
     return on;
 }
