@@ -128,6 +128,18 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
     return true;
 }
 
+bool valid_elastic_mapped(const QsaState& st, int64_t cells, std::string& error) {
+    if (st.kv_mode == 0 && st.kv_elastic >= 0 && cells > 0) {
+        const int64_t mapped = qsa_kv_elastic_cells_states(&st, 1);
+        if (cells > mapped) {
+            error = "conversation snapshot: K/V extent (" + std::to_string(cells) +
+                    " cells) exceeds mapped elastic VMM (" + std::to_string(mapped) + " cells)";
+            return false;
+        }
+    }
+    return true;
+}
+
 // STRATA_PARK_VRAM_MIB=N (with STRATA_PARK_ASYNC): a park also keeps the whole K/V of its image in VRAM, in a slot
 // of its own, while the slots' total stays within N MiB; a restore of that image copies from the slot device to
 // device (~1 ms) instead of from the host buffers over PCIe, and needs no wait for the background copy.  A slot is
@@ -428,6 +440,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+    if (!valid_elastic_mapped(st, l.cells, error)) return false;
     if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
@@ -446,6 +459,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    const bool paged_kv = st.kv_mode == 0 && qsa_kv_elastic_is_paged(st);
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -453,6 +467,18 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        if (paged_kv && i < 2) {
+            dst[i]->resize(sizes[i]);
+            if (sizes[i] > keep && !dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                    if (!qsa_kv_elastic_copy_paged_kv(st, i == 1, at, n, p, /*to_device=*/false, nullptr)) {
+                        error = "conversation snapshot: paged K/V save failed";
+                        return false;
+                    }
+                    return true;
+                })) return false;
+            if (reused_bytes) *reused_bytes += keep;
+            continue;
+        }
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
@@ -634,6 +660,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
+    if (!valid_elastic_mapped(from, lf.cells, error) || !valid_elastic_mapped(to, lt.cells, error)) return false;
     if (lf.format != lt.format || lf.cells != lt.cells || lf.page_size != lt.page_size ||
         lf.pooled_rows != lt.pooled_rows || lf.data != lt.data || lf.value_data != lt.value_data ||
         lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled) {
@@ -647,8 +674,23 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    const bool any_paged = (from.kv_mode == 0 && qsa_kv_elastic_is_paged(from)) ||
+                           (to.kv_mode == 0 && qsa_kv_elastic_is_paged(to));
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
+        if (any_paged && i < 2) {
+            cudaStream_t ps = nullptr;
+            cudaError_t pe = conversation_detail::private_stream(ps);
+            if (pe != cudaSuccess || !qsa_kv_elastic_copy_paged_kv_d2d(from, to, i == 1, sizes[i], ps)) {
+                error = "conversation snapshot: paged direct K/V copy failed";
+                return false;
+            }
+            if (!queued && cudaStreamSynchronize(ps) != cudaSuccess) {
+                error = "conversation snapshot: paged direct K/V copy sync failed";
+                return false;
+            }
+            continue;
+        }
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
@@ -670,10 +712,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
+    const bool paged_kv = st.kv_mode == 0 && qsa_kv_elastic_is_paged(st);
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    const VramKvSlot* slot = paged_kv ? nullptr : vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!valid_elastic_mapped(st, image.cells, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     std::array<size_t,5> sizes{}, off{};
@@ -701,6 +745,13 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (paged_kv && i < 2) {
+                    if (!qsa_kv_elastic_copy_paged_kv(st, i == 1, at, n, const_cast<uint8_t*>(p), /*to_device=*/true, nullptr)) {
+                        error = "conversation snapshot: paged K/V restore failed";
+                        return false;
+                    }
+                    return true;
+                }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -708,7 +759,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
+    const bool paged_kv = st.kv_mode == 0 && qsa_kv_elastic_is_paged(st);
+    const VramKvSlot* slot = paged_kv ? nullptr : vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
@@ -717,6 +769,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!valid_elastic_mapped(st, l.cells, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
@@ -747,6 +800,13 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                if (paged_kv && i < 2) {
+                    if (!qsa_kv_elastic_copy_paged_kv(st, i == 1, at, n, const_cast<uint8_t*>(p), /*to_device=*/true, nullptr)) {
+                        error = "conversation snapshot: paged K/V prefix restore failed";
+                        return false;
+                    }
+                    return true;
+                }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -1005,15 +1065,25 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
                             int64_t upto, bool index, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!valid_elastic_mapped(st, l.cells, error)) return false;
     SessionKvSource s;
     s.format = l.format; s.cells = l.cells; s.heads = g.n_head_kv; s.head_dim = g.head_dim;
     s.page_size = l.page_size; s.pooled_rows = l.pooled_rows; s.idx_dim = g.idx_key_dim;
     s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const auto src = pools(st);
     const auto sizes = s.sizes;
+    const bool paged_kv = st.kv_mode == 0 && qsa_kv_elastic_is_paged(st);
+    const QsaState* st_ptr = &st;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, why, paged_kv, st_ptr](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (paged_kv && part < 2) {
+            if (!qsa_kv_elastic_copy_paged_kv(*st_ptr, part == 1, offset, n, dst, /*to_device=*/false, nullptr)) {
+                *why = "paged K/V read failed";
+                return false;
+            }
+            return true;
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
@@ -1025,12 +1095,23 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!valid_elastic_mapped(st, image.cells, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
-    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
+    const bool paged_kv = st.kv_mode == 0 && qsa_kv_elastic_is_paged(st);
+    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash,
+                       int paged_part = -1, size_t paged_base_off = 0) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
+            if (paged_part >= 0) {
+                if (!qsa_kv_elastic_copy_paged_kv(st, paged_part == 1, paged_base_off + offset, n,
+                                                  buffer.data(), /*to_device=*/false, nullptr)) {
+                    error = "conversation snapshot: paged K/V verify read failed";
+                    return false;
+                }
+            } else if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) {
+                return false;
+            }
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
                 error = "conversation snapshot: restored K/V bytes differ";
                 return false;
@@ -1044,7 +1125,8 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true,
+                               (paged_kv && i < 2) ? (int) i : -1, at);
             })) return false;
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
@@ -1117,7 +1199,7 @@ bool conversation_park_async_begin(size_t need) {
     }
     a.dev = dev;
     if (a.stream == nullptr &&
-        (cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) != cudaSuccess ||
+        (create_qos_stream(&a.stream, StreamQos::Low) != cudaSuccess ||
          cudaMallocHost(&a.host[0], kParkPiece) != cudaSuccess || cudaMallocHost(&a.host[1], kParkPiece) != cudaSuccess)) {
         if (a.host[0]) (void) cudaFreeHost(a.host[0]);
         if (a.host[1]) (void) cudaFreeHost(a.host[1]);
@@ -1202,7 +1284,8 @@ bool conversation_park_async_launch(std::string& error) {
             for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
                 const size_t n = std::min(kParkPiece, it.n - o);
                 land(b);
-                if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
+                if (e == cudaSuccess) e = paced_memcpy_async(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st,
+                                                             nullptr, 0, -1, /*yield_critical=*/true);
                 if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
                 if (e == cudaSuccess) held[b] = {it.dst + o, n};
                 b ^= 1;

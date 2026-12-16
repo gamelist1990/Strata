@@ -1,6 +1,9 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#include "strata/core/pcie_qos.hpp"
+#include "strata/verify/w40_cpu_moe.hpp"
+#include "strata/core/w42_vram_hit97.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -597,10 +600,12 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 #endif
 
 namespace {
-bool g_cache_vmm = false;   // set_vmm
+bool g_cache_vmm = false;                   // set_vmm
+uint64_t g_cache_vmm_va_headroom_bytes = 0; // Wave 16 (w16_05): VA-only tail headroom (0 B physical VRAM)
 }  // namespace
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
+void ExpertCache::set_vmm_va_headroom_bytes(uint64_t extra_bytes) { g_cache_vmm_va_headroom_bytes = extra_bytes; }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
@@ -648,9 +653,13 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
-        // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
+        // the elastic K/V: map initial chunks now, while optionally reserving VA-only tail headroom
+        // (0 B physical VRAM) for Wave 16 dynamic VMM surplus-to-xcache growth.
         auto r = std::make_unique<VmmRange>();
-        if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+        const uint64_t G = vmm_granularity();
+        const int64_t init_chunks = G > 0 ? (int64_t) ((want + G - 1) / G) : 0;
+        const uint64_t va_want = want + g_cache_vmm_va_headroom_bytes;
+        if (!r->reserve(va_want) || !r->map_range(0, init_chunks > 0 ? init_chunks : r->chunks(), [] { return (VmmChunk) 0; })) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
                           (double) want / 1073741824.0);
@@ -658,6 +667,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
             return false;
         }
         base_ = r->base();
+        base_vmm_chunks_ = init_chunks > 0 ? init_chunks : r->chunks();
+        mapped_vmm_chunks_ = base_vmm_chunks_;
         vmm_ = std::move(r);
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
@@ -678,6 +689,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
     slots_ = n_slots;
     live_slots_ = n_slots;
+    base_slots_ = n_slots;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
@@ -705,7 +717,9 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
     int64_t mx = 0;
-    std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
+    std::vector<uint64_t> off;
+    off.reserve(std::max<size_t>(slot_bytes.size() + 1, 8192));
+    off.assign(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it (and the
         // STRATA_MMQ_DIRECT guard after each blob, 0 by default)
@@ -716,6 +730,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
+    base_slots_ = slots_;
     blob_ = mx;
     off_ = std::move(off);
     guard_ = guard_req_;
@@ -756,6 +771,12 @@ void ExpertCache::close() {
     residency_.clear();
     slots_ = 0;
     live_slots_ = 0;
+    base_slots_ = 0;
+    base_vmm_chunks_ = 0;
+    mapped_vmm_chunks_ = 0;
+    prefill_yielded_chunks_ = 0;
+    prefill_yielded_c_lo_ = 0;
+    prefill_yielded_c_hi_ = 0;
     n_layers_ = 0;
     n_expert_ = 0;
     blob_ = 0;
@@ -766,15 +787,260 @@ void ExpertCache::close() {
     layer_next_.clear();
 }
 
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+int64_t ExpertCache::vmm_surplus_grow_chunks(int64_t extra_chunks, int64_t slot_stride_bytes, std::string& err) {
+    if (!vmm_ || base_ == nullptr || extra_chunks <= 0 || slot_stride_bytes <= 0) return 0;
+    const uint64_t G = vmm_granularity();
+    if (G == 0) return 0;
+    const int64_t avail_chunks = vmm_->chunks() - mapped_vmm_chunks_;
+    const int64_t want = std::min<int64_t>(extra_chunks, avail_chunks);
+    if (want <= 0) return 0;
+    const int64_t lo = mapped_vmm_chunks_;
+    const int64_t hi = lo + want;
+    if (!vmm_->map_range(lo, hi, [] { return (VmmChunk) 0; })) {
+        err = "ExpertCache: surplus VMM map_range failed (out of VRAM)";
+        return 0;
+    }
+    const uint64_t byte_lo = (uint64_t) lo * G;
+    const uint64_t byte_hi = (uint64_t) hi * G;
+    if (cudaMemset(base_ + byte_lo, 0, (size_t) (byte_hi - byte_lo)) != cudaSuccess) {
+        vmm_->unmap_range(lo, hi);
+        err = "ExpertCache: cudaMemset on newly mapped surplus VMM chunks failed";
+        return 0;
+    }
+    mapped_vmm_chunks_ = hi;
+    const uint64_t stride = (uint64_t) slot_stride(slot_stride_bytes, guard_);
+    int64_t added = 0;
+    if (!off_.empty()) {
+        while (off_.back() + stride <= byte_hi) {
+            off_.push_back(off_.back() + stride);
+            ++added;
+        }
+        slots_ += added;
+        live_slots_ = slots_;
+    } else if (blob_ > 0) {
+        const int64_t new_total = (int64_t) (byte_hi / (uint64_t) blob_);
+        added = std::max<int64_t>(0, new_total - slots_);
+        slots_ += added;
+        live_slots_ = slots_;
+    }
+    return added;
+}
+
+int64_t ExpertCache::vmm_surplus_shrink_chunks(int64_t release_chunks, std::vector<int32_t>& evicted, std::string& err) {
+    (void) err;
+    if (!vmm_ || base_ == nullptr || release_chunks <= 0) return 0;
+    const int64_t surplus_mapped = mapped_vmm_chunks_ - base_vmm_chunks_;
+    const int64_t drop = std::min<int64_t>(release_chunks, surplus_mapped);
+    if (drop <= 0) return 0;
+    const uint64_t G = vmm_granularity();
+    const int64_t new_mapped = mapped_vmm_chunks_ - drop;
+    const uint64_t new_limit_bytes = (uint64_t) new_mapped * G;
+    int64_t keep_slots = base_slots_;
+    if (!off_.empty()) {
+        while (keep_slots < slots_ && off_[(size_t) (keep_slots + 1)] <= new_limit_bytes) {
+            ++keep_slots;
+        }
+        off_.resize((size_t) (keep_slots + 1));
+    } else if (blob_ > 0) {
+        keep_slots = std::max<int64_t>(base_slots_, (int64_t) (new_limit_bytes / (uint64_t) blob_));
+    }
+    for (size_t i = 0; i < residency_.size(); ++i) {
+        if (residency_[i] >= keep_slots) {
+            evicted.push_back((int32_t) i);
+            residency_[i] = kNotResident;
+        }
+    }
+    slots_ = keep_slots;
+    live_slots_ = keep_slots;
+    if (next_free_ > keep_slots) next_free_ = keep_slots;
+    if (per_layer_ && n_layers_ > 0 && (int64_t) layer_next_.size() == n_layers_) {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            if (layer_next_[(size_t) l] < lo) layer_next_[(size_t) l] = (int32_t) lo;
+            if (layer_next_[(size_t) l] > hi) layer_next_[(size_t) l] = (int32_t) hi;
+        }
+    }
+    vmm_->unmap_range(new_mapped, mapped_vmm_chunks_);
+    mapped_vmm_chunks_ = new_mapped;
+    return drop;
+}
+
+int64_t ExpertCache::vmm_prefill_yield_chunks(int64_t release_chunks, int64_t min_slot, int64_t max_slot,
+                                              std::vector<int32_t>& evicted, std::string& err) {
+    (void) err;
+    if (!vmm_ || base_ == nullptr || release_chunks <= 0 || prefill_yielded_chunks_ > 0) return 0;
+    const uint64_t G = vmm_granularity();
+    if (G == 0) return 0;
+    const int64_t lo_slot = std::clamp<int64_t>(min_slot, 0, slots_);
+    const int64_t hi_slot = std::clamp<int64_t>(max_slot, 0, slots_);
+    if (hi_slot <= lo_slot) return 0;
+    int64_t c_floor = (int64_t) ((slot_offset(lo_slot) + G - 1) / G);
+    int64_t c_ceil = (int64_t) (slot_offset(hi_slot) / G);
+    c_floor = std::max<int64_t>(0, c_floor);
+    c_ceil = std::min<int64_t>(vmm_->chunks(), c_ceil);
+    while (c_ceil > c_floor && !vmm_->mapped(c_ceil - 1)) --c_ceil;
+    if (c_ceil <= c_floor) return 0;
+    int64_t c_lo = c_ceil;
+    while (c_lo > c_floor && (c_ceil - c_lo) < release_chunks && vmm_->mapped(c_lo - 1)) {
+        --c_lo;
+    }
+    const int64_t drop = c_ceil - c_lo;
+    if (drop <= 0) return 0;
+    const uint64_t byte_lo = (uint64_t) c_lo * G;
+    const uint64_t byte_hi = (uint64_t) c_ceil * G;
+    for (size_t i = 0; i < residency_.size(); ++i) {
+        const int32_t s = residency_[i];
+        if (s >= 0 && s < slots_ && slot_offset(s) < byte_hi && slot_offset(s + 1) > byte_lo) {
+            evicted.push_back((int32_t) i);
+            residency_[i] = kNotResident;
+        }
+    }
+    (void) cudaDeviceSynchronize();
+    vmm_->unmap_range(c_lo, c_ceil);
+    prefill_yielded_c_lo_ = c_lo;
+    prefill_yielded_c_hi_ = c_ceil;
+    prefill_yielded_chunks_ = drop;
+    return drop;
+}
+
+int64_t ExpertCache::vmm_prefill_yield_chunks(int64_t release_chunks, std::vector<int32_t>& evicted, std::string& err) {
+    return vmm_prefill_yield_chunks(release_chunks, std::max<int64_t>(0, slots_ / 2), slots_, evicted, err);
+}
+
+int64_t ExpertCache::vmm_prefill_restore_chunks(std::string& err, int64_t max_slot) {
+    if (!vmm_ || base_ == nullptr || prefill_yielded_chunks_ <= 0) return 0;
+    const uint64_t G = vmm_granularity();
+    if (G == 0) return 0;
+    const int64_t lo = prefill_yielded_c_lo_;
+    int64_t hi = prefill_yielded_c_hi_;
+    if (max_slot >= 0 && max_slot < slots_) {
+        const int64_t max_c = (int64_t) (slot_offset(max_slot) / G);
+        if (max_c < hi) hi = max_c;
+    }
+    if (hi <= lo) {
+        prefill_yielded_chunks_ = 0;
+        prefill_yielded_c_lo_ = 0;
+        prefill_yielded_c_hi_ = 0;
+        return 0;
+    }
+    int64_t restored = 0;
+    while (lo + restored < hi) {
+        const int64_t c = lo + restored;
+        if (vmm_->mapped(c)) {
+            ++restored;
+            continue;
+        }
+        if (!vmm_->map_range(c, c + 1, [] { return (VmmChunk) 0; })) {
+            err = "ExpertCache: prefill VMM restore map_range failed (out of VRAM)";
+            break;
+        }
+        const uint64_t byte_lo = (uint64_t) c * G;
+        if (cudaMemset(base_ + byte_lo, 0, (size_t) G) != cudaSuccess) {
+            vmm_->unmap_range(c, c + 1);
+            err = "ExpertCache: prefill VMM restore cudaMemset failed";
+            break;
+        }
+        ++restored;
+    }
+    const int64_t next_lo = lo + restored;
+    if (next_lo >= hi) {
+        prefill_yielded_chunks_ = 0;
+        prefill_yielded_c_lo_ = 0;
+        prefill_yielded_c_hi_ = 0;
+    } else {
+        prefill_yielded_c_lo_ = next_lo;
+        prefill_yielded_c_hi_ = hi;
+        prefill_yielded_chunks_ = hi - next_lo;
+    }
+    return restored;
+}
+
+int64_t ExpertCache::vmm_prefill_restore_from_slot(std::string& err, int64_t min_slot, int64_t max_slot) {
+    if (!vmm_ || base_ == nullptr || prefill_yielded_chunks_ <= 0) return 0;
+    const uint64_t G = vmm_granularity();
+    if (G == 0) return 0;
+    const int64_t orig_lo = prefill_yielded_c_lo_;
+    const int64_t orig_hi = prefill_yielded_c_hi_;
+    const int64_t c_start = (min_slot > 0)
+        ? std::max<int64_t>(orig_lo, (int64_t) (slot_offset(std::min<int64_t>(min_slot, slots_)) / G))
+        : orig_lo;
+    int64_t c_end = orig_hi;
+    if (max_slot >= 0 && max_slot < slots_) {
+        const int64_t max_c = (int64_t) ((slot_offset(max_slot) + G - 1) / G);
+        if (max_c < c_end) c_end = max_c;
+    }
+    if (c_start >= c_end) {
+        return 0;
+    }
+    int64_t restored = 0;
+    for (int64_t c = c_start; c < c_end; ++c) {
+        if (vmm_->mapped(c)) {
+            ++restored;
+            continue;
+        }
+        if (!vmm_->map_range(c, c + 1, [] { return (VmmChunk) 0; })) {
+            err = "ExpertCache: surgical prefill VMM restore map_range failed (out of VRAM)";
+            break;
+        }
+        const uint64_t byte_lo = (uint64_t) c * G;
+        if (cudaMemset(base_ + byte_lo, 0, (size_t) G) != cudaSuccess) {
+            vmm_->unmap_range(c, c + 1);
+            err = "ExpertCache: surgical prefill VMM restore cudaMemset failed";
+            break;
+        }
+        ++restored;
+    }
+    if (c_start + restored >= c_end && c_end >= orig_hi) {
+        prefill_yielded_c_hi_ = c_start;
+        prefill_yielded_chunks_ = std::max<int64_t>(0, prefill_yielded_c_hi_ - prefill_yielded_c_lo_);
+        if (prefill_yielded_chunks_ == 0) {
+            prefill_yielded_c_lo_ = 0;
+            prefill_yielded_c_hi_ = 0;
+        }
+    }
+    return restored;
+}
+
+int64_t ExpertCache::evict_unmapped_from_residency(int32_t* host_res, size_t n) const noexcept {
+    if (host_res == nullptr || n == 0) return 0;
+    const uint64_t G = vmm_ ? vmm_granularity() : 0;
+    const int64_t n_chunks = vmm_ ? vmm_->chunks() : 0;
+    int64_t evicted = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t s = host_res[i];
+        if (s < 0) continue;
+        if (s >= slots_) {
+            host_res[i] = kNotResident;
+            ++evicted;
+            continue;
+        }
+        if (vmm_ && G > 0) {
+            const uint64_t b0 = slot_offset(s);
+            const uint64_t b1 = slot_offset(s + 1);
+            const int64_t c0 = (int64_t) (b0 / G);
+            const int64_t c1 = (int64_t) ((b1 + G - 1) / G);
+            bool unmapped = false;
+            for (int64_t c = c0; c < c1; ++c) {
+                if (c < 0 || c >= n_chunks || !vmm_->mapped(c)) {
+                    unmapped = true;
+                    break;
+                }
+            }
+            if (unmapped) {
+                host_res[i] = kNotResident;
+                ++evicted;
+            }
+        }
+    }
+    return evicted;
+}
+
+/// R4.2g + W40-D (STRATA_W40_EXPERT_CACHE=1): Non-uniform layer concentration slot partitioning
+/// covering `0..slots_` exactly (+0 B VRAM), falling back to uniform `q = slots_ / n_layers_` when disabled.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
-    lo = 0;
-    hi = 0;
-    if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
-    const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+    strata::verify::w40_cpu_moe::compute_layer_slot_bounds(
+        layer, n_layers_, slots_, nullptr, lo, hi);
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -793,7 +1059,45 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        if ((int64_t) layer_next_[(size_t) layer] >= hi) {
+            // W40-D (STRATA_W40_EXPERT_CACHE=1): When a hot layer saturates its home quota while
+            // another layer still has unused headroom (>= 2 free slots), borrow 1 idle slot (+0 B VRAM, 0-ULP).
+            if (strata::verify::w40_cpu_moe::expert_cache_enabled() && (int64_t) layer_next_.size() == n_layers_) {
+                int64_t best_donor = -1;
+                if (strata::core::w42_vram_hit97::enabled() && n_layers_ <= 256) {
+                    int64_t layer_lo_buf[256];
+                    int64_t layer_hi_buf[256];
+                    float layer_w_buf[256];
+                    for (int64_t d = 0; d < n_layers_; ++d) {
+                        int64_t dlo = 0, dhi = 0;
+                        layer_slot_range(d, dlo, dhi);
+                        layer_lo_buf[d] = dlo;
+                        layer_hi_buf[d] = dhi;
+                        layer_w_buf[d] = strata::verify::w40_cpu_moe::default_layer_concentration_weight(d, n_layers_);
+                    }
+                    best_donor = strata::core::w42_vram_hit97::select_entropy_donor_layer_guarded(
+                        layer, n_layers_, layer_next_.data(), layer_lo_buf, layer_hi_buf, layer_w_buf);
+                } else {
+                    int64_t best_rem = 1;
+                    for (int64_t d = 0; d < n_layers_; ++d) {
+                        if (d == layer) continue;
+                        int64_t dlo = 0, dhi = 0;
+                        layer_slot_range(d, dlo, dhi);
+                        const int64_t rem = dhi - (int64_t) layer_next_[(size_t) d];
+                        if (rem > best_rem) {
+                            best_rem = rem;
+                            best_donor = d;
+                        }
+                    }
+                }
+                if (best_donor >= 0) {
+                    residency_[at] = layer_next_[(size_t) best_donor]++;
+                    ++admitted_;
+                    return residency_[at];
+                }
+            }
+            return kNotResident;   // this layer's quota is full
+        }
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
@@ -848,8 +1152,8 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
-    cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
-                                    (cudaStream_t) stream);
+    cudaError_t e = paced_memcpy_async(dst, host_blob, n, cudaMemcpyHostToDevice,
+                                       (cudaStream_t) stream);
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) stream);
     }

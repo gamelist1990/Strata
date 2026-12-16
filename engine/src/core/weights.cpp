@@ -1,5 +1,6 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#include "strata/core/nvme_zero_read_decode.hpp"
 #include <vector>
 #include <cmath>
 
@@ -358,6 +359,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
     const double t_read0 = now_ms();
     double upload_ms = 0;
+    uint64_t h2d_pagecache_dropped = 0;
+    const bool drop_h2d_pc = strata::core::nvme_zero_read::drop_h2d_pagecache_enabled();
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
         if (skipped[row_i]) {
@@ -588,6 +591,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             ++report_.re_rounded;
             report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
+#if !defined(_WIN32)
+        if (drop_h2d_pc && cur != nullptr && r.src_bytes > 0) {
+            h2d_pagecache_dropped += strata::core::nvme_zero_read::drop_file_range(
+                fileno(cur), r.src_off, r.src_bytes);
+        }
+#endif
     }
     if (cur) std::fclose(cur);
     cudaFreeHost(stage_in);
@@ -597,6 +606,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    if (h2d_pagecache_dropped > 0) {
+        std::fprintf(stderr, "weight table: dropped %.1f MiB of dense/embd host page cache after H2D upload (STRATA_DROP_H2D_PAGECACHE=0 disables)\n",
+                     (double) h2d_pagecache_dropped / 1048576.0);
+    }
     return true;
 }
 

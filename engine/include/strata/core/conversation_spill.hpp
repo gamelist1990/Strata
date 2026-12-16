@@ -145,9 +145,9 @@ inline void lower_thread_priority() {
 /// card's prompt speed - and 1 GB/s each way).  The prompt speed is learned only from passes of at least kMinTokens fresh tokens, so
 /// a request's fixed costs do not make re-reading look slow.
 struct SpillCost {
-    static constexpr int64_t kMinTokens = 512;
-    static constexpr double kAlpha = 0.3, kMargin = 1.25;
-    double reread_tokens_per_ms = 2.0;
+    static constexpr int64_t kMinTokens = 256;
+    static constexpr double kAlpha = 0.3, kMargin = 1.10;
+    double reread_tokens_per_ms = 0.8;
     double write_bytes_per_ms = 1.0e6, read_bytes_per_ms = 1.0e6;
     static void blend(double& avg, double sample) {
         if (sample > 0.0 && sample < 1e300) avg = avg * (1.0 - kAlpha) + sample * kAlpha;
@@ -320,40 +320,43 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
+             const SessionWriteOptions& options = {}) {
+        Entry e;
+        e.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+        e.loop_key = image.loop_key;
+#endif
+        e.live = stub(image.live);
+        for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
         {
+            session_detail::UnlockImageForIo unlocked(options.image_lock);
             std::lock_guard<std::mutex> lk(mu_);
+            if (options.cancel && options.cancel->load(std::memory_order_relaxed)) return false;
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
+                    if (superseded_by(entries_[i], e)) victim = i;
                 drop_locked(victim != SIZE_MAX ? victim : lru_locked());
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        bool ok = session_file_write(f.string(), image, id, written, error, options);
+        session_detail::UnlockImageForIo unlocked(options.image_lock);
+        if (options.cancel && options.cancel->load(std::memory_order_relaxed)) ok = false;
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
         }
-        Entry e;
-        if (ok) {
-#ifdef STRATA_WITH_LOOP
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
-#else
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
-#endif
-            e.live = stub(image.live);
-            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
-        }
+        e.serial = serial; e.file = f; e.bytes = written;
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, ok ? written : 0);
         if (ok && ns_.persistent() && !meta_write(f, e, id)) {
@@ -367,7 +370,7 @@ public:
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (superseded_by(entries_[i], e)) drop_locked(i);
         entries_.push_back(std::move(e));
         while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
         if (serial_out) *serial_out = serial;
@@ -505,7 +508,8 @@ private:
         return b;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
-    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+    template <class Image>
+    static bool superseded_by(const Entry& e, const Image& image) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
         if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
@@ -713,6 +717,10 @@ public:
     /// `on_start`: runs first on the writer thread (the serve loop lowers its priority there: spill_detail::lower_thread_priority)
     explicit BackgroundWriter(std::function<uint64_t(const Item&)> write, std::function<void()> on_start = {})
         : write_(std::move(write)), on_start_(std::move(on_start)), th_([this] { if (on_start_) on_start_(); run(); }) {}
+    BackgroundWriter(std::function<uint64_t(const Item&, const SessionWriteOptions&)> write,
+                     std::function<void(uint64_t)> discard, std::function<void()> on_start)
+        : write_cancellable_(std::move(write)), discard_(std::move(discard)), on_start_(std::move(on_start)),
+          th_([this] { if (on_start_) on_start_(); run(); }) {}
     BackgroundWriter(const BackgroundWriter&) = delete;
     BackgroundWriter& operator=(const BackgroundWriter&) = delete;
     /// what is queued is not written (the namespace goes with the process); a write in flight finishes first
@@ -759,8 +767,43 @@ public:
     void for_each_held(F f) const {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& q : queue_) f(q);
-        if (inflight_) f(*inflight_);
+        if (inflight_ && !cancel_inflight_.load(std::memory_order_relaxed)) f(*inflight_);
         for (const auto& d : done_) f(d.item);
+    }
+    /// Take the best positive match; ties prefer completed, then queued images.
+    /// The writer releases image_mu_ around I/O and stops reading the image after cancellation.
+    template <class Pred>
+    std::optional<Done> take_matching_or_cancel(Pred score) {
+        std::lock_guard<std::mutex> lk(mu_);
+        int64_t best = 0;
+        auto d = done_.end();
+        auto q = queue_.end();
+        for (auto it = done_.begin(); it != done_.end(); ++it) {
+            const int64_t n = score(it->item);
+            if (n > best) { best = n; d = it; }
+        }
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            const int64_t n = score(*it);
+            if (n > best) { best = n; q = it; }
+        }
+        if (write_cancellable_ && inflight_ && !cancel_inflight_.load(std::memory_order_relaxed) &&
+            score(*inflight_) > best) {
+            std::lock_guard<std::mutex> access(image_mu_);
+            cancel_inflight_.store(true, std::memory_order_relaxed);
+            return Done{std::move(*inflight_), 0};
+        }
+        if (q != queue_.end()) {
+            Done out{std::move(*q), 0};
+            queue_.erase(q);
+            cv_.notify_all();
+            return out;
+        }
+        if (d != done_.end()) {
+            Done out = std::move(*d);
+            done_.erase(d);
+            return out;
+        }
+        return std::nullopt;
     }
 
 private:
@@ -770,22 +813,47 @@ private:
             cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
             if (stop_) return;
             inflight_.emplace(std::move(queue_.front()));
+            cancel_inflight_.store(false, std::memory_order_relaxed);
             queue_.pop_front();
             busy_ = true;
             cv_.notify_all();   // (a push waiting for room)
             lk.unlock();
             uint64_t serial = 0;
-            try { serial = write_(*inflight_); } catch (...) { serial = 0; }
+            try {
+                if (write_cancellable_) {
+                    std::unique_lock<std::mutex> access(image_mu_);
+                    if (!cancel_inflight_.load(std::memory_order_relaxed)) {
+                        SessionWriteOptions opt;
+                        opt.cancel = &cancel_inflight_;
+                        opt.image_lock = &access;
+                        serial = write_cancellable_(*inflight_, opt);
+                    }
+                } else {
+                    serial = write_(*inflight_);
+                }
+            } catch (...) { serial = 0; }
             lk.lock();
-            done_.push_back(Done{std::move(*inflight_), serial});
+            if (!cancel_inflight_.load(std::memory_order_relaxed)) {
+                done_.push_back(Done{std::move(*inflight_), serial});
+            } else if (serial && discard_) {
+                // Cancellation can win just after publish. Remove that copy on
+                // the worker, outside the admission lock.
+                lk.unlock();
+                try { discard_(serial); } catch (...) {}
+                lk.lock();
+            }
             inflight_.reset();
             busy_ = false;
             cv_.notify_all();
         }
     }
     std::function<uint64_t(const Item&)> write_;
+    std::function<uint64_t(const Item&, const SessionWriteOptions&)> write_cancellable_;
+    std::function<void(uint64_t)> discard_;
     std::function<void()> on_start_;
     mutable std::mutex mu_;
+    std::mutex image_mu_;
+    std::atomic<bool> cancel_inflight_{false};
     std::condition_variable cv_;
     std::deque<Item> queue_;
     std::optional<Item> inflight_;

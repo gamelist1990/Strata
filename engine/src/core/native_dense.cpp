@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/nvme_zero_read_decode.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
@@ -368,6 +369,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+        uint64_t h2d_pagecache_dropped = 0;
+        const bool drop_h2d_pc = strata::core::nvme_zero_read::drop_h2d_pagecache_enabled();
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -457,6 +460,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (status != cudaSuccess) {
                         err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                     }
+                    if (drop_h2d_pc) {
+                        h2d_pagecache_dropped += strata::core::nvme_zero_read::drop_mapped_range(
+                            gguf.tensor_data(tensor), n * 2, gguf.fd(), gguf.tensor_file_offset(tensor));
+                    }
                     max_in = (std::max)(max_in, (int) ref.ne0);
                     total += q8.size();
                     allocated += alloc_bytes(q8.size());
@@ -527,6 +534,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
+                if (drop_h2d_pc) {
+                    h2d_pagecache_dropped += strata::core::nvme_zero_read::drop_mapped_range(
+                        gguf.tensor_data(tensor), bytes, gguf.fd(), gguf.tensor_file_offset(tensor));
+                }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
             }
             if (strata::core::manifest::enabled()) {
@@ -565,6 +576,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
+                    if (drop_h2d_pc) {
+                        const uint64_t raw_b = f32_inject ? ((uint64_t) ref.ne0 * (uint64_t) ref.ne1 * 4) : bytes;
+                        h2d_pagecache_dropped += strata::core::nvme_zero_read::drop_mapped_range(
+                            gguf.tensor_data(tensor), raw_b, gguf.fd(), gguf.tensor_file_offset(tensor));
+                    }
                     ref.hc_q8 = p;
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
@@ -579,7 +595,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
             uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
-                if (ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
@@ -672,6 +688,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
+        if (h2d_pagecache_dropped > 0)
+            std::fprintf(stderr, "native dense: dropped %.1f MiB of host page cache after H2D upload (STRATA_DROP_H2D_PAGECACHE=0 disables)\n",
+                         (double) h2d_pagecache_dropped / 1048576.0);
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();

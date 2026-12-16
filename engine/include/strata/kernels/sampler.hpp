@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -43,6 +45,17 @@ struct SamplerParams {
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
+
+// Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
+// alive until stream completion. Returns false without launching if the split path cannot be used.
+struct SamplerSlotRow {
+    SamplerParams params;
+    const int* history = nullptr;
+    int history_len = 0;
+    int logits_row = 0;
+    int out_idx = 0;
+};
+bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream);
 
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
@@ -121,28 +134,83 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
     }
 }
 
+/// Helper: fill one penalty-history row (h slots, most recent LAST, -1 in unused front slots)
+/// from `tail[0..n_tail)` followed by this window's tokens for `slot` up to row `t`.
+/// O(S + h) with contiguous memcpy instead of O(S * h) inner scan (0-ULP bit-exact).
+inline void fill_slot_penalty_row(const int* rows, const int32_t* tokens, int t, const int32_t* const* tails,
+                                  const int64_t* n_tails, int h, int32_t* row) {
+    if (h <= 0) return;
+    const int slot = rows[t];
+    const int32_t* tail = tails[slot];
+    const int64_t n_tail = tail != nullptr ? n_tails[slot] : 0;
+    int32_t win_stack[64];
+    std::vector<int32_t> win_heap;
+    int32_t* win_buf = win_stack;
+    if (t >= 64) {
+        win_heap.resize((size_t) t + 1u);
+        win_buf = win_heap.data();
+    }
+    int win_count = 0;
+    for (int u = 0; u <= t; ++u) {
+        if (rows[u] == slot) win_buf[win_count++] = tokens[u];
+    }
+    const int64_t avail = n_tail + (int64_t) win_count;
+    const int take = (int) std::min<int64_t>((int64_t) h, avail);
+    const int pad = h - take;
+    if (pad > 0) std::fill_n(row, pad, int32_t{-1});
+    const int64_t start = avail - take;
+    int tail_take = 0;
+    if (start < n_tail) {
+        tail_take = (int) std::min<int64_t>(n_tail - start, (int64_t) take);
+        if (tail_take > 0) std::memcpy(row + pad, tail + start, (size_t) tail_take * sizeof(int32_t));
+    }
+    const int win_take = take - tail_take;
+    if (win_take > 0) {
+        const int win_start = (int) (start + tail_take - n_tail);
+        std::memcpy(row + pad + tail_take, win_buf + win_start, (size_t) win_take * sizeof(int32_t));
+    }
+}
+
 /// The penalty-history rows of a BATCH window, on the host.  Row t of the window feeds `tokens[t]` into slot `rows[t]`; its row of `out` (h slots, most
 /// recent LAST, -1 in unused front slots) is the last `h` tokens of that slot's reply tail (`tails[slot]`, `n_tails[slot]` tokens: what the slot's
 /// session consumed since the reply began, the fed-back head not yet included) followed by the tokens fed so far by THIS window's rows of the same slot
 /// up to and including row t (a slot may hold several rows: MTP drafts).  Exactly what `penalty_rows` gives a solo window, per slot.
 inline void slot_penalty_rows(const int* rows, const int32_t* tokens, int S, const int32_t* const* tails, const int64_t* n_tails, int h, int32_t* out) {
+    if (h <= 0 || S <= 0) return;
     for (int t = 0; t < S; ++t) {
-        int32_t* row = out + (size_t) t * (size_t) h;
+        fill_slot_penalty_row(rows, tokens, t, tails, n_tails, h, out + (size_t) t * (size_t) h);
+    }
+}
+
+/// Wave 23 (W23-04): Tight effective history length across ONLY the penalized rows `pen_rows[0..n_pen)`.
+/// Since `sampler.cu` uses `hlen = min(penalty_last_n, history_len)` from the right end of each row and ignores
+/// all leading `-1` entries, clamping stride to `max(1, min(max_hlen, max_avail))` is 0-ULP bit-exact while
+/// slashing CPU fill and PCIe H2D traffic during early/mid decode or mixed-penalty batches.
+inline int slot_penalty_effective_hlen(const int* rows, int S, const int* pen_rows, int n_pen,
+                                       const int32_t* const* tails, const int64_t* n_tails, int max_hlen) {
+    if (max_hlen <= 0 || n_pen <= 0 || S <= 0) return 0;
+    int64_t max_avail = 0;
+    for (int p = 0; p < n_pen; ++p) {
+        const int t = pen_rows[p];
+        if (t < 0 || t >= S) continue;
         const int slot = rows[t];
-        const int32_t* tail = tails[slot];
-        const int64_t n_tail = tail != nullptr ? n_tails[slot] : 0;
-        int64_t in_window = 0;                                     // this window's rows of the slot up to t
-        for (int u = 0; u <= t; ++u) in_window += rows[u] == slot;
+        const int64_t n_tail = (tails[slot] != nullptr) ? n_tails[slot] : 0;
+        int64_t in_window = 0;
+        for (int u = 0; u <= t; ++u) in_window += (rows[u] == slot);
         const int64_t avail = n_tail + in_window;
-        const int take = (int) std::min<int64_t>(h, avail);
-        std::fill(row, row + (h - take), -1);
-        for (int j = 0; j < take; ++j) {
-            const int64_t i = avail - take + j;                     // index into (tail, the slot's window tokens)
-            if (i < n_tail) { row[h - take + j] = tail[i]; continue; }
-            int64_t k = i - n_tail, seen = 0;
-            for (int u = 0; u <= t; ++u)
-                if (rows[u] == slot) { if (seen == k) { row[h - take + j] = tokens[u]; break; } ++seen; }
-        }
+        if (avail > max_avail) max_avail = avail;
+        if (max_avail >= (int64_t) max_hlen) return max_hlen;
+    }
+    return std::max(1, (int) std::min<int64_t>((int64_t) max_hlen, max_avail));
+}
+
+/// Wave 23 (W23-04): Compact penalty-history builder packing ONLY the `n_pen` penalized rows (`pen_rows[0..n_pen)`)
+/// at stride `eff_h`. Output row `p` corresponds to window row `pen_rows[p]`.
+inline void slot_penalty_rows_compact(const int* rows, const int32_t* tokens, const int* pen_rows, int n_pen,
+                                      const int32_t* const* tails, const int64_t* n_tails, int eff_h, int32_t* out) {
+    if (eff_h <= 0 || n_pen <= 0) return;
+    for (int p = 0; p < n_pen; ++p) {
+        fill_slot_penalty_row(rows, tokens, pen_rows[p], tails, n_tails, eff_h, out + (size_t) p * (size_t) eff_h);
     }
 }
 

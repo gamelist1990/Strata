@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/core/heap_compact.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
@@ -34,41 +35,100 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// When STRATA_PLE_MMAP=1 (default on <24 GiB Linux hosts), backs keys/data/next with a single demand-paged
+/// anonymous mmap slab using zero-touch key encoding (stored = row + 1, 0 = EMPTY) so untouched pages cost
+/// 0 bytes RSS at startup and trim_cache() losslessly reclaims 100% of cached pages via MADV_DONTNEED.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
-    std::vector<uint32_t> keys;     // sets * WAYS
-    std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
+    bool use_mmap = false;
+    strata::core::heap_compact::DemandPagedSlab slab;
+    uint32_t* keys_ptr = nullptr;   // sets * WAYS
+    uint8_t* data_ptr = nullptr;    // sets * WAYS * rb
+    uint8_t* next_ptr = nullptr;    // sets
+    std::vector<uint32_t> keys;     // fallback when !use_mmap
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> next;
     uint64_t used = 0;
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
+        slab.reset();
+        keys.clear();
+        keys.shrink_to_fit();
+        data.clear();
+        data.shrink_to_fit();
+        next.clear();
+        next.shrink_to_fit();
+        keys_ptr = nullptr;
+        data_ptr = nullptr;
+        next_ptr = nullptr;
+        use_mmap = false;
         sets = rows / WAYS;
         rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
         used = 0;
+        if (sets == 0) return;
+
+        const size_t n_slots = (size_t) (sets * WAYS);
+        const size_t keys_bytes = n_slots * sizeof(uint32_t);
+        const size_t data_bytes = n_slots * (size_t) rb;
+        const size_t next_bytes = (size_t) sets;
+        const auto align64 = [](size_t n) { return (n + 63u) & ~size_t(63u); };
+        const size_t off_data = align64(keys_bytes);
+        const size_t off_next = align64(off_data + data_bytes);
+        const size_t total_bytes = off_next + next_bytes;
+
+        const auto hcfg = strata::core::heap_compact::HeapCompactConfig::from_env();
+        if (hcfg.ple_mmap && slab.allocate(total_bytes)) {
+            use_mmap = true;
+            uint8_t* base = slab.data();
+            keys_ptr = reinterpret_cast<uint32_t*>(base);
+            data_ptr = base + off_data;
+            next_ptr = base + off_next;
+            // Zero-touch: fresh anonymous mmap pages are kernel zero-pages (0 == EMPTY).
+            return;
+        }
+        keys.assign(n_slots, EMPTY);
+        data.assign(data_bytes, 0);
+        next.assign(next_bytes, 0);
+        keys_ptr = keys.data();
+        data_ptr = data.data();
+        next_ptr = next.data();
+    }
+    uint64_t evict_all() {
+        if (sets == 0) return 0;
+        used = 0;
+        if (use_mmap) {
+            return slab.evict_all();
+        }
+        std::fill(keys.begin(), keys.end(), EMPTY);
+        std::fill(next.begin(), next.end(), uint8_t{0});
+        return strata::core::heap_compact::madvise_dontneed_inner_pages(data.data(), data.size());
     }
     static uint64_t mix(uint32_t r) {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
     const uint8_t* find(uint32_t row) const {
-        if (sets == 0) return nullptr;
+        if (sets == 0 || keys_ptr == nullptr) return nullptr;
+        if (use_mmap && row == EMPTY) return nullptr;
+        const uint32_t tag = use_mmap ? (row + 1u) : row;
         const uint64_t s = mix(row) % sets;
         for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+            if (keys_ptr[s * WAYS + w] == tag) return &data_ptr[(s * WAYS + w) * rb];
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+        if (sets == 0 || keys_ptr == nullptr) return;
+        if (use_mmap && row == EMPTY) return;
+        if (find(row) != nullptr) return;
+        const uint32_t tag = use_mmap ? (row + 1u) : row;
+        const uint32_t empty_tag = use_mmap ? 0u : EMPTY;
         const uint64_t s = mix(row) % sets;
-        uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
+        uint32_t w = next_ptr[s];
+        next_ptr[s] = (uint8_t) ((w + 1) % WAYS);
+        if (keys_ptr[s * WAYS + w] == empty_tag) ++used;
+        keys_ptr[s * WAYS + w] = tag;
+        std::memcpy(&data_ptr[(s * WAYS + w) * rb], bytes, rb);
     }
 };
 
@@ -623,5 +683,12 @@ void PleReader::reset_stats() {
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+bool PleReader::cache_is_mmap() const { return impl_->cache.use_mmap; }
+uint64_t PleReader::trim_cache() {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    return m.cache.evict_all();
+}
 
 }  // namespace strata::ngram

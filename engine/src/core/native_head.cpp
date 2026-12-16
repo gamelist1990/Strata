@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/nvme_zero_read_decode.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -192,6 +193,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         }
                     }
                     if (ok0 && ok1) {
+                        if (strata::core::nvme_zero_read::drop_h2d_pagecache_enabled()) {
+                            const uint64_t dropped = strata::core::nvme_zero_read::drop_mapped_range(
+                                gguf.tensor_data(*tensor), bytes, gguf.fd(), gguf.tensor_file_offset(*tensor));
+                            if (dropped > 0) {
+                                std::fprintf(stderr, "native head: dropped %.1f MiB of host page cache after H2D upload (P2P split)\n",
+                                             (double) dropped / 1048576.0);
+                            }
+                        }
                         split_rows0_ = rows0;
                         split_rows1_ = rows1;
                         max_split_t_ = max_st;
@@ -251,6 +260,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
+        if (host == nullptr && strata::core::nvme_zero_read::drop_h2d_pagecache_enabled()) {
+            const uint64_t dropped = strata::core::nvme_zero_read::drop_mapped_range(
+                gguf.tensor_data(*tensor), bytes, gguf.fd(), gguf.tensor_file_offset(*tensor));
+            if (dropped > 0) {
+                std::fprintf(stderr, "native head: dropped %.1f MiB of host page cache after H2D upload (STRATA_DROP_H2D_PAGECACHE=0 disables)\n",
+                             (double) dropped / 1048576.0);
+            }
+        }
         weights_ = weights;
         host_ = host;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
@@ -263,7 +280,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-        if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
+        if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+            strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
@@ -504,13 +522,45 @@ void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream
 
 namespace {
 const NativeEmbed* g_embed = nullptr;
+
+void CUDART_CB native_embed_gather_host_trampoline(void* user_data) {
+    const auto* ctx = static_cast<const NativeEmbed::GatherHostCtx*>(user_data);
+    if (ctx != nullptr && ctx->self != nullptr) {
+        ctx->self->run_gather_host_cb(*ctx);
+    }
+}
 }
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
-    if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    if (mmap_staged_) {
+        if (stage_host_) cudaFreeHost(stage_host_);
+        if (h_tok_stage_) cudaFreeHost(h_tok_stage_);
+        if (d_iota_) cudaFree(d_iota_);
+        mmap_backing_.reset();
+        host_ = nullptr;
+        dev_ = nullptr;
+        stage_host_ = nullptr;
+        stage_dev_ = nullptr;
+        h_tok_stage_ = nullptr;
+        d_iota_ = nullptr;
+        mmap_staged_ = false;
+    } else if (host_) {
+        cudaFreeHost(host_);
+    } else if (dev_) {
+        cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    }
+}
+
+void NativeEmbed::run_gather_host_cb(const GatherHostCtx& ctx) const noexcept {
+    if (!mmap_staged_ || stage_host_ == nullptr) return;
+    auto* dst = static_cast<uint8_t*>(stage_host_);
+    if (ctx.is_single) {
+        mmap_backing_.gather_one(ctx.single_tok, dst);
+    } else if (h_tok_stage_ != nullptr && ctx.n_tok > 0) {
+        mmap_backing_.gather_rows(h_tok_stage_, ctx.n_tok, dst);
+    }
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
@@ -567,6 +617,57 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                                  "needs %llu MiB plus 512 MiB): kept in mapped host memory\n",
                          (unsigned long long) (have_free ? free_b >> 20 : 0), (unsigned long long) (bytes_ >> 20));
         }
+        // Wave 16 Agent 06: On <24 GiB Linux hosts (or STRATA_EMBED_MMAP=1), keep token_embd.weight in a clean
+        // read-only file mmap (0 Shmem, 0 anon RSS, 100% reclaimable) with a tiny (~2 MiB) pinned staging slab
+        // and CUDA-graph-capturable cudaLaunchHostFunc row gather (0-ULP bit-exact, reclaims ~968 MiB Shmem).
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+        {
+            const auto scfg = shmem_compact::ShmemCompactConfig::from_env();
+            if (scfg.embed_mmap_staged) {
+                std::string mmap_err;
+                const int64_t cap_rows = std::max<int64_t>(16, scfg.embed_stage_rows);
+                const size_t stage_bytes = (size_t) cap_rows * row_;
+                void* sh = nullptr;
+                void* sd = nullptr;
+                int32_t* h_tok = nullptr;
+                int32_t* d_io = nullptr;
+                if (mmap_backing_.open(gguf.path(), gguf.tensor_file_offset(*t), bytes_, row_, n_vocab, mmap_err) &&
+                    cudaHostAlloc(&sh, stage_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&sd, sh, 0) == cudaSuccess &&
+                    cudaHostAlloc((void**) &h_tok, (size_t) cap_rows * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess &&
+                    cudaMalloc((void**) &d_io, (size_t) cap_rows * sizeof(int32_t)) == cudaSuccess) {
+                    std::vector<int32_t> iota((size_t) cap_rows);
+                    for (int64_t i = 0; i < cap_rows; ++i) iota[(size_t) i] = (int32_t) i;
+                    if (cudaMemcpy(d_io, iota.data(), (size_t) cap_rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess) {
+                        mmap_staged_ = true;
+                        host_ = const_cast<uint8_t*>(mmap_backing_.data());
+                        dev_ = nullptr;
+                        stage_host_ = sh;
+                        stage_dev_ = sd;
+                        h_tok_stage_ = h_tok;
+                        d_iota_ = d_io;
+                        stage_cap_rows_ = cap_rows;
+                        type_ = (int) t->type;
+                        n_embd_ = n_embd;
+                        n_vocab_ = n_vocab;
+                        const uint64_t saved_mib = bytes_ > stage_bytes ? ((bytes_ - stage_bytes) >> 20) : 0;
+                        std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_MMAP=1: %llu MiB read-only file mmap + "
+                                             "%zu KiB pinned staging (%lld rows, reclaimed ~%llu MiB Shmem) + "
+                                             "W89 hot-row cache %zu slots (%zu MiB)\n",
+                                     (unsigned long long) (bytes_ >> 20), stage_bytes >> 10,
+                                     (long long) cap_rows, (unsigned long long) saved_mib,
+                                     mmap_backing_.cache_slots(), mmap_backing_.cache_bytes() >> 20);
+                        return true;
+                    }
+                }
+                (void) cudaGetLastError();
+                if (d_io) cudaFree(d_io);
+                if (h_tok) cudaFreeHost(h_tok);
+                if (sh) cudaFreeHost(sh);
+                mmap_backing_.reset();
+            }
+        }
+#endif
         cudaError_t host_err = cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable);
         if (host_err != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
@@ -627,10 +728,33 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+    if (mmap_staged_) {
+        if (n_tok <= 0) return;
+        auto s = static_cast<cudaStream_t>(stream);
+        for (int64_t off = 0; off < n_tok; off += stage_cap_rows_) {
+            const int64_t chunk = std::min<int64_t>(stage_cap_rows_, n_tok - off);
+            (void) cudaMemcpyAsync(h_tok_stage_, tokens + off, (size_t) chunk * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, s);
+            const uint32_t slot = ctx_cursor_.fetch_add(1, std::memory_order_relaxed) % kCtxRingSize;
+            ctx_ring_[slot] = GatherHostCtx{this, chunk, 0, false};
+            (void) cudaLaunchHostFunc(s, &native_embed_gather_host_trampoline, &ctx_ring_[slot]);
+            strata::kernels::iq_embed_rows(type_, stage_dev_, row_, d_iota_, chunk, n_embd_,
+                                           out + off * n_embd_, stream);
+        }
+        return;
+    }
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
+    if (mmap_staged_) {
+        auto s = static_cast<cudaStream_t>(stream);
+        const uint32_t slot = ctx_cursor_.fetch_add(1, std::memory_order_relaxed) % kCtxRingSize;
+        ctx_ring_[slot] = GatherHostCtx{this, 1, token, true};
+        (void) cudaLaunchHostFunc(s, &native_embed_gather_host_trampoline, &ctx_ring_[slot]);
+        strata::kernels::iq_dequant_f32(type_, stage_dev_, n_embd_, out, stream);
+        return;
+    }
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
 }
 

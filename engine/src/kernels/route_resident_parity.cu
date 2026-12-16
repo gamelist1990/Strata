@@ -14,6 +14,7 @@
 //
 // Run: route_resident_parity   (ctest: route_resident_parity; GPU, synthetic, no model)
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -246,6 +247,27 @@ int main() {
     if (swapped_cases == 0) {
         std::printf("route_resident_parity: no case swapped anything - the test proved nothing\n");
         ++bad;
+    }
+    const int32_t miss_ids[] = {0, 1, 2, 3, 4, 5};
+    const int32_t miss_res[] = {0, -1, -1, -1, -1, -1};
+    const float miss_weights[] = {0.78f, 0.002f, 0.206f, 0.005f, 0.004f, 0.003f};
+    ck(cudaMemcpy(d_res, miss_res, sizeof(miss_res), cudaMemcpyHostToDevice), "miss residency");
+    for (float budget : {0.0f, 0.005f}) {
+        ck(cudaMemcpy(d_ids_par, miss_ids, sizeof(miss_ids), cudaMemcpyHostToDevice), "miss ids");
+        ck(cudaMemcpy(d_w_par, miss_weights, sizeof(miss_weights), cudaMemcpyHostToDevice), "miss weights");
+        strata::kernels::route_miss_mass_prune(d_ids_par, d_w_par, d_res, 1, 6, 6, 2, 0.90f, 0.03f, budget, nullptr);
+        int32_t got_ids[6];
+        float got_weights[6];
+        ck(cudaMemcpy(got_ids, d_ids_par, sizeof(got_ids), cudaMemcpyDeviceToHost), "pruned ids");
+        ck(cudaMemcpy(got_weights, d_w_par, sizeof(got_weights), cudaMemcpyDeviceToHost), "pruned weights");
+        bool ok = true;
+        for (int r = 0; r < 6; ++r) {
+            const bool pruned = budget > 0.0f && r == 5;
+            const float expected = pruned ? 0.0f : miss_weights[r] / (budget > 0.0f ? 0.997f : 1.0f);
+            ok &= got_ids[r] == (pruned ? -2 : miss_ids[r]) && std::abs(got_weights[r] - expected) < 1e-6f;
+        }
+        std::printf("route miss pruning at 78%% resident mass, budget %.3f: %s\n", budget, ok ? "OK" : "FAIL");
+        if (!ok) ++bad;
     }
     std::printf(bad ? "route_resident_parity: %d FAILURES\n" : "route_resident_parity OK\n", bad);
     cudaFree(d_logits); cudaFree(d_w_ref); cudaFree(d_w_par);

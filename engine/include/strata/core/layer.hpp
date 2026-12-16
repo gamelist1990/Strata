@@ -44,6 +44,7 @@
 #include <functional>
 
 #include "strata/core/vmm.hpp"
+#include <cuda_runtime.h>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
@@ -258,6 +259,7 @@ struct QsaState {
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+    int32_t rope_elastic = -1;       ///< W24-V2: index into layer.cpp's elastic RoPE VMM registry (-1: flat arena)
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -313,9 +315,64 @@ bool qsa_kv_elastic_grow_states(const QsaState* states, int64_t count, int64_t c
                                 const std::function<VmmChunk()>& take);
 int64_t qsa_kv_elastic_shrink_states(const QsaState* states, int64_t count, int64_t cells,
                                      const std::function<void(VmmChunk)>& give);
+/// Total mapped physical 2 MiB chunks across `states[0..count)` (counts trailing chunks even if chunk 0 was unmapped).
+int64_t qsa_kv_elastic_mapped_chunks_states(const QsaState* states, int64_t count);
+/// Total PROT_READ CoW-shared 2 MiB chunks across `states[0..count)`.
+int64_t qsa_kv_elastic_ro_chunks_states(const QsaState* states, int64_t count);
+/// W24-V2: Elastic VMM RoPE cos_tab/sin_tab (STRATA_ROPE_ELASTIC_VMM=1, default ON).
+/// Lock-free fast path when `needed_rows` is already mapped; lazily maps 2 MiB VMM chunks
+/// and populates bit-exact float64 rows without moving cos_tab/sin_tab virtual addresses.
+bool qsa_rope_elastic_ensure(int64_t needed_rows);
+void qsa_rope_elastic_release(QsaState& st);
+int64_t qsa_rope_elastic_mapped_rows();
+uint64_t qsa_rope_elastic_mapped_bytes();
+struct SessionState;
+/// Zero-copy physical-chunk CoW aliasing of an elastic QSA KV state's prefix (`shared_cells` rounded down to
+/// `page_size`): complete 2 MiB chunks strictly below `shared_cells` are marked PROT_READ in `src` and mapped
+/// PROT_READ into `dst` (retaining the physical VmmChunk); at most 1 straddling boundary chunk per array
+/// (`k_q`, `k_scale`, `v_q4`, `idx_pooled`, etc.) is privately allocated in `dst` via `take()`, D2D-copied for
+/// `tail_bytes`, and zeroed for the remainder on `cs`.
+bool qsa_kv_elastic_cow_alias(const QsaState& src, QsaState& dst, int64_t shared_cells,
+                              const std::function<VmmChunk()>& take, cudaStream_t cs);
+/// Counts fresh private 2 MiB boundary chunks `qsa_kv_elastic_cow_alias` / `session_kv_elastic_cow_alias` will
+/// request from `take` so callers can enforce the 512 MiB Decode VRAM floor before aliasing.
+int64_t qsa_kv_elastic_cow_need_chunks(const QsaState& src, const QsaState& dst, int64_t shared_cells,
+                                       int64_t copy_cells = -1);
+int64_t session_kv_elastic_cow_need_chunks(const SessionState& src, const SessionState& dst, int64_t shared_cells,
+                                           int64_t copy_cells = -1);
+/// Session-level wrapper: syncs `cs` once, applies batched O(1)-ioctl CoW aliasing across all QSA states owned by
+/// `src`/`dst`, returns leftover private chunks to `give` (if provided), and rolls back cleanly on partial failure.
+/// When `copy_cells > shared_cells`, cells in `[shared_cells, copy_cells)` are privately D2D-copied after RO-aliasing.
+bool session_kv_elastic_cow_alias(const SessionState& src, SessionState& dst, int64_t shared_cells,
+                                  const std::function<VmmChunk()>& take, cudaStream_t cs,
+                                  const std::function<void(VmmChunk)>& give = nullptr,
+                                  int64_t copy_cells = -1);
+/// Pre-write CoW safety barrier: before overwriting a session starting at `write_pos_cells` (e.g. partial-prefix
+/// resume > 0), promotes any sole-owner RO boundary chunk in place or CoW-splits shared RO boundary chunks and
+/// unmaps RO chunks past `write_pos_cells` so writes never fault PROT_READ pages or corrupt sibling slots.
+bool qsa_kv_elastic_cow_prepare_write(QsaState& st, int64_t write_pos_cells,
+                                      const std::function<VmmChunk()>& take,
+                                      const std::function<void(VmmChunk)>& give, cudaStream_t cs);
+bool session_kv_elastic_cow_prepare_write(SessionState& st, int64_t write_pos_cells,
+                                          const std::function<VmmChunk()>& take,
+                                          const std::function<void(VmmChunk)>& give, cudaStream_t cs);
+/// Verified RO VMM shared prefix length (in cells, aligned down to CHUNK=64 and page_size) across `states[0..count)`.
+/// Returns 0 unless `count >= 2`, all states are elastic non-streamed Q4_0 with identical pool geometry, and all
+/// leading prefix cells are either CoW-tagged from the same donor snapshot or mapped PROT_READ with identical
+/// physical VmmChunk handles.
+int64_t qsa_kv_elastic_shared_ro_prefix_cells(const QsaState* const* states, int count);
+/// Verified shared-prefix indexer block count across `states[0..count)` for `qsa_block_scores_rows` deduplication
+/// (covers sub-2MiB `idx_pooled` prefixes such as SP8K x 8 where `idx_pooled` is 1.0 MiB < 2 MiB VMM granularity).
+int64_t qsa_kv_elastic_shared_prefix_blocks(const QsaState* const* states, int count, int64_t idx_block);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// Wave 23 (W23-03): SharedKvSlabPool 4-cell paged elastic K/V helpers for snapshot save/restore/copy.
+bool qsa_kv_elastic_is_paged(const QsaState& st);
+bool qsa_kv_elastic_copy_paged_kv(const QsaState& st, bool is_v, size_t byte_offset, size_t n_bytes,
+                                  void* host_buf, bool to_device, void* stream);
+bool qsa_kv_elastic_copy_paged_kv_d2d(const QsaState& from, const QsaState& to, bool is_v,
+                                      size_t n_bytes, void* stream);
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
@@ -340,7 +397,8 @@ inline int qsa_kv_format(const QsaState& st) {
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        int64_t qsa_layer_ord = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

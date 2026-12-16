@@ -247,6 +247,8 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// Losslessly reclaims Direct-mode PLE row cache pages (MADV_DONTNEED when STRATA_PLE_MMAP=1).
+    uint64_t trim_cache();
 
 private:
     struct Impl;

@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,8 @@ namespace strata::core {
 class PinnedRing {
 public:
     static constexpr int kSlots = 4;
+    static constexpr int kMaxSlots = 24;
+    static constexpr size_t kSmallUploadLimit = 256 * 1024;
 
     PinnedRing() = default;
     PinnedRing(const PinnedRing&) = delete;
@@ -51,29 +54,33 @@ public:
         if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return nullptr; }
         if (dev_ < 0) dev_ = cur;
         if (cur != dev_) return nullptr;   // a ring is for one device
-        Slot& sl = slots_[next_];
-        next_ = (next_ + 1) % kSlots;
-        if (sl.pending) {                  // the copy that last read this slot is done before it is refilled
-            sl.pending = false;
-            if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-        }
-        if (sl.cap < bytes) {
-            if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }   // idle: its last copy was waited for above
-            const size_t cap = bytes < kMinCap ? kMinCap : bytes;
-            if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
-                sl.p = nullptr;
-                return nullptr;
+
+        // W46-PF-GDN-SEG16 (STRATA_W46_PINNED_SPLIT=1, opt-in; W47 default OFF=0):
+        // When explicitly enabled, keep small (<= 256 KiB, up to 24 slots) and large (> 256 KiB, 4 slots) pools disjoint.
+        if (pinned_split_enabled()) {
+            if (bytes <= kSmallUploadLimit) {
+                const int count = small_slot_count();
+                Slot& sl = small_slots_[small_next_];
+                small_next_ = (small_next_ + 1) % count;
+                return prepare_slot(sl, bytes);
             }
-            sl.cap = cap;
+            Slot& sl = large_slots_[large_next_];
+            large_next_ = (large_next_ + 1) % kSlots;
+            return prepare_slot(sl, bytes);
         }
-        if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            sl.ev = nullptr;
-            return nullptr;
+
+        if (!slots_configured_) {
+            slots_configured_ = true;
+            active_slots_ = (bytes <= kSmallUploadLimit) ? small_slot_count() : kSlots;
+        } else if (bytes > kSmallUploadLimit && active_slots_ > kSlots) {
+            // If a ring was initially sized for small uploads and later receives a large one,
+            // keep slot indices within [0, kSlots) so large pinned buffers stay bounded to 4 slots.
+            active_slots_ = kSlots;
+            next_ %= active_slots_;
         }
-        acquired_ = &sl;
-        return sl.p;
+        Slot& sl = small_slots_[next_];
+        next_ = (next_ + 1) % active_slots_;
+        return prepare_slot(sl, bytes);
     }
 
     cudaError_t submit(void* dst, const void* stage, size_t bytes, cudaStream_t s) {
@@ -123,33 +130,40 @@ public:
         if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return false; }
         if (dev_ < 0) dev_ = cur;
         if (cur != dev_) return false;
-        for (Slot& sl : slots_) {
-            if (sl.cap >= bytes && sl.ev != nullptr) continue;
-            if (sl.pending) {
-                sl.pending = false;
-                if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return false; }
-            }
-            if (sl.cap < bytes) {
-                if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }
-                const size_t cap = bytes < kMinCap ? kMinCap : bytes;
-                if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                    cudaGetLastError();
-                    sl.p = nullptr;
-                    return false;
+        if (pinned_split_enabled()) {
+            if (bytes <= kSmallUploadLimit) {
+                const int count = small_slot_count();
+                for (int i = 0; i < count; ++i) {
+                    if (!ensure_slot(small_slots_[i], bytes)) return false;
                 }
-                sl.cap = cap;
+                return true;
             }
-            if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-                cudaGetLastError();
-                sl.ev = nullptr;
-                return false;
+            for (int i = 0; i < kSlots; ++i) {
+                if (!ensure_slot(large_slots_[i], bytes)) return false;
             }
+            return true;
+        }
+        if (!slots_configured_) {
+            slots_configured_ = true;
+            active_slots_ = (bytes <= kSmallUploadLimit) ? small_slot_count() : kSlots;
+        } else if (bytes > kSmallUploadLimit && active_slots_ > kSlots) {
+            active_slots_ = kSlots;
+            next_ %= active_slots_;
+        }
+        for (int i = 0; i < active_slots_; ++i) {
+            if (!ensure_slot(small_slots_[i], bytes)) return false;
         }
         return true;
     }
 
     void release() {
-        for (Slot& sl : slots_) {
+        for (Slot& sl : small_slots_) {
+            if (sl.pending && sl.ev) cudaEventSynchronize(sl.ev);
+            if (sl.ev) cudaEventDestroy(sl.ev);
+            if (sl.p) cudaFreeHost(sl.p);
+            sl = Slot{};
+        }
+        for (Slot& sl : large_slots_) {
             if (sl.pending && sl.ev) cudaEventSynchronize(sl.ev);
             if (sl.ev) cudaEventDestroy(sl.ev);
             if (sl.p) cudaFreeHost(sl.p);
@@ -159,6 +173,10 @@ public:
         acquired_ = nullptr;
         dev_ = -1;
         next_ = 0;
+        small_next_ = 0;
+        large_next_ = 0;
+        active_slots_ = kSlots;
+        slots_configured_ = false;
     }
 
 private:
@@ -169,14 +187,86 @@ private:
         cudaEvent_t ev = nullptr;
         bool pending = false;
     };
+    void* prepare_slot(Slot& sl, size_t bytes) {
+        if (sl.pending) {                  // the copy that last read this slot is done before it is refilled
+            sl.pending = false;
+            if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        }
+        if (sl.cap < bytes) {
+            if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }   // idle: its last copy was waited for above
+            const size_t cap = bytes < kMinCap ? kMinCap : bytes;
+            if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                sl.p = nullptr;
+                return nullptr;
+            }
+            sl.cap = cap;
+        }
+        if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            sl.ev = nullptr;
+            return nullptr;
+        }
+        acquired_ = &sl;
+        return sl.p;
+    }
+    static bool ensure_slot(Slot& sl, size_t bytes) {
+        if (sl.cap >= bytes && sl.ev != nullptr) return true;
+        if (sl.pending) {
+            sl.pending = false;
+            if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return false; }
+        }
+        if (sl.cap < bytes) {
+            if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }
+            const size_t cap = bytes < kMinCap ? kMinCap : bytes;
+            if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                sl.p = nullptr;
+                return false;
+            }
+            sl.cap = cap;
+        }
+        if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            sl.ev = nullptr;
+            return false;
+        }
+        return true;
+    }
     static bool pageable_forced() {
         static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
         return v;
     }
-    Slot slots_[kSlots];
+    // W47-PF-GDN-POOL (STRATA_W46_PINNED_SPLIT=0, default OFF):
+    // Default off on 14.4 GiB hosts to prevent non-reclaimable Pinned RAM bloat and direct reclaim / pswpout.
+    static bool pinned_split_enabled() {
+        static const bool v = [] {
+            const char* e = std::getenv("STRATA_W46_PINNED_SPLIT");
+            return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        }();
+        return v;
+    }
+    static int small_slot_count() {
+        static const int n = [] {
+            const char* m = std::getenv("STRATA_W29_01_PREFILL_2K3K");
+            if (m != nullptr && m[0] == '0' && m[1] == '\0') return kSlots;
+            const char* e = std::getenv("STRATA_W29_01_PINNED_RING_SLOTS");
+            if (e == nullptr || e[0] == '\0') return kMaxSlots;
+            const int v = std::atoi(e);
+            if (v <= kSlots) return kSlots;
+            return std::min(v, kMaxSlots);
+        }();
+        return n;
+    }
+    Slot small_slots_[kMaxSlots];
+    Slot large_slots_[kSlots];
     Slot* acquired_ = nullptr;
     int next_ = 0;
+    int small_next_ = 0;
+    int large_next_ = 0;
     int dev_ = -1;
+    int active_slots_ = kSlots;
+    bool slots_configured_ = false;
 };
 
 }  // namespace strata::core

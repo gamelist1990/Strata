@@ -30,6 +30,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
+#include "strata/kernels/cpu/pool_sched_policy.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -69,6 +70,17 @@ struct ExpertJobMulti {
     const NativeFmt* fmt = nullptr;
 };
 
+/// Wave 8: Cross-slot coalesced bulk native expert job (arbitrary `nt >= 1`, not capped at MAXT).
+/// All tokens routed to the same `(layer, expert)` across Batch 2..8 share one job so DDR5 expert weights
+/// are streamed ONCE per layer into the 4-row/8-row AVX-512 VNNI microkernels.
+struct BulkExpertJob {
+    const uint8_t* blob = nullptr;
+    const NativeFmt* fmt = nullptr;          ///< null: use the layer's NativeFmt
+    const void* const* nact = nullptr;       ///< array of `nt` quantized activation pointers
+    float* const* out = nullptr;             ///< array of `nt` output row pointers (n_embd floats each)
+    int nt = 0;                              ///< number of coalesced tokens (>= 1)
+};
+
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has
 /// always used and the default; the hybrid-aware ones are opt-in (--pool-affinity auto|p-cores).
 enum class PoolAffinity {
@@ -83,6 +95,7 @@ struct CpuTopology {
     int p_threads = 0;              ///< Total logical threads on performance cores
     int e_cores = 0;                ///< Efficient cores
     std::vector<int> worker_cores;  ///< Ordered CPU IDs; on Windows, group * 64 + processor within the group
+    std::vector<int> smt_sibling_cores; ///< SMT sibling CPU IDs (non-hybrid Linux: worker siblings first, host_sibling last)
     int host_core = -1;             ///< Logical core reserved for host thread
     int host_sibling = -1;          ///< The host core's SMT sibling (-1: none), the logical processor `Sibling` takes
     /// For the default worker count (pool_plan.hpp): the CPU package (socket) of each worker core (parallel to
@@ -250,12 +263,45 @@ public:
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
-    static constexpr int kMaxSplitMulti = 96;
+    /// Wave 8: Cross-slot coalesced bulk native execution (arbitrary `nt >= 1`).  When `max_nt <= MAXT`,
+    /// fast-paths into single-barrier Mode 7 + L1-hot GU->Quant fusion; when `max_nt > MAXT`, executes
+    /// L2-tiled 8-row aligned parallel phases so DDR5 weights are read ONCE per distinct expert (0-ULP).
+    void run_split_bulk_native(const NativeFmt& f, const BulkExpertJob* jobs, int n,
+                               NativeArithmetic arithmetic = NativeArithmetic::Default);
+    int physical_workers() const { return phys_n_; }
+    int smt_workers() const { return smt_n_; }
+    bool dynamic_smt_enabled() const { return smt_n_ > 0; }
+    /// Wave 13: Optional cooperative thread cap (total CPU threads including host when host_works_).
+    /// Setting max_threads > 0 caps active physical workers and suppresses SMT wakeup while Radeon 780M
+    /// is streaming shared DDR5, eliminating IMC/Infinity-Fabric contention. 0 restores full pool.
+    void set_coop_max_threads(int max_threads) { coop_max_threads_ = max_threads > 0 ? max_threads : 0; }
+    int coop_max_threads() const { return coop_max_threads_; }
+    int effective_coop_workers() const {
+        // Wave 15: When w14_08's STRATA_POOL_STATIC_DEP=1 unblocks 1-phase dep_on_ + all-core host_works_
+        // under static_slices_, still honor coop_max_threads_ so 780M + CPU don't saturate DDR5 IMC.
+        if (coop_max_threads_ <= 0 || numa_n_ > 0 || (static_slices_ && !dep_on_)) return phys_n_;
+        const int min_w = host_works_ ? 0 : 1;
+        const int want_w = coop_max_threads_ - (host_works_ ? 1 : 0);
+        return want_w < min_w ? min_w : (want_w > phys_n_ ? phys_n_ : want_w);
+    }
+    struct CoopThreadGuard {
+        ExpertPool* pool;
+        int prev;
+        CoopThreadGuard(ExpertPool* p, int max_threads) : pool(p), prev(p ? p->coop_max_threads() : 0) {
+            if (pool && max_threads > 0) pool->set_coop_max_threads(max_threads);
+        }
+        ~CoopThreadGuard() {
+            if (pool) pool->set_coop_max_threads(prev);
+        }
+        CoopThreadGuard(const CoopThreadGuard&) = delete;
+        CoopThreadGuard& operator=(const CoopThreadGuard&) = delete;
+    };
+    static constexpr int kMaxSplitMulti = 128;
     /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases (modes 5/6) give worker j the rows
     /// [per*j/n, per*(j+1)/n) of every expert of the phase and the host none, so the rows a worker computes are the
     /// rows `prefetch_next` had that same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.
     /// Not with the NUMA split.
-    void set_static_slices(bool on) { static_slices_ = on && numa_n_ == 0 && n_ > 1; }
+    void set_static_slices(bool on) { static_slices_ = on && numa_n_ == 0 && phys_n_ > 1; }
     bool static_slices() const { return static_slices_; }
     /// The next layer's prefetch: its router (n_expert x n_embd BF16), the expert layout, how many experts the window's
     /// tokens route to (k) and how many non-resident ones to read (top), and the RAM blob of an expert (null: skip it).
@@ -294,6 +340,10 @@ public:
         repark = ms_repark_;
     }
 
+    /// Wave 18 Agent 05: Releases oversized prefill bulk/coalesce scratch and trims split_multi_ above
+    /// `split_multi_keep` while the pool is idle between prefill and decode (100% lossless, host thread only).
+    uint64_t trim_idle_scratch(size_t split_multi_keep = 32);
+
     /// **A PARKED WORKER SPINS FOR THIS LONG, THEN SLEEPS.**  The park is a `_mm_pause` spin because a layer's
     /// batches are microseconds apart and a wake-up from the OS costs more than that.  But a spin that never ends
     /// keeps every worker's core at 100% while the engine waits for a request - issue #4, "CPU 50% even when
@@ -312,16 +362,30 @@ private:
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
-    void run_phase(int mode, int n_tasks, bool per_worker = false);
+    void run_phase(int mode, int n_tasks, bool per_worker = false, bool wake_smt = false, int worker_cap = -1);
     void prefetch_task(int j);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
-    bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
+    alignas(64) std::atomic<uint64_t> per_worker_epoch_{0};  // (1ULL<<32)|epoch when this batch is per-worker (prevents late-wakeup races)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
-    // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
-    // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
-    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    // issue #31 diagnostics: each worker's state (kParked, kSleeping, kBetween, or the job it runs) and the host's
+    // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
+    static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
+                             kWaitDone = -12;
+    // Wave 14 + Wave 22 (W22-13): cache-line-padded per-worker completion epoch AND diagnostic state.
+    // Folding `state` into each worker's own 64B cache line eliminates the 8-worker false-sharing storm
+    // that occurred when `wstate_[0..7]` sat on a single 64B line written on every task claim.
+    struct alignas(64) WorkerAck {
+        std::atomic<uint32_t> epoch{0};
+        std::atomic<int32_t> state{kParked};
+    };
+    static_assert(sizeof(WorkerAck) == 64, "WorkerAck must occupy exactly one 64B cache line");
+    std::unique_ptr<WorkerAck[]> wack_;
+    uint32_t last_phys_epoch_ = 0;
+    uint32_t last_smt_seq_ = 0;
+    bool persistent_barrier_ = true;  // STRATA_POOL_PERSISTENT_BARRIER (default ON, =0 restores legacy double-wait_parked)
+    bool static_dep_ = true;          // STRATA_POOL_STATIC_DEP (default ON, =0 lets static_slices_ disable dep_on_/host_works_)
     bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
@@ -332,14 +396,24 @@ private:
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    uint32_t begin_batch(int n, bool wake_smt = false, bool per_worker = false);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
-    void publish();
+    void publish(bool wake_smt = false, uint32_t batch_epoch = 0);
+    bool should_use_smt(int max_nt, int total_entries, int gu_type = -1) const;
+    void native_bulk_rows(int e, int r0, int r1);
 
     int n_ = 0;
+    int phys_n_ = 0;                 ///< Physical-core worker count (equals n_ when STRATA_POOL_DYN_SMT is off)
+    int smt_n_ = 0;                  ///< Optional SMT sibling workers woken only on heavy multi-token batches
+    int smt_min_tokens_ = 8;         ///< STRATA_POOL_SMT_MIN_TOKENS (default 8; SMT beats phys-only on heavy batches)
+    int smt_min_entries_ = 0;        ///< Minimum total routed entries to engage SMT workers
+    int smt_iq3_min_entries_ = 12;   ///< Wave 37 (W37-GPU-WAIT 2A): Zen 4 IQ3_XXS SMT wake threshold
+    bool smt_pin_overflow_ = false;  ///< STRATA_POOL_SMT_PIN=1: pin overflow workers to smt_sibling_cores
+    int coop_max_threads_ = 0;       ///< Wave 13: 0 = uncapped; >0 caps total CPU threads during 780M overlap
+    alignas(64) std::atomic<int> active_worker_limit_{0x7fffffff}; ///< Per-phase worker ID ceiling (< limit drains)
     bool explicit_cores_ = false;
     bool pinned_ = true;
     std::vector<LogicalCpuInfo> layout_;   // the logical processors and their cores, read when the pool was built (the caller may be pinned later)
@@ -368,12 +442,8 @@ private:
     //
     // The counter was diagnostic only - `pauses()` was read in one place, to print a number nothing branched on
     // - so it is deleted rather than amortised.  `alignas(64)` then stops the remaining four sharing.
-    // issue #31 diagnostics: each worker's state (kParked, kSleeping, kBetween, or the job it runs) and the host's
-    // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
-    static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
-                             kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
-    std::atomic<int32_t> hstate_{kIdle};
+    // Host-only diagnostic state isolated on its own 64B cache line (worker states live in wack_[i].state).
+    alignas(64) std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
@@ -385,11 +455,19 @@ private:
     alignas(64) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
+    // Dynamic SMT (STRATA_POOL_DYN_SMT=1): separate epoch & park counters so physical-only 8T batches never wake SMT siblings.
+    // smt_signal_ packs (smt_seq << 32) | batch_epoch so SMT workers load both atomically with zero tearing.
+    alignas(64) std::atomic<uint32_t> parked_smt_{0};
+    alignas(64) std::atomic<uint64_t> smt_signal_{0};
+    alignas(64) std::atomic<uint32_t> sleepers_smt_{0};
+    std::mutex sleep_smt_mu_;
+    std::condition_variable sleep_smt_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+    AdaptiveSpinState adaptive_spin_;
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range
-    int mode_ = 0;
+    std::atomic<int> mode_{0};
     void (*range_fn_)(void*, int) = nullptr;
     void* range_ctx_ = nullptr;
     int parts_a_ = 1, parts_b_ = 1;
@@ -410,6 +488,21 @@ private:
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
+    /// Wave 18 Agent 05: Ensures `split_multi_` has at least `need` entries (clamped to kMaxSplitMulti) for lazy
+    /// constrained-host sizing, and trims oversized prefill bulk/coalesce scratch back to decode bounds when idle.
+    void ensure_split_multi(int need);
+    // Wave 8: Cross-slot coalesced bulk native execution state (modes 10 = gate/up bulk, 11 = down bulk):
+    const BulkExpertJob* bjobs_ = nullptr;
+    std::vector<int> bulk_off_;           ///< prefix sum of nt per expert in the current bulk batch
+    std::vector<int64_t> bulk_task_g_;    ///< Wave 22 (W22-13): cost-weighted 8-row-aligned task bounds for modes 10/11
+    std::vector<float> bulk_ff_;          ///< flat [total_entries * n_ff] intermediate SwiGLU buffer
+    std::vector<uint8_t> bulk_hq_;        ///< flat [total_entries * kNativeHBytes] quantized down-activation buffer
+    // Coalescing scratch for STRATA_POOL_COALESCE_JOBS (default ON) in run_split_multi_native:
+    std::vector<BulkExpertJob> coal_jobs_;
+    std::vector<const void*> coal_nact_;
+    std::vector<float*> coal_out_;
+    std::vector<uint8_t> coal_used_;
+    std::vector<ExpertJobMulti> bulk_fast_jobs_;
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own
@@ -449,13 +542,31 @@ private:
     // task of the phase, and the host does not quantize between the phases.  Every row is computed by the same kernel from the same bytes: the outputs are the two-phase batch's bits.
     // Every gate/up task has a lower index than every down task, a claim hands the indices out in order, and a gate/up task waits for nothing, so a waiting down task always waits for a task that is
     // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices), not for Q2_0 down rows.
+    static constexpr int kMaxDepQblks = 16;  // Wave 19: per-qblk parallel quant (Q8_K up to n_ff=4096, Q8_0 up to 512)
     struct alignas(64) DepExpert {
         std::atomic<int32_t> gu_left{0};
         std::atomic<int32_t> quant{0};
+        std::atomic<int32_t> dn_claimed{0};
+        std::atomic<int32_t> qblk_rem{0};   // Wave 19: remaining quant blocks before publishing ready bit
+        int gu_k = 1;
+        int dn_k = 1;
+        int gu_qblk = 0;                    // >0 when k_gu <= nblks uses direct L1-hot fused GU->SiLU*Mul->Q8 slices
+        int par_qblk = 0;                   // Wave 19: >0 when k_gu = par_nblks * par_qblk_sub uses per-qblk parallel quant
+        int par_qblk_sub = 0;               // Wave 19: GU slices per quant block (>= 2)
+        int par_nblks = 0;                  // Wave 19: number of quant blocks (<= kMaxDepQblks)
+        std::atomic<int32_t> qblk_left[kMaxDepQblks]{};
     };
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
+    alignas(64) std::atomic<uint64_t> dep_ready_mask_[2]{};  // lock-free 128-bit ready bitmask for kMaxSplitMulti <= 128
+    std::vector<int> dep_gu_e_, dep_gu_p_;
+    int dep_rank_to_e_[kMaxSplitMulti]{};  // Wave 22 (W22-13): LPT rank -> expert index (0..dep_nb_-1)
+    int dep_e_to_rank_[kMaxSplitMulti]{};  // Wave 22 (W22-13): expert index -> LPT rank (bit in dep_ready_mask_)
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
-    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
+    bool lpt_on_ = true;                 // STRATA_POOL_LPT, read once in the constructor (default ON)
+    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;
+    int dep_ready_mask_words_ = 2;
+    int dep_ngu_ = 0, dep_ndn_ = 0;
+    void plan_dep_batch(int nb, int total_nt, int active_w);
     void dep_task(int i);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
@@ -466,7 +577,10 @@ private:
     int64_t dg_calls_ = 0, dg_batches_ = 0, dg_phases_ = 0, dg_experts_ = 0, dg_entries_ = 0;
     int64_t dg_run_ns_ = 0, dg_wp_before_ns_ = 0, dg_phase_ns_ = 0, dg_wp_after_ns_ = 0, dg_quant_ns_ = 0;
     void diag_pool_print(const char* why);
-    bool numa_phase() const { return numa_n_ > 0 && (mode_ == 5 || mode_ == 6); }
+    bool numa_phase() const {
+        const int m = mode_.load(std::memory_order_relaxed);
+        return numa_n_ > 0 && (m == 5 || m == 6);
+    }
     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
     int claim_slice(uint32_t epoch, int slice);
     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }

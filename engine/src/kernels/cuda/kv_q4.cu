@@ -3,9 +3,11 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/mrope.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -157,7 +159,13 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int b = rem % blocks_per_head;
 
     const int cell = ids[id];
-    const long long page = (long long) table[cell / page_size];
+    const long long page = (cell >= 0) ? (long long) table[cell / page_size] : -1;
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
+    if (page < 0) {
+        k_scratch[dst_offset] = 0;
+        v_scratch[dst_offset] = 0;
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
     const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
@@ -169,7 +177,6 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const uint8_t v_byte = v_blk->qs[j];
     const int kq = (t < 16) ? ((k_byte & 0x0F) - 8) : ((k_byte >> 4) - 8);
     const int vq = (t < 16) ? ((v_byte & 0x0F) - 8) : ((v_byte >> 4) - 8);
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
     k_scratch[dst_offset] = f16_from_f32((float) kq * kd);
     v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
 }
@@ -178,6 +185,144 @@ void need_256(const QsaShapes& s, const char* what) {
     if (s.head_dim != 256) {
         std::fprintf(stderr, "%s: head_dim must be 256 (the Hadamard transform's size)\n", what);
         std::exit(1);
+    }
+}
+
+// W11-04: Single-launch fused K(RMS-norm + RoPE + FWHT-256 + Q4_0 append) & V(FWHT-256 + Q4_0 append)
+// across all B slot groups (`grid = (n_head_kv, n_tokens, 2)`, `block = 256`).
+// Bitwise 0-ULP identical to `native_qsa_rms_norm_rope(K)` + `fwht256_inplace_cuda(K)` +
+// `fwht256_inplace_cuda(V)` + `B x kv_append_q4_steps`.
+template <bool TAB>
+__global__ void kv_norm_rope_fwht_append_q4_groups_kernel(
+    KvAppendQ4Groups groups, const int32_t* __restrict__ step, int step_stride,
+    const float* __restrict__ k_raw, const float* __restrict__ v_raw, const float* __restrict__ k_gamma,
+    int kv_heads, int n_rot, int page_size, float epsilon, float theta_scale,
+    float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    const int* __restrict__ positions, const int32_t* __restrict__ mtab, RopeTab rt) {
+    constexpr int N = 256;
+    const int h = (int) blockIdx.x;
+    const int tok = (int) blockIdx.y;
+    const bool is_v = blockIdx.z == 1u;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+
+    int gi = -1;
+#pragma unroll
+    for (int g = 0; g < kKvAppendQ4MaxGroups; ++g) {
+        if (g < groups.ng && tok >= groups.group[g].first && tok < groups.group[g].first + groups.group[g].ntok) {
+            gi = g;
+        }
+    }
+    if (gi < 0) return;
+
+    const int row_idx = tok * kv_heads + h;
+    __shared__ float s_row[N];
+    __shared__ float sums[32];
+
+    if (!is_v) {
+        // Phase 1 (K): exact norm_rope_kernel<TAB> into s_row[256].
+        const float* in_row = k_raw + (size_t) row_idx * N;
+        const float x_tid = in_row[tid];
+        const int half_rot = n_rot / 2;
+        const float x_hi = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
+        float partial = x_tid * x_tid;
+#pragma unroll
+        for (int offset = 16; offset; offset >>= 1)
+            partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+        if (lane == 0) sums[tid >> 5] = partial;
+        __syncthreads();
+        partial = lane < 8 ? sums[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset; offset >>= 1)
+            partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+        const float mean = partial / N;
+        const float scale = rsqrtf(mean + epsilon);
+
+        if (tid >= n_rot) {
+            s_row[tid] = (scale * x_tid) * k_gamma[tid];
+        } else if (tid < half_rot) {
+            const int pair = tid;
+            float a = (scale * x_tid) * k_gamma[pair];
+            float b = (scale * x_hi) * k_gamma[pair + half_rot];
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("mov.f32 %0, %1;" : "=f"(a) : "f"(a));
+            asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
+#endif
+            float c, s;
+            if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row_idx], pair), pair, c, s))) {
+                const float theta_extrap = mrope_pos(mtab, positions[row_idx], pair) * powf(theta_scale, float(pair));
+                rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+            }
+            float bs = b * s;
+            float bc = b * c;
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
+            asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
+#endif
+            s_row[pair] = fmaf(a, c, -bs);
+#if defined(__HIP_DEVICE_COMPILE__)
+            s_row[pair + half_rot] = fmaf(b, c, a * s);
+#else
+            s_row[pair + half_rot] = fmaf(a, s, bc);
+#endif
+        }
+        __syncthreads();
+    } else {
+        // Phase 1 (V): load raw V row into s_row[256].
+        s_row[tid] = v_raw[(size_t) row_idx * N + tid];
+        __syncthreads();
+    }
+
+    // Phase 2: warp 0 executes exact fwht256_kernel butterfly (scale = 1/16) in place on s_row[256].
+    if (tid < 32) {
+        constexpr int warp_size = 32;
+        constexpr int el_w = N / warp_size;   // 8
+        constexpr float hscale = 1.0f / 16.0f;
+        float reg[el_w];
+#pragma unroll
+        for (int i = 0; i < el_w; ++i) reg[i] = s_row[i * warp_size + lane] * hscale;
+#pragma unroll
+        for (int h2 = 1; h2 < warp_size; h2 *= 2) {
+#pragma unroll
+            for (int j = 0; j < el_w; ++j) {
+                const float val = reg[j];
+                const float val2 = __shfl_xor_sync(0xffffffffu, val, h2, warp_size);
+                reg[j] = (lane & h2) == 0 ? val + val2 : val2 - val;
+            }
+        }
+#pragma unroll
+        for (int h2 = warp_size; h2 < N; h2 *= 2) {
+            const int stp = h2 / warp_size;
+#pragma unroll
+            for (int j = 0; j < el_w; j += 2 * stp) {
+#pragma unroll
+                for (int k = 0; k < stp; ++k) {
+                    const float vx = reg[j + k];
+                    const float vy = reg[j + k + stp];
+                    reg[j + k] = vx + vy;
+                    reg[j + k + stp] = vx - vy;
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < el_w; ++i) s_row[i * warp_size + lane] = reg[i];
+    }
+    __syncthreads();
+
+    // Phase 3: all 8 warps quantize and store the 8 Q4_0 groups (32 values per warp) in parallel.
+    const int b = tid >> 5;
+    const float x = s_row[b * QK4_0 + lane];
+    uint8_t byte;
+    const uint16_t d = q4_group(x, lane, byte);
+    const KvAppendQ4Group& grp = groups.group[gi];
+    const long long pos = (long long) __ldg(step + (long long) tok * step_stride + kStepPos);
+    const long long page = (long long) grp.page_table[pos / page_size];
+    if (page >= 0) {
+        q4_store(is_v ? grp.v_q4 : grp.k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, lane, d, byte);
+    }
+    uint8_t* hdst = is_v ? grp.host_v_q4 : grp.host_k_q4;
+    if (hdst != nullptr) {
+        q4_store(hdst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, lane, d, byte);
     }
 }
 
@@ -236,6 +381,34 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_q4 launch");
+}
+
+void kv_norm_rope_fwht_append_q4_groups(const KvAppendQ4Groups& groups, const int32_t* step, int step_stride,
+                                        const float* k_raw, const float* v_raw, const float* k_gamma,
+                                        float epsilon, const RopeScaling& scaling, const int* positions,
+                                        int n_tokens, const QsaShapes& s, void* stream) {
+    if (n_tokens <= 0 || groups.ng <= 0) return;
+    need_256(s, "kv_norm_rope_fwht_append_q4_groups");
+    if (groups.ng > kKvAppendQ4MaxGroups || s.n_rot != 64) {
+        std::fprintf(stderr, "kv_norm_rope_fwht_append_q4_groups: unsupported geometry (ng=%d n_rot=%lld)\n",
+                     groups.ng, (long long) s.n_rot);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / (int) s.n_rot);
+    const RopeKernelArgs k = scaling.kernel_args((int) s.n_rot);
+    const RopeTab rt = rope_table_for(scaling);
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) n_tokens, 2u);
+    if (rt.cos != nullptr)
+        kv_norm_rope_fwht_append_q4_groups_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            groups, step, step_stride, k_raw, v_raw, k_gamma, (int) s.n_head_kv, (int) s.n_rot, (int) s.page_size,
+            epsilon, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            positions, mrope_table(), rt);
+    else
+        kv_norm_rope_fwht_append_q4_groups_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            groups, step, step_stride, k_raw, v_raw, k_gamma, (int) s.n_head_kv, (int) s.n_rot, (int) s.page_size,
+            epsilon, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            positions, mrope_table(), rt);
+    check("kv_norm_rope_fwht_append_q4_groups launch");
 }
 
 }  // namespace strata::kernels

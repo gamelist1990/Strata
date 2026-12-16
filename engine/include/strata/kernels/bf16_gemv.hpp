@@ -66,5 +66,14 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
+/// Wave 4 SM75 (STRATA_FUSE_ROUTER_TOPK): fused BF16 router GEMV (+ optional 1-row aux shared-expert gate)
+/// + top-K softmax routing in a single CUDA launch, 0-ULP bit-exact with bf16_gemv_fp32_mmvf_multi[_aux]
+/// followed by native_router_topk_logits (256x8) or native_router_top10_multi (512x10).
+/// `done_cnt` must point to a zeroed device unsigned counter (reset to 0 by the last CTA before exit, CUDA Graph safe).
+/// Returns false (nothing launched) if the shape/config is not supported.
+bool bf16_gemv_fp32_mmvf_multi_aux_route(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                         int64_t n_in, int64_t n_out, int top_k, int n_tok,
+                                         const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                         int32_t* ids, float* weights, unsigned* done_cnt, void* stream);
 
 }  // namespace strata::kernels

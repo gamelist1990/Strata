@@ -179,6 +179,11 @@ public:
     /// slots is written over by the lender's own bytes, and a prompt pass still reading them would take the DMA.
     bool idle(std::string& err);
 
+    /// Wave 18 Agent 05: Releases idle pinned/pageable host prefill scratch (Stager ring, cpu_x/cpu_rows/cpu_ones/
+    /// cpu_toks, idle lm.R_host/tab_host/idsw_host, and CPU quant vectors) after prefill completes so Decode does not
+    /// hold ~250-390 MiB of idle /dev/zero Shmem. Buffers re-allocate lazily on the next prefill (100% lossless).
+    uint64_t release_idle_host_scratch();
+
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
     /// ExpertSource (carve picks the fused MoE layout only then).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
@@ -246,10 +251,32 @@ public:
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    // W36-PREFILL-A (Pillar 3): Inline mid-superchunk shared-prefix anchor capture target.
+    // Captures the exact 0-ULP ConversationCheckpoint state at `anchor_pos` during a single lm_run pass
+    // so the caller avoids launching a separate 40-layer suffix LM pass.
+    struct InlineAnchorTarget {
+        int64_t anchor_pos = 0;
+        uint8_t* gdn = nullptr;
+        size_t gdn_bytes = 0;
+        uint8_t* ple = nullptr;
+        size_t ple_bytes = 0;
+        uint8_t* tails = nullptr;
+        size_t tail_bytes = 0;
+        uint8_t* dead = nullptr;
+        size_t dead_bytes = 0;
+        uint8_t* block_pos = nullptr;
+        size_t block_pos_bytes = 0;
+        bool* captured = nullptr;
+    };
+    void set_inline_anchor(const InlineAnchorTarget& t) { inline_anchor_ = t; }
+    void clear_inline_anchor() { inline_anchor_ = {}; }
+
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
     void clear_taps();
     /// Allocate the staging now (serve: so a request never fails on it): `cap_rows` rows of `layers` x `n_embd` floats.  False: the card has no room.
-    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err);
+    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
@@ -267,7 +294,11 @@ public:
     std::function<bool()> stop_at_chunk;
     /// 149-prefetch (STRATA_RAM_ADAPT2): a layer's routed expert ids (T x k, -1 = none) after the prompt path downloaded them
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
-    std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
+    std::function<void(int64_t layer, int64_t pos, const int32_t* ids, int64_t n)> on_routes;
+    std::function<void(int64_t layer, int64_t pos, const int32_t* ids, int64_t n)> on_echo_routes;
+    /// Wave 6 Agent 08: Fired on the final lead layers (default Layer 38-39 on a 40-layer model) of the last
+    /// super-chunk so Decode's top VRAM/RAM experts can be pre-warmed in the background before Prefill finishes.
+    std::function<void(int64_t layer, int64_t total_layers)> on_decode_handoff;
     int64_t stopped_at() const { return stopped_at_; }
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
@@ -357,6 +388,9 @@ public:
         int64_t n = 0;
         int64_t pos0 = 0;
         std::vector<core::SessionState*> stage_ss;
+        const float* const* embd_rows = nullptr;
+        std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
+        int64_t tap_first = 0;
     };
     /// Several prompts in ONE layer-major pass (the streamed experts of a layer are read once for all of them).  Each
     /// prompt fills its own sessions; `on_chunk` / `on_stage_chunk` report the FIRST prompt only.  Returns false with `err`
@@ -379,7 +413,7 @@ private:
     int64_t lm_prepare(int64_t n, std::string& why, int64_t cap = 0);
     int64_t lm_prepare_chain(int64_t n, std::string& why);
     void lm_release_chain();
-    bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows, std::string& err);
     struct LmSub { int seg = 0; int64_t c0 = 0, T = 0, t0 = 0; };   ///< a sub-chunk: prompt, first token, tokens, row in the super-chunk
     bool lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err);
     void lm_release();
@@ -396,9 +430,12 @@ private:
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    bool tap_block_ = false;
+    bool tap_on_demand_ = false;                  ///< allocate tap_dev_ only during prefill and release before decode
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
+    InlineAnchorTarget inline_anchor_{};
     float* tap_dev_ = nullptr;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
@@ -418,6 +455,7 @@ private:
     std::string next_err_;
     std::future<bool> next_run_;
     int hand_buf_ = 0;
+    bool w37_subchunk_pipe_active_ = false;  ///< W37-PREFILL-3K: event-driven sub-chunk overlap (>= 320 MiB VRAM guard)
 
 #ifdef STRATA_WITH_LOOP
     struct Cyc;                                       ///< set_cyclic: the itinerary and a run's progress (every stage's)

@@ -1,12 +1,31 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/prefill/w42_pf_experts.hpp"
+#include "strata/core/startup_load_opt.hpp"
+#include "strata/core/solo_parity_recovery_policy.hpp"
+#include "strata/core/w27_03_solo_parity_policy.hpp"
+#include "strata/core/w28_03_decode_cpu_sync_opt.hpp"
+#include "strata/core/w29_02_decode_sync_cpu_opt.hpp"
+#include "strata/core/w30_03_decode_opt.hpp"
+#include "strata/core/w31_02_zeroswap_cold_fix.hpp"
+#include "strata/core/w36_decode_push.hpp"
+#include "strata/core/w32_03_cpu_moe_fast.hpp"
+#include "strata/core/host_sync_pipeline.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/conversation_cache.hpp"
+#include "strata/core/dma_batch.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/device_hits_async_telemetry.hpp"
+#include "strata/core/markov_expert_pred.hpp"
+#include "strata/core/pcie_qos.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/ple_residency.hpp"
+#include "strata/core/ram_complement_tuner.hpp"
+#include "strata/core/w29_03_zero_swap_vram_headroom.hpp"
+#include "strata/core/heap_compact.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -23,6 +42,9 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#if defined(__linux__)
+#include "strata/prefill/igpu_780m.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -73,6 +95,7 @@
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #endif
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
@@ -1104,15 +1127,36 @@ void advise_mapped_experts(void* view, size_t bytes, const std::string& path) {
 #if defined(__linux__)
 namespace {
 /// Bytes of [p, p + n) whose pages are in the page cache (mincore, page-granular); 0 when the call fails.
+/// W27-02 (STRATA_EXACT_MINCORE_RESIDENCY=1, default ON): computes exact byte intersection with [p, p + n)
+/// per resident page so unaligned spans spanning ceil(n/4096)+1 pages never falsely report `n` when 1 page
+/// is non-resident (fixes Bug A1 residual majflt/win=2.56..3.35).
 uint64_t resident_in(const uint8_t* p, uint64_t n) {
     if (n == 0) return 0;
+    static const bool exact_res = [] {
+        const char* v = std::getenv("STRATA_EXACT_MINCORE_RESIDENCY");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
     static thread_local std::vector<unsigned char> vec;
-    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, e = ((uintptr_t) p + (uintptr_t) n + 4095) & ~(uintptr_t) 4095;
+    const uintptr_t p_start = (uintptr_t) p;
+    const uintptr_t p_end = p_start + (uintptr_t) n;
+    const uintptr_t a = p_start & ~(uintptr_t) 4095, e = (p_end + 4095) & ~(uintptr_t) 4095;
     vec.resize((size_t) ((e - a) / 4096));
     if (mincore((void*) a, (size_t) (e - a), vec.data()) != 0) return 0;
-    uint64_t pages = 0;
-    for (unsigned char c : vec) pages += c & 1;
-    return std::min<uint64_t>(n, pages * 4096);
+    if (!exact_res) {
+        uint64_t pages = 0;
+        for (unsigned char c : vec) pages += c & 1;
+        return std::min<uint64_t>(n, pages * 4096);
+    }
+    uint64_t res_bytes = 0;
+    for (size_t i = 0; i < vec.size(); ++i) {
+        if ((vec[i] & 1u) == 0u) continue;
+        const uintptr_t pg_lo = a + (uintptr_t) i * 4096u;
+        const uintptr_t pg_hi = pg_lo + 4096u;
+        const uintptr_t lo = pg_lo > p_start ? pg_lo : p_start;
+        const uintptr_t hi = pg_hi < p_end ? pg_hi : p_end;
+        if (hi > lo) res_bytes += (uint64_t) (hi - lo);
+    }
+    return res_bytes;
 }
 /// A cheap residency probe: the first, last and two inner pages; the bytes of the range when all four are cached, else 0.
 uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
@@ -1271,6 +1315,15 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
             io_q_bytes_ += bytes;
             io_win_bytes_ += bytes;
             any = true;
+#if defined(__linux__)
+            if (zeroswap_allow_prefetch()) {
+                Span sp[3];
+                const int ns = spans(layer, e, sp);
+                for (int si = 0; si < ns; ++si)
+                    if (sp[si].fd >= 0 && !resident_sampled_n(sp[si].p, sp[si].n))
+                        (void) posix_fadvise(sp[si].fd, (off_t) sp[si].off, (off_t) sp[si].n, POSIX_FADV_WILLNEED);
+            }
+#endif
         }
     }
     if (any) io_cv_.notify_all();
@@ -1325,20 +1378,61 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         for (int64_t i = 0; i < n_layers_ * n_expert_; ++i) pf_mark_[(size_t) i].store(0, std::memory_order_relaxed);
     }
     for (int i = 0; i < io_threads_; ++i) io_workers_.emplace_back([this] { io_worker(); });
+    // Wave 15 Agent 07: Initialize Zero-Stall Cold-Expert Pipeline (L+1/L+2 io_uring/preadv
+    // into bounded <= 64 MiB ring buffer + LRU-2 hot-miss direct DDR5 promotion + Zero-Swap Guard).
+    if (stage_blob_ > 0 && n_layers_ > 0 && n_expert_ > 0) {
+        const auto pcfg = cold_prefetch::ColdPrefetchConfig::from_env();
+        if (pcfg.enabled) {
+            auto pipe = std::make_unique<cold_prefetch::ColdPrefetchPipeline>();
+            auto resolver = [this](int64_t l, int64_t e, cold_prefetch::ReadSpan out[3]) -> int {
+                Span sp[3];
+                const int ns = this->spans(l, e, sp);
+                for (int i = 0; i < ns; ++i) out[i] = {sp[i].fd, sp[i].off, sp[i].n, sp[i].at};
+                return ns;
+            };
+            if (pipe->init(n_layers_, n_expert_, stage_blob_, pcfg, std::move(resolver))) {
+                if (complement_ready_) {
+                    for (int64_t l = 0; l < n_layers_; ++l) {
+                        for (int64_t e = 0; e < n_expert_; ++e) {
+                            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                            const bool in_comp = resident_blob(idx) != nullptr;
+                            const bool in_vram = idx < gpu_covered_mask_.size() && gpu_covered_mask_[idx] != 0;
+                            pipe->promoter().set_residency(l, e, in_comp, in_vram);
+                        }
+                    }
+                }
+                cold_pipe_ = std::move(pipe);
+            }
+        }
+    }
 #else
     (void) on; (void) threads;
 #endif
 }
 
 void FileExpertSource::io_stop() {
+    if (cold_pipe_) {
+        cold_pipe_->join_async_demand();
+        cold_pipe_async_active_ = false;
+        cold_pipe_->release_handles(cold_layer_handles_);
+        cold_layer_ptrs_.clear();
+        cold_pipe_->shutdown();
+        cold_pipe_.reset();
+    }
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         io_quit_ = true;
         io_q_.clear();
+        io_demand_.clear();
+        io_demand_inflight_ = 0;
+        io_zc_pf_.clear();
+        io_zc_pf_inflight_ = 0;
         io_jobs_.clear();
         io_q_bytes_ = 0;
     }
     io_cv_.notify_all();
+    io_demand_cv_.notify_all();
+    io_zc_pf_cv_.notify_all();
     for (std::thread& t : io_workers_)
         if (t.joinable()) t.join();
     io_workers_.clear();
@@ -1362,6 +1456,79 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
     io_cv_.notify_one();
 }
 
+bool FileExpertSource::zc_is_prefaulted_current(int64_t layer, int64_t expert) const noexcept {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    const size_t n_ep = zc_pf_epoch_n_.load(std::memory_order_acquire);
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (n_ep == 0 || idx >= n_ep) return false;
+    return zc_pf_epoch_[idx].load(std::memory_order_relaxed) == zc_evict_epoch_.load(std::memory_order_acquire);
+}
+
+void FileExpertSource::zc_prefault_expert_roles(int64_t layer, int64_t expert) const {
+    if (unmapped_ || role_ptr_.empty() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    const uint64_t ep = zc_evict_epoch_.load(std::memory_order_acquire);
+    const size_t n_ep = zc_pf_epoch_n_.load(std::memory_order_acquire);
+    if (n_ep >= total && zc_pf_epoch_[idx].load(std::memory_order_relaxed) == ep) return;
+    for (int r = 0; r < 3; ++r) {
+        const size_t ri = (size_t) (3 * layer + r);
+        if (ri >= role_ptr_.size() || ri >= role_bytes_.size()) continue;
+        const uint8_t* rp = role_ptr_[ri] + (size_t) ((uint64_t) expert * role_bytes_[ri]);
+        (void) strata::core::w32_03::prefault_readonly_madvise_or_touch(rp, role_bytes_[ri]);
+    }
+    if (n_ep < total) {
+        std::lock_guard<std::mutex> lk(zc_pf_epoch_mu_);
+        if (zc_pf_epoch_n_.load(std::memory_order_relaxed) < total) {
+            zc_pf_epoch_.reset(new std::atomic<uint64_t>[total]);
+            for (size_t i = 0; i < total; ++i) zc_pf_epoch_[i].store(0, std::memory_order_relaxed);
+            zc_pf_epoch_n_.store(total, std::memory_order_release);
+        }
+    }
+    if (idx < zc_pf_epoch_n_.load(std::memory_order_acquire)) {
+        zc_pf_epoch_[idx].store(ep, std::memory_order_release);
+    }
+}
+
+void FileExpertSource::zc_prefault_batch(int64_t layer, const int64_t* experts, size_t count) {
+    if (count == 0 || experts == nullptr || unmapped_ || role_ptr_.empty()) return;
+    if (count >= 2 && io_pf_ && !io_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            for (size_t i = 0; i < count; ++i) {
+                io_zc_pf_.emplace_back((int32_t) layer, (int32_t) experts[i]);
+            }
+            io_zc_pf_inflight_ += count;
+        }
+        io_cv_.notify_all();
+        // Host thread cooperates to avoid wake-up latency on small batches, then waits for workers.
+        for (;;) {
+            int32_t pf_l = -1, pf_e = -1;
+            {
+                std::unique_lock<std::mutex> lk(io_mu_);
+                if (!io_zc_pf_.empty()) {
+                    pf_l = io_zc_pf_.front().first;
+                    pf_e = io_zc_pf_.front().second;
+                    io_zc_pf_.pop_front();
+                } else {
+                    io_zc_pf_cv_.wait(lk, [&] { return io_zc_pf_inflight_ == 0 || io_quit_; });
+                    break;
+                }
+            }
+            zc_prefault_expert_roles(pf_l, pf_e);
+            {
+                std::lock_guard<std::mutex> lk(io_mu_);
+                if (io_zc_pf_inflight_ > 0) --io_zc_pf_inflight_;
+                if (io_zc_pf_inflight_ == 0) io_zc_pf_cv_.notify_all();
+            }
+        }
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        zc_prefault_expert_roles(layer, experts[i]);
+    }
+}
+
 // A read-ahead worker: takes a predicted (layer, expert), skips it when its pages are cached or it is already
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
@@ -1369,11 +1536,23 @@ void FileExpertSource::io_worker() {
     for (;;) {
         int32_t layer, expert;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
+        Fill demand_fill{};
+        bool have_demand = false;
+        bool have_zc_pf = false;
         {
             std::unique_lock<std::mutex> lk(io_mu_);
-            io_cv_.wait(lk, [&] { return io_quit_ || !io_q_.empty() || !io_jobs_.empty(); });
+            io_cv_.wait(lk, [&] { return io_quit_ || !io_demand_.empty() || !io_zc_pf_.empty() || !io_q_.empty() || !io_jobs_.empty(); });
             if (io_quit_) return;
-            if (io_sched_ && io_q_.empty() && !io_jobs_.empty()) {   // (the layers' own reads in io_q_ go first)
+            if (!io_demand_.empty()) {
+                demand_fill = io_demand_.front();
+                io_demand_.pop_front();
+                have_demand = true;
+            } else if (!io_zc_pf_.empty()) {
+                layer = io_zc_pf_.front().first;
+                expert = io_zc_pf_.front().second;
+                io_zc_pf_.pop_front();
+                have_zc_pf = true;
+            } else if (io_sched_ && io_q_.empty() && !io_jobs_.empty()) {   // (the layers' own reads in io_q_ go first)
                 // 149-prefetch: drop the jobs whose layer the decode has reached (its demand read covers them); then the
                 // earliest deadline, the surest guess first among equals
                 const uint64_t now = io_epoch_.load(std::memory_order_relaxed);
@@ -1401,11 +1580,65 @@ void FileExpertSource::io_worker() {
                 io_jobs_.pop_back();
             } else {
                 if (io_q_.empty()) continue;
-                layer = io_q_.back().first;   // the newest prediction first: it is the layer that comes next
-                expert = io_q_.back().second & ~kIoAhead;
-                ahead = (io_q_.back().second & kIoAhead) != 0;
-                io_q_.pop_back();
+                const int64_t cur = io_cur_layer_.load(std::memory_order_relaxed);
+                const int64_t half = std::max<int64_t>(1, n_layers_ / 2);
+                constexpr size_t kNoBest = std::numeric_limits<size_t>::max();
+                size_t best_idx = kNoBest;
+                int64_t best_dist = std::numeric_limits<int64_t>::max();
+                for (size_t i = 0; i < io_q_.size();) {
+                    const int32_t ql = io_q_[i].first;
+                    const bool qa = (io_q_[i].second & kIoAhead) != 0;
+                    // Drop stale lookahead predictions for layers decode has already reached/passed (wrap-around safe).
+                    if (qa && cur >= 0 && (int64_t) ql <= cur && (cur - (int64_t) ql) < half) {
+                        io_q_.erase(io_q_.begin() + (std::ptrdiff_t) i);
+                        io_pf_late_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    int64_t dist;
+                    if (!qa) {
+                        dist = -1;   // demand reads always outrank lookahead
+                    } else if (cur >= 0) {
+                        dist = (int64_t) ql > cur ? ((int64_t) ql - cur) : ((int64_t) ql + n_layers_ - cur);
+                    } else {
+                        dist = (int64_t) ql;
+                    }
+                    if (best_idx == kNoBest || dist < best_dist) {
+                        best_idx = i;
+                        best_dist = dist;
+                    }
+                    ++i;
+                }
+                if (best_idx == kNoBest) continue;
+                layer = io_q_[best_idx].first;
+                expert = io_q_[best_idx].second & ~kIoAhead;
+                ahead = (io_q_[best_idx].second & kIoAhead) != 0;
+                io_q_.erase(io_q_.begin() + (std::ptrdiff_t) best_idx);
             }
+        }
+        if (have_demand) {
+            {
+                DecodeScope ds;
+                (void) fill_stage(demand_fill.v, demand_fill.layer, demand_fill.e, demand_fill.dst);
+            }
+            const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - async_t0_).count();
+            int64_t cur_ns = async_end_ns_.load(std::memory_order_relaxed);
+            while (ns > cur_ns && !async_end_ns_.compare_exchange_weak(cur_ns, ns, std::memory_order_relaxed)) {}
+            {
+                std::lock_guard<std::mutex> lk(io_mu_);
+                if (io_demand_inflight_ > 0) --io_demand_inflight_;
+                if (io_demand_inflight_ == 0) io_demand_cv_.notify_all();
+            }
+            continue;
+        }
+        if (have_zc_pf) {
+            zc_prefault_expert_roles(layer, expert);
+            {
+                std::lock_guard<std::mutex> lk(io_mu_);
+                if (io_zc_pf_inflight_ > 0) --io_zc_pf_inflight_;
+                if (io_zc_pf_inflight_ == 0) io_zc_pf_cv_.notify_all();
+            }
+            continue;
         }
         io_pf_jobs_.fetch_add(1, std::memory_order_relaxed);
         const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -1452,6 +1685,10 @@ void FileExpertSource::io_worker() {
         }
         uint64_t total = 0;
         if (cached_bytes(layer, expert, total, false) >= total) {
+            static const auto w32_cfg = strata::core::w32_03::CpuMoeFastConfig::from_env();
+            if (w32_cfg.zero_pf && !role_ptr_.empty() && !unmapped_) {
+                zc_prefault_expert_roles(layer, expert);
+            }
             io_pf_skips_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -1487,6 +1724,9 @@ void FileExpertSource::io_worker() {
 // ahead is staged; a blob whose pages are all cached is the mapping itself (no copy); the rest is read with one
 // pread into a staging buffer, not faulted in by the kernels one small request at a time.
 const uint8_t* FileExpertSource::io_blob(int64_t layer, int64_t expert) {
+    if (const uint8_t* ring_p = lookup_cold_ring_ptr(layer, expert); ring_p != nullptr) {
+        return ring_p;
+    }
     const int64_t key = layer * n_expert_ + expert;
     if (io_fill_) {
         const uint8_t* b = mapped_blob(layer, expert);
@@ -1691,6 +1931,9 @@ void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
     io_stop();
+    stop_complement_async();
+    stop_pc_lock_rewarm();
+    log_pc_lock_summary("close");
     inputs_.clear();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
@@ -1698,7 +1941,12 @@ void FileExpertSource::close() {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
             if (complement_locked_ > 0)
                 strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+#if defined(__linux__)
+            if (complement_mmap_) (void) munmap(complement_arena_, (size_t) complement_mmap_bytes_);
+            else std::free(complement_arena_);
+#else
             std::free(complement_arena_);
+#endif
         }
     }
     if (xstage_ != nullptr) {
@@ -1713,6 +1961,8 @@ void FileExpertSource::close() {
     staged_.clear();
     exchange_storage_.clear();
     exchanges_ = 0;
+    exchange_round_active_.store(false, std::memory_order_release);
+    exchange_refusals_.store(0, std::memory_order_relaxed);
     file_reads_.store(0);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -1725,8 +1975,31 @@ void FileExpertSource::close() {
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
+    complement_readiness_.reset();
+    gpu_covered_bytes_ = 0;
+    gpu_covered_mask_.clear();
+    io_cur_layer_.store(-1, std::memory_order_relaxed);
+    complement_mmap_ = false;
+    complement_mmap_bytes_ = 0;
+    complement_thp_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    wait_prefill_handoff();
+    hot_plan_ = DecodeHotPlan{};
+    log_zeroswap_v2_summary("close");
+    zs_v2_hot_mask_.clear();
+    zs_v2_cold_order_.clear();
+    zs_v2_cold_cursor_ = 0;
+    zs_v2_recent_epoch_.reset();
+    zs_v2_decode_hits_.reset();
+    zs_v2_recent_n_ = 0;
+    zs_v2_active_layer_.store(-1, std::memory_order_relaxed);
+    zs_v2_in_prefill_.store(false, std::memory_order_relaxed);
+    pc_lock_trim_ack_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        pc_lock_plan_ = pc_lock::HotResidencyPlan{};
+    }
     if (!maps_.empty()) {
         for (Map& m : maps_) {
 #if defined(_WIN32)
@@ -1912,19 +2185,52 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         direct_fallbacks_.fetch_add(1, std::memory_order_relaxed);
     }
 #if defined(__linux__)
-    if (io_pf_ || io_stats_) {   // count what the page cache holds; with io prefetch, read what it does not with pread
+    static const auto w51_dec_cfg = ram_tuner::W51DecodePrefetchConfig::from_env();
+    // W51: Route uncached !is_hot decode misses through O_DIRECT AIO (pdirect_) so they never
+    // pollute Linux page cache or evict decode-hot experts.
+    if (direct_.empty() && !pdirect_.empty() && in_decode()) {
+        const bool is_hot = decode_hot_plan_ready() && hot_plan_.is_hot(layer, expert);
+        if (!is_hot && w51_dec_cfg.odirect_uncached_cold) {
+            uint64_t total_b = 0;
+            const uint64_t res_b = cached_bytes(layer, expert, total_b, false);
+            if (ram_tuner::w51_should_use_decode_odirect(!pdirect_.empty(), true, is_hot, res_b < total_b, w51_dec_cfg)) {
+                const Fill f{0, layer, expert, dst};
+                if (read_direct(&f, 1)) {
+                    verify_blob(layer, expert, dst);
+                    note_expert_active_v2(layer, expert);
+                    const uint64_t b = layer_blob_bytes_[(size_t) layer];
+                    if (zs_v2_read_bytes_.fetch_add(b, std::memory_order_relaxed) + b >= zs_v2_guard_.config().read_stride_bytes)
+                        (void) enforce_zeroswap_guard_v2(false, "decode-odirect");
+                    return true;
+                }
+                direct_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    // W27-02 / W51 (STRATA_COPY_FILES_PREAD=1, default ON): use pread_full() whenever sp[i].fd >= 0
+    // instead of std::memcpy() on mmap. Eliminates ~294 minflt/expert and TOCTOU/gate-closed majflt
+    // across ram_worker (RAM_ADAPT2), copy_blob (VRAM adapt), replace_resident, and staged_blob.
+    static const bool copy_files_pread = w51_dec_cfg.copy_files_pread;
+    if (copy_files_pread || io_pf_ || io_stats_) {   // count what the page cache holds; read via pread to avoid mmap faults
         Span sp[3];
         const int ns = spans(layer, expert, sp);
         for (int i = 0; i < ns; ++i) {
-            const uint64_t res = resident_in(sp[i].p, sp[i].n);
-            io_cached_.fetch_add(res, std::memory_order_relaxed);
-            io_uncached_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
-            const bool dec = in_decode();
-            if (gate_on_ && dec) {
-                gate_c_.fetch_add(res, std::memory_order_relaxed);
-                gate_u_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
+            uint64_t res = 0;
+            const bool track_res = io_pf_ || io_stats_;
+            if (track_res) {
+                res = resident_in(sp[i].p, sp[i].n);
+                io_cached_.fetch_add(res, std::memory_order_relaxed);
+                io_uncached_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
+                const bool dec = in_decode();
+                if (gate_on_ && dec) {
+                    gate_c_.fetch_add(res, std::memory_order_relaxed);
+                    gate_u_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
+                }
             }
-            if (io_pf_ && res < sp[i].n && sp[i].fd >= 0 && !(dec && !gate_open())) {
+            const bool dec = in_decode();
+            const bool use_pread = (sp[i].fd >= 0) &&
+                (copy_files_pread || (io_pf_ && res < sp[i].n && !(dec && !gate_open())));
+            if (use_pread) {
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = pread_full(sp[i].fd, dst + sp[i].at, sp[i].n, sp[i].off);
                 io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -1937,7 +2243,13 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             }
             std::memcpy(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
         }
-        if (ns > 0) return true;
+        if (ns > 0) {
+            note_expert_active_v2(layer, expert);
+            const uint64_t b = layer_blob_bytes_[(size_t) layer];
+            if (zs_v2_read_bytes_.fetch_add(b, std::memory_order_relaxed) + b >= zs_v2_guard_.config().read_stride_bytes)
+                (void) enforce_zeroswap_guard_v2(false, "file-read");
+            return true;
+        }
     }
 #endif
     if (!role_ptr_.empty()) {
@@ -1949,11 +2261,27 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
             at += per;
         }
+#if defined(__linux__)
+        note_expert_active_v2(layer, expert);
+        {
+            const uint64_t b = layer_blob_bytes_[(size_t) layer];
+            if (zs_v2_read_bytes_.fetch_add(b, std::memory_order_relaxed) + b >= zs_v2_guard_.config().read_stride_bytes)
+                (void) enforce_zeroswap_guard_v2(false, "mmap-read");
+        }
+#endif
         return true;
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
     std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
+#if defined(__linux__)
+    note_expert_active_v2(layer, expert);
+    {
+        const uint64_t bb = layer_blob_bytes_[(size_t) layer];
+        if (zs_v2_read_bytes_.fetch_add(bb, std::memory_order_relaxed) + bb >= zs_v2_guard_.config().read_stride_bytes)
+            (void) enforce_zeroswap_guard_v2(false, "mmap-blob");
+    }
+#endif
     return true;
 }
 
@@ -2189,14 +2517,39 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         }
         return true;
     }
+    static const long long stage_cap_env = [] {
+        const char* env = std::getenv("STRATA_STAGE_BUF_CAP");
+        return (env && env[0]) ? std::atoll(env) : -1;
+    }();
+    static const auto heap_cfg = strata::core::heap_compact::HeapCompactConfig::from_env();
+    const long long post_cap = heap_cfg.enabled ? (long long) std::max<size_t>(heap_cfg.stage_buf_post_cap, 8u) : 192ll;
+    const size_t kStageBufCap = (size_t) std::clamp<long long>(
+        stage_cap_env >= 0 ? stage_cap_env : (complement_ready_ ? post_cap : 512ll), 8, 4096);
     v = stage_buf_.size();
     uint64_t oldest = std::numeric_limits<uint64_t>::max();
     for (size_t i = 0; i < stage_buf_.size(); ++i)
-        if (!stage_busy_[i] && (stage_epoch_[i] + kStageAge <= epoch_ || stage_used_[i] + kStageSeq <= seq) &&
+        if (!stage_busy_[i] &&
+            (stage_epoch_[i] + kStageAge <= epoch_ || (stage_epoch_[i] < epoch_ && stage_used_[i] + kStageSeq <= seq)) &&
             stage_used_[i] < oldest) {
             oldest = stage_used_[i];
             v = i;
         }
+    if (v == stage_buf_.size() && stage_buf_.size() >= kStageBufCap) {
+        if (ahead) return false;   // prefetch never grows past cap or evicts live buffers
+        for (size_t i = 0; i < stage_buf_.size(); ++i)
+            if (!stage_busy_[i] && stage_epoch_[i] < epoch_ && stage_used_[i] < oldest) {
+                oldest = stage_used_[i];
+                v = i;
+            }
+        // W23-06: When epoch_ has not advanced yet (e.g. startup xcache profile fill at epoch_ == 0),
+        // stage_epoch_[i] < epoch_ is false for all slots, which previously leaked 2,964 x 1.29 MiB = 3.82 GiB
+        // of anonymous stage buffers. Strictly enforce kStageBufCap by recycling the oldest non-busy buffer.
+        static const auto w23_cfg = strata::core::startup_load_opt::StartupLoadOptConfig::from_env();
+        if (v == stage_buf_.size() && w23_cfg.stage_epoch0_cap_fix) {
+            v = strata::core::startup_load_opt::select_epoch0_evict_victim(
+                stage_busy_, stage_used_, seq, kStageSeq);
+        }
+    }
     if (v == stage_buf_.size()) {
         if (stage_blob_ == 0) return false;   // no buffer size is known: a zero-byte buffer would be a blob-sized overrun
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
@@ -2205,12 +2558,12 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         // STRATA_STAGE_PIN: 0 keeps them pageable (as before 0.1.41), 1 always tries to pin, unset (the default) pins while
         // the host has kStagePinFloor of RAM to spare beside this buffer (the pool grows to ~257 buffers, 0.4-0.6 GiB):
         // a low-RAM box keeps pageable ones instead of paying for the pinning (recommend, never force).
-        static const int pin_mode = [] { const char* v = std::getenv("STRATA_STAGE_PIN"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
-        bool want_pin = pin_mode != 0;
-        if (pin_mode < 0) {
-            uint64_t avail = 0;
-            want_pin = STAGE_PIN_DEFAULT && available_memory_bytes(avail) && avail >= (uint64_t) stage_blob_ + kStagePinFloor;
-        }
+        static const char* stage_pin_env = std::getenv("STRATA_STAGE_PIN");
+        static const auto shmem_cfg = strata::core::shmem_compact::ShmemCompactConfig::from_env();
+        uint64_t avail = 0;
+        const bool default_pin_ok =
+            STAGE_PIN_DEFAULT && available_memory_bytes(avail) && avail >= (uint64_t) stage_blob_ + kStagePinFloor;
+        const bool want_pin = strata::core::shmem_compact::stage_buf_pin_allowed(default_pin_ok, stage_pin_env, shmem_cfg);
         void* p = nullptr;
         cudaError_t pin_err = cudaSuccess;
         if (want_pin) pin_err = cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
@@ -2340,16 +2693,30 @@ uint64_t gate_cache_room() {
 }
 }
 
+uint64_t FileExpertSource::file_tier_bytes() const {
+    const uint64_t total = expert_bytes();
+    const uint64_t covered = (complement_ready_ ? complement_bytes_ : 0) + gpu_covered_bytes_;
+    return total > covered ? total - covered : 0;
+}
+
 double FileExpertSource::cache_room_ratio() const {
-    const uint64_t total = expert_bytes(), room = gate_cache_room();
-    return total == 0 || room == 0 ? 0.0 : (double) room / (double) total;
+    const uint64_t need = file_tier_bytes();
+    if (need == 0) return 1.0;
+    const uint64_t room = gate_cache_room();
+    return room == 0 ? 0.0 : (double) room / (double) need;
 }
 
 void FileExpertSource::gate_capacity() {
     if (!gate_on_ || (gate_win_++ % 16) != 0) return;
-    const uint64_t total = expert_bytes(), room = gate_cache_room();
-    if (total == 0 || room == 0) return;   // unknown: the state stays
-    gate_ratio_ = (double) room / (double) total;
+    const uint64_t need = file_tier_bytes();
+    if (need == 0) {
+        gate_ratio_ = 1.0;
+        if (!gate_open_.load(std::memory_order_relaxed)) { gate_open_.store(true, std::memory_order_relaxed); ++gate_flips_; }
+        return;
+    }
+    const uint64_t room = gate_cache_room();
+    if (room == 0) return;   // unknown: the state stays
+    gate_ratio_ = (double) room / (double) need;
     // and the read-ahead must pay: the share of its bytes a layer then used, over these 16 windows (64 MB at least read
     // ahead to judge).  Below STRATA_IO_PF_GATE_USEFUL (0.10) it closes (a RAM tier holds what it would read: an 18 GiB
     // RAM tier, 0% used, -9..-15% decode); closed for that reason, it opens again for a probe every 256 windows.
@@ -2359,13 +2726,17 @@ void FileExpertSource::gate_capacity() {
     gate_prev_used_ = used;
     if (dpf >= (64ull << 20)) gate_useful_ = (double) dused / (double) dpf;
     const bool open = gate_open_.load(std::memory_order_relaxed);
+    // Wave 7 Agent 02: Two-tier Zero-Swap v2 gate integration (only closes on true emergency/low-high band,
+    // never triggers Wave 5's 1536 MiB trim storm during normal 600-1,450 MiB operation).
+    const bool zs_ok = zeroswap_v2_allow_prefetch();
+    (void) enforce_zeroswap_guard_v2(false, "gate");
     // A benefit-only closure must still get its periodic probe in the hysteresis band.
     // Only a real capacity closure needs the high watermark before reopening.
-    const bool room_ok = (open || gate_useless_) ? gate_ratio_ >= gate_lo_ : gate_ratio_ > gate_hi_;
+    const bool room_ok = zs_ok && ((open || gate_useless_) ? gate_ratio_ >= gate_lo_ : gate_ratio_ > gate_hi_);
     bool want = room_ok;
     // too little to read ahead (< 128 MB in 16 windows: the RAM and VRAM tiers hold what is predicted) costs the look-ahead's
     // second layer and the I/O threads for nothing (an 18 GiB RAM tier: 2.5 GB read ahead in a run, -9..-16% decode)
-    if (room_ok && open && gate_win_ > 16 && (dpf < (128ull << 20) || gate_useful_ < gate_min_useful_)) {
+    if (room_ok && open && gate_win_ > 16 && dpf >= (128ull << 20) && gate_useful_ < gate_min_useful_) {
         want = false;
         gate_useless_ = true;
         gate_useless_since_ = gate_win_;
@@ -2496,11 +2867,36 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
     }
 }
 
+namespace {
+struct ZcThreadState {
+    std::vector<int64_t> zc_keys;
+    int64_t zc_layer = -1;
+    uint64_t zc_bitset[16]{};
+};
+
+ZcThreadState& tl_zc_state(const FileExpertSource* self) {
+    struct Entry {
+        const FileExpertSource* owner = nullptr;
+        ZcThreadState state;
+    };
+    thread_local std::vector<Entry> entries;
+    for (auto& e : entries) {
+        if (e.owner == self) return e.state;
+    }
+    entries.push_back(Entry{self, ZcThreadState{}});
+    return entries.back().state;
+}
+} // namespace
+
 void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t n, std::vector<Fill>& todo, uint8_t* pending,
                                   bool zc) {
     // 149-cold mode 3: the GGUF in place, mapped and buffered: an expert the page cache holds whole is computed from
     // the mapping (its three tensors' rows), not assembled into a stage buffer first.  Decided here, before the lock.
-    zc_keys_.clear();
+    // W52: Per-thread ZcThreadState prevents concurrent ver/ver_pp data races on shared zc_keys_.
+    auto& zc_st = tl_zc_state(this);
+    zc_st.zc_keys.clear();
+    zc_st.zc_layer = -1;
+    std::memset(zc_st.zc_bitset, 0, sizeof(zc_st.zc_bitset));
     std::vector<char> zc_ok;
     if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && strata::kernels::cpu::expert_layout().native &&
         strata::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0) {
@@ -2540,7 +2936,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (!override_.empty() && override_[index] != nullptr) continue;
             if (only_uncached && !cold[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) continue;
             if (!zc_ok.empty() && zc_ok[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) {
-                zc_keys_.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
+                zc_st.zc_keys.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
                 continue;
             }
             size_t v = 0;
@@ -2557,6 +2953,20 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
                 const auto it = stage_of_.find(layer * n_expert_ + e);
                 if (it != stage_of_.end() && stage_busy_[it->second]) pending[i] = 1;
             }
+        }
+    }
+    static const auto w32_cfg = strata::core::w32_03::CpuMoeFastConfig::from_env();
+    if (w32_cfg.zero_pf && !zc_st.zc_keys.empty() && !role_ptr_.empty() && !unmapped_) {
+        thread_local std::vector<int64_t> tl_claim_zc_pf;
+        tl_claim_zc_pf.clear();
+        for (int64_t key : zc_st.zc_keys) {
+            const int64_t ze = key - layer * n_expert_;
+            if (ze >= 0 && ze < n_expert_ && !zc_is_prefaulted_current(layer, ze)) {
+                tl_claim_zc_pf.push_back(ze);
+            }
+        }
+        if (!tl_claim_zc_pf.empty()) {
+            zc_prefault_batch(layer, tl_claim_zc_pf.data(), tl_claim_zc_pf.size());
         }
     }
 }
@@ -2577,7 +2987,168 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
         const char* v = std::getenv("STRATA_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
     }();
-    const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
+    const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 3 : 0);
+    // Wave 15 Agent 07 + W27-02: In cold_mode>=3, serve prefetched/batched cold misses directly from the
+    // bounded <= 64 MiB ring buffer (io_uring / preadv fallback) and directly promote recurring
+    // hot misses into DDR5 complement via LRU-2 eviction without a 2nd NVMe read.
+    // W27-02:
+    //   - STRATA_COLD_ZC_SAFE_ONLY=1 (default ON): route file-tier hits through cold_pipe_ (pread/ring)
+    //     instead of raw mmap zc_keys_, eliminating ~1,200 minflt/win and TOCTOU majflt.
+    //   - STRATA_COLD_PIPE_ASYNC_OVERLAP=1 (default ON): when a layer has both DDR5-ready CPU experts
+    //     and cold file-tier misses, overlap cold io_uring/preadv reads with DDR5 CPU compute.
+    if (mode >= 3 && cold_pipe_ && cold_pipe_->ready() && direct_.empty()) {
+        static const auto w28_cfg = strata::core::w28_03::DecodeCpuSyncOptConfig::from_env();
+        if (!w28_cfg.prefetch_scratch || cold_pipe_async_active_) {
+            cold_pipe_->join_async_demand();
+            cold_pipe_async_active_ = false;
+        }
+        if (!w28_cfg.prefetch_scratch || !cold_layer_handles_.empty()) {
+            cold_pipe_->release_handles(cold_layer_handles_);
+        }
+        cold_layer_ptrs_.clear();
+        auto& zc_st = tl_zc_state(this);
+        zc_st.zc_keys.clear();
+        zc_st.zc_layer = -1;
+        std::memset(zc_st.zc_bitset, 0, sizeof(zc_st.zc_bitset));
+        static const auto w29_cfg = strata::core::w29_02::DecodeSyncCpuOptConfig::from_env();
+        static const bool cold_zc_safe_only = [] {
+            const char* v = std::getenv("STRATA_COLD_ZC_SAFE_ONLY");
+            if (v != nullptr && v[0] != '\0') return v[0] != '0';
+            const char* f = std::getenv("STRATA_W28_01_FIX");
+            return f != nullptr && f[0] == '0';
+        }();
+        thread_local std::vector<int64_t> tl_cold_ids;
+        thread_local std::vector<size_t> tl_cold_orig_idx;
+        std::vector<int64_t> heap_cold_ids;
+        std::vector<size_t> heap_cold_orig_idx;
+        std::vector<int64_t>& cold_ids = w28_cfg.prefetch_scratch ? tl_cold_ids : heap_cold_ids;
+        std::vector<size_t>& cold_orig_idx = w28_cfg.prefetch_scratch ? tl_cold_orig_idx : heap_cold_orig_idx;
+        cold_ids.clear();
+        cold_orig_idx.clear();
+        static const auto w32_cfg = strata::core::w32_03::CpuMoeFastConfig::from_env();
+        thread_local std::vector<int64_t> tl_zc_pf_todo;
+        tl_zc_pf_todo.clear();
+        if (cold_ids.capacity() < (size_t) n) cold_ids.reserve((size_t) n);
+        if (cold_orig_idx.capacity() < (size_t) n) cold_orig_idx.reserve((size_t) n);
+        static const bool w87_cold_ring_all = [] {
+            const char* v = std::getenv("STRATA_W87_COLD_RING_ALL");
+            return v != nullptr && v[0] != 0 && v[0] != 48;
+        }();
+        int64_t ready_cpu_count = 0;
+        const bool guard_tripped = cold_pipe_->guard().circuit_tripped();
+        const bool use_cold_ring_all = w87_cold_ring_all && !guard_tripped;
+        const bool zc_allowed = !use_cold_ring_all && strata::core::w28_03::allow_zc_with_cold_guard(
+            cold_zc_safe_only, guard_tripped, w28_cfg.zc_mem_avail_guard);
+        const bool can_zc = zc_allowed && !role_ptr_.empty() && !unmapped_ &&
+                            strata::kernels::cpu::expert_layout().native &&
+                            strata::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t e = experts[i];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            if (complement_ready_ && resident_blob(idx) != nullptr) {
+                (void) cold_pipe_->promoter().record_access(layer, e, /*is_cold_miss=*/false);
+                ++ready_cpu_count;
+                continue;
+            }
+            if (!override_.empty() && override_[idx] != nullptr) {
+                ++ready_cpu_count;
+                continue;
+            }
+            // Wave 87: if BoundedColdRing already holds (layer, e) in anonymous RAM, skip mincore/zc_roles
+            // and serve directly via cold_pipe_ with 0 page faults and 0 NVMe I/O.
+            if (cold_pipe_->ring().contains_ready(layer, e)) {
+                cold_ids.push_back(e);
+                cold_orig_idx.push_back((size_t) i);
+                continue;
+            }
+            if (can_zc) {
+                uint64_t total = 0;
+                const uint64_t c = cached_bytes(layer, e, total, true);
+                if (total > 0 && c >= total) {
+                    zc_st.zc_keys.push_back(layer * n_expert_ + e);
+                    if (w29_cfg.zc_fast_lookup && n_expert_ <= 1024) {
+                        zc_st.zc_layer = layer;
+                        zc_st.zc_bitset[(size_t) e >> 6] |= (1ULL << ((size_t) e & 63));
+                    }
+                    if (w32_cfg.zero_pf) {
+                        if (!zc_is_prefaulted_current(layer, e)) {
+                            tl_zc_pf_todo.push_back(e);
+                        }
+                    } else if (w29_cfg.zc_prefault) {
+                        static const auto w30_cfg = strata::core::w30_03::DecodeOptConfig::from_env();
+                        static const auto w31_cfg = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
+                        bool skip_pf = w30_cfg.skip_host_zc_prefault;
+                        if (skip_pf && w31_cfg.cond_zc_prefault) {
+                            std::unique_lock<std::mutex> lk(pc_lock_mu_, std::try_to_lock);
+                            if (lk.owns_lock() &&
+                                pc_lock_tel_.cold_bytes_evicted >= w31_cfg.cond_zc_prefault_evict_threshold_bytes) {
+                                skip_pf = false;
+                            }
+                        }
+                        if (!skip_pf) {
+                            for (int r = 0; r < 3; ++r) {
+                                const size_t ri = (size_t) (3 * layer + r);
+                                const uint8_t* rp = role_ptr_[ri] + (size_t) ((uint64_t) e * role_bytes_[ri]);
+                                strata::core::w29_02::prefault_readonly_pages(rp, role_bytes_[ri]);
+                            }
+                        }
+                    }
+                    ++ready_cpu_count;
+                    continue;
+                }
+            }
+            if (io_pf_ && io_ahead_) {
+                std::lock_guard<std::mutex> lk(stage_mu_);
+                if (stage_of_.find(layer * n_expert_ + e) != stage_of_.end()) {
+                    ++ready_cpu_count;
+                    continue;
+                }
+            }
+            cold_ids.push_back(e);
+            cold_orig_idx.push_back((size_t) i);
+        }
+        if (w32_cfg.zero_pf && !tl_zc_pf_todo.empty()) {
+            zc_prefault_batch(layer, tl_zc_pf_todo.data(), tl_zc_pf_todo.size());
+        }
+        if (!cold_ids.empty()) {
+            cold_prefetch::Lru2HotMissPromoter::InstallFn install_cb = nullptr;
+            const bool round_busy = adapt_exchange_safe_enabled() && exchange_round_active_.load(std::memory_order_acquire);
+            if (complement_ready_ && complement_host_ != nullptr && !exchange_storage_.active() && staged_.empty() &&
+                !round_busy) {
+                install_cb = [this](int64_t l, int64_t in_e, int64_t out_e, const uint8_t* ready_blob, uint64_t) -> bool {
+                    return this->install_resident(l, in_e, out_e, ready_blob);
+                };
+            }
+            if (mode != 4 && ready_cpu_count > 0 && cold_pipe_->config().async_demand_overlap) {
+                cold_layer_handles_.reserve(cold_ids.size());
+                cold_layer_ptrs_.reserve(cold_ids.size());
+                const int64_t npend_async = cold_pipe_->begin_layer_misses_async(
+                    layer, cold_ids.data(), cold_orig_idx.data(), cold_ids.size(), pending,
+                    cold_layer_handles_, cold_layer_ptrs_, install_cb);
+                if (npend_async >= 0) {
+                    cold_pipe_async_active_ = (npend_async > 0);
+                    return npend_async;
+                }
+                cold_pipe_->release_handles(cold_layer_handles_);
+                cold_layer_ptrs_.clear();
+                for (int64_t i = 0; i < n; ++i) pending[i] = 0;
+            }
+            if (cold_pipe_->acquire_layer_misses(layer, cold_ids.data(), cold_ids.size(), cold_layer_handles_, install_cb)) {
+                cold_layer_ptrs_.reserve(cold_ids.size());
+                for (size_t i = 0; i < cold_ids.size(); ++i) {
+                    if (cold_layer_handles_[i].valid()) {
+                        cold_layer_ptrs_.emplace_back(layer * n_expert_ + cold_ids[i], cold_layer_handles_[i].ptr);
+                    }
+                }
+                return 0;  // All cold misses landed from lookahead ring or single io_uring batch: zero wait_landed stall!
+            }
+            cold_pipe_->release_handles(cold_layer_handles_);
+            cold_layer_ptrs_.clear();
+        } else {
+            return 0;
+        }
+    }
     claim_todo(layer, experts, n, async_todo_, pending, mode >= 3);
     if (mode == 4) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
         const auto t0 = std::chrono::steady_clock::now();
@@ -2598,6 +3169,15 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     async_next_.store(0, std::memory_order_relaxed);
     async_end_ns_.store(0, std::memory_order_relaxed);
     const bool direct = !direct_.empty();
+    if (!direct && io_pf_ && !io_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            for (const Fill& f : async_todo_) io_demand_.push_back(f);
+            io_demand_inflight_ += async_todo_.size();
+        }
+        io_cv_.notify_all();
+        return np;
+    }
     const bool dec = tl_decode;
     auto work = [this, direct, dec] {
         tl_decode = dec;
@@ -2632,6 +3212,11 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
 }
 
 int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int64_t n, uint8_t* state) {
+    if (cold_pipe_async_active_ && cold_pipe_ && cold_pipe_->ready()) {
+        const int64_t got = cold_pipe_->wait_layer_misses_async(layer, state, cold_layer_handles_, cold_layer_ptrs_);
+        cold_pipe_async_active_ = false;
+        return got;
+    }
     std::unique_lock<std::mutex> lk(stage_mu_);
     int64_t got = 0;
     stage_cv_.wait(lk, [&] {
@@ -2649,8 +3234,15 @@ int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int
 }
 
 bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p) {
-    const int64_t key = layer * n_expert_ + expert;
-    if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
+    const auto& zc_st = tl_zc_state(this);
+    if (zc_st.zc_keys.empty()) return false;
+    static const auto w29_cfg = strata::core::w29_02::DecodeSyncCpuOptConfig::from_env();
+    if (w29_cfg.zc_fast_lookup && layer == zc_st.zc_layer && expert >= 0 && expert < 1024) {
+        if ((zc_st.zc_bitset[(size_t) expert >> 6] & (1ULL << ((size_t) expert & 63))) == 0) return false;
+    } else {
+        const int64_t key = layer * n_expert_ + expert;
+        if (std::find(zc_st.zc_keys.begin(), zc_st.zc_keys.end(), key) == zc_st.zc_keys.end()) return false;
+    }
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
         p[r] = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
@@ -2664,7 +3256,19 @@ bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p
 }
 
 void FileExpertSource::prefetch_end() {
-    if (async_th_.empty()) return;
+    if (cold_pipe_async_active_ && cold_pipe_) {
+        cold_pipe_->join_async_demand();
+        cold_pipe_async_active_ = false;
+    }
+    bool waited_demand = false;
+    if (io_pf_) {
+        std::unique_lock<std::mutex> lk(io_mu_);
+        if (io_demand_inflight_ > 0) {
+            waited_demand = true;
+            io_demand_cv_.wait(lk, [&] { return io_demand_inflight_ == 0 || io_quit_; });
+        }
+    }
+    if (async_th_.empty() && !waited_demand && async_todo_.empty()) return;
     for (std::thread& t : async_th_) t.join();
     async_th_.clear();
     async_fill_us_ = (double) async_end_ns_.load(std::memory_order_relaxed) / 1e3;
@@ -2673,6 +3277,12 @@ void FileExpertSource::prefetch_end() {
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     }
     async_todo_.clear();
+}
+
+void FileExpertSource::post_signal_maintenance() {
+    if (cold_pipe_ && cold_pipe_->ready()) {
+        (void) cold_pipe_->flush_deferred_promotions();
+    }
 }
 
 void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) {
@@ -2898,8 +3508,18 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
     // ones neither holds
     const uint64_t experts = expert_bytes();
     const uint64_t read = experts > complement_bytes_ ? experts - complement_bytes_ : 0;
+    const uint64_t decode_file = file_tier_bytes();
     std::string w;
-    const bool ub = file_tier_unbuffered(paths_, 0, read, w);
+    bool ub = file_tier_unbuffered(paths_, 0, read, w);
+#if defined(__linux__)
+    if (ub && io_pf_ && direct_.empty() && decode_file > 0) {
+        const uint64_t room = gate_cache_room();
+        if (room > (1ull << 30) && (room - (1ull << 30)) >= decode_file) {
+            ub = false;
+            w += "; decode file-tier fits in available RAM, keeping buffered io_prefetch";
+        }
+    }
+#endif
     char head[96];
     std::snprintf(head, sizeof head, "re-checked with the RAM copy built (%.2f GiB): ",
                   (double) complement_bytes_ / 1073741824.0);
@@ -2967,6 +3587,7 @@ bool FileExpertSource::drop_mapping(std::string& why) {
     if (t == nullptr || t[0] == '\0' || std::atoi(t) == 0 || role_ptr_.empty()) { why = "not Windows"; return false; }
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }
     if (unmapped_) { why = "already closed"; return true; }
+    stop_pc_lock_rewarm();
     for (Map& m : maps_) {
         if (m.closed) continue;
         if (m.base != nullptr && munmap((void*) m.base, (size_t) m.bytes) != 0) { why = "munmap failed"; return false; }
@@ -3015,6 +3636,1342 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
     (void) keep;
     return 0;
 #endif
+}
+
+void FileExpertSource::configure_decode_hot_plan(DecodeHotPlan plan) {
+    wait_prefill_handoff();
+    hot_plan_ = std::move(plan);
+#if defined(__linux__)
+    static const bool disable_odirect = [] {
+        const char* v = std::getenv("STRATA_W48_PREFILL_ODIRECT");
+        return v != nullptr && *v != '\0' && std::atoi(v) == 0;
+    }();
+    if (!disable_odirect && direct_.empty() && pdirect_.empty() && !hot_plan_.hot_mask.empty()) {
+        const ColdReadMode mode = parse_cold_read_mode(std::getenv("STRATA_PREFILL_COLD_MODE"));
+        const bool selective_on = parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
+        if (selective_on && mode != ColdReadMode::Off) {
+            std::string pw;
+            (void) open_prompt_direct(pw);
+        }
+    }
+#endif
+}
+
+void FileExpertSource::wait_prefill_handoff() const {
+    std::lock_guard<std::mutex> lk(handoff_mu_);
+    if (handoff_thread_.joinable()) handoff_thread_.join();
+}
+
+uint64_t FileExpertSource::drop_cold_expert_pages(int64_t layer, int64_t expert) const {
+#if defined(__linux__)
+    if (unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    if (hot_plan_.is_hot(layer, expert)) {
+        coop_hot_protected_skips_.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (complement_ready_ &&
+        (resident_blob(index) != nullptr || (!override_.empty() && index < override_.size() && override_[index] != nullptr)))
+        return 0;
+    static const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    uint64_t released = 0;
+    auto drop_range = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
+        if (p == nullptr || n == 0) return;
+        const ColdPageRange r = safe_cold_page_range((uint64_t) (uintptr_t) p, n, page);
+        if (r.empty()) return;
+        if (madvise((void*) (uintptr_t) r.start, (size_t) r.length, MADV_DONTNEED) != 0) return;
+        if (fd >= 0) {
+            const uint64_t file_off = off + (r.start - (uint64_t) (uintptr_t) p);
+            (void) posix_fadvise(fd, (off_t) file_off, (off_t) r.length, POSIX_FADV_DONTNEED);
+        }
+        released += r.length;
+    };
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {
+            const size_t i = (size_t) (3 * layer + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+            const uint64_t per = role_bytes_[i];
+            const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+            const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+            drop_range(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+        }
+    } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+        drop_range(b, layer_blob_bytes_[(size_t) layer], fd_, (uint64_t) (b - base_));
+    }
+    if (released > 0) coop_cold_dropped_bytes_.fetch_add(released, std::memory_order_relaxed);
+    return released;
+#else
+    (void) layer; (void) expert;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::drop_cold_layer_pages(int64_t layer) const {
+#if defined(__linux__)
+    if (unmapped_ || layer < 0 || layer >= n_layers_) return 0;
+    uint64_t released = 0;
+    for (int64_t e = 0; e < n_expert_; ++e) released += drop_cold_expert_pages(layer, e);
+    return released;
+#else
+    (void) layer;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::drop_cold_page_cache() const {
+#if defined(__linux__)
+    if (unmapped_) return 0;
+    uint64_t released = 0;
+    for (int64_t l = 0; l < n_layers_; ++l) released += drop_cold_layer_pages(l);
+    return released;
+#else
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::drop_mapped_page_cache() const {
+#if defined(__linux__)
+    if (unmapped_) return 0;
+    uint64_t released = 0;
+    if (!maps_.empty()) {
+        for (const Map& m : maps_) {
+            if (m.closed || m.base == nullptr || m.bytes == 0) continue;
+            (void) madvise((void*) m.base, (size_t) m.bytes, MADV_DONTNEED);
+            if (m.fd >= 0) (void) posix_fadvise(m.fd, 0, 0, POSIX_FADV_DONTNEED);
+            released += m.bytes;
+        }
+        return released;
+    }
+    if (base_ != nullptr && mapped_bytes_ > 0) {
+        (void) madvise((void*) base_, (size_t) mapped_bytes_, MADV_DONTNEED);
+        if (fd_ >= 0) (void) posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+        released += mapped_bytes_;
+    }
+    return released;
+#else
+    return 0;
+#endif
+}
+
+void FileExpertSource::set_zeroswap_hot_mask(std::vector<uint8_t> mask) {
+    std::lock_guard<std::mutex> lk(zs_v2_mu_);
+    zs_v2_hot_mask_ = std::move(mask);
+    if (n_layers_ > 0 && n_expert_ > 0) {
+        const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+        if (zs_v2_recent_n_ != total) {
+            zs_v2_recent_epoch_.reset(new std::atomic<uint64_t>[total]);
+            zs_v2_decode_hits_.reset(new std::atomic<uint32_t>[total]);
+            for (size_t i = 0; i < total; ++i) {
+                zs_v2_recent_epoch_[i].store(0, std::memory_order_relaxed);
+                zs_v2_decode_hits_[i].store(0, std::memory_order_relaxed);
+            }
+            zs_v2_recent_n_ = total;
+        }
+    }
+}
+
+void FileExpertSource::set_zeroswap_cold_order(std::vector<std::pair<int32_t, int32_t>> cold_order) {
+    std::lock_guard<std::mutex> lk(zs_v2_mu_);
+    zs_v2_cold_order_ = std::move(cold_order);
+    zs_v2_cold_order_configured_ = true;
+    zs_v2_cold_cursor_ = 0;
+}
+
+void FileExpertSource::set_zeroswap_prefill_active(bool active) const {
+    zs_v2_in_prefill_.store(active, std::memory_order_relaxed);
+}
+
+void FileExpertSource::note_expert_active_v2(int64_t layer, int64_t expert) const {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (idx >= zs_v2_recent_n_) return;
+    if (zs_v2_recent_epoch_) {
+        const uint64_t ep = io_epoch_.load(std::memory_order_relaxed) + 1;
+        zs_v2_recent_epoch_[idx].store(ep, std::memory_order_relaxed);
+    }
+    if (zs_v2_decode_hits_ && !zs_v2_in_prefill_.load(std::memory_order_relaxed)) {
+        zs_v2_decode_hits_[idx].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+uint64_t FileExpertSource::drop_cold_pages_v2(uint64_t* hot_protected_out, uint64_t max_bytes_cap,
+                                              bool allow_shielded_fallback) const {
+#if defined(__linux__)
+    if (unmapped_ || n_layers_ <= 0 || n_expert_ <= 0) return 0;
+    static const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    const uint64_t cfg_cap = std::min<uint64_t>(
+        zs_v2_guard_.config().max_trim_bytes_per_pass,
+        zeroswap_v2::kHardMaxTrimPerPassBytes);
+    const uint64_t cap = max_bytes_cap > 0 ? std::min<uint64_t>(max_bytes_cap, cfg_cap) : cfg_cap;
+    const int64_t active_layer = zs_v2_active_layer_.load(std::memory_order_relaxed);
+    const uint64_t cur_ep = io_epoch_.load(std::memory_order_relaxed) + 1;
+    const uint64_t recency = zs_v2_guard_.config().hot_recency_epochs;
+    uint64_t released = 0;
+    uint64_t protected_cnt = 0;
+
+    auto is_shielded = [&](int64_t l, int64_t e) -> bool {
+        if (l == active_layer) return true;
+        const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (complement_ready_ &&
+            (resident_blob(idx) != nullptr || (!override_.empty() && idx < override_.size() && override_[idx] != nullptr))) {
+            return true;
+        }
+        if (idx < zs_v2_hot_mask_.size() && zs_v2_hot_mask_[idx] != 0) return true;
+        if (is_pc_lock_hot(l, e)) return true;
+        if (zs_v2_decode_hits_ && idx < zs_v2_recent_n_ &&
+            zs_v2_decode_hits_[idx].load(std::memory_order_relaxed) > 0) {
+            return true;
+        }
+        if (zs_v2_recent_epoch_ && idx < zs_v2_recent_n_) {
+            const uint64_t last_ep = zs_v2_recent_epoch_[idx].load(std::memory_order_relaxed);
+            if (last_ep > 0 && cur_ep >= last_ep && (cur_ep - last_ep) <= recency) return true;
+        }
+        return false;
+    };
+
+    auto drop_inner_capped = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
+        if (p == nullptr || n == 0 || released >= cap) return;
+        const zeroswap_v2::InnerPageRange r =
+            zeroswap_v2::safe_inner_page_range((uint64_t) (uintptr_t) p, n, page);
+        if (r.empty()) return;
+        uint64_t evict_len = r.length;
+        uint64_t res_bytes = zeroswap_v2::query_mincore_resident_bytes(r.start, evict_len, page);
+        if (res_bytes == 0) return;  // Already cold/non-resident: skip syscalls & preserve trim budget.
+        const uint64_t rem = cap - released;
+        if (res_bytes > rem) {
+            evict_len = std::min<uint64_t>(evict_len, rem & ~(page - 1));
+            if (evict_len == 0) return;
+            res_bytes = zeroswap_v2::query_mincore_resident_bytes(r.start, evict_len, page);
+            if (res_bytes == 0) return;
+        }
+        if (madvise((void*) (uintptr_t) r.start, (size_t) evict_len, MADV_DONTNEED) != 0) return;
+        if (fd >= 0) {
+            const uint64_t foff = off + (r.start - (uint64_t) (uintptr_t) p);
+            (void) posix_fadvise(fd, (off_t) foff, (off_t) evict_len, POSIX_FADV_DONTNEED);
+        }
+        released += res_bytes;
+    };
+
+    static const auto w31_cfg_drop = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
+    auto invalidate_zc_pf_expert = [&](int64_t l, int64_t e) {
+        if (!w31_cfg_drop.w33_01_fix) return;
+        const size_t n_ep = zc_pf_epoch_n_.load(std::memory_order_acquire);
+        const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (idx < n_ep) {
+            zc_pf_epoch_[idx].store(0, std::memory_order_release);
+        }
+    };
+
+    auto try_evict_expert = [&](int64_t l, int64_t e) {
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return;
+        if (is_shielded(l, e)) {
+            ++protected_cnt;
+            return;
+        }
+        const uint64_t before = released;
+        if (!role_ptr_.empty()) {
+            for (int r = 0; r < 3 && released < cap; ++r) {
+                const size_t i = (size_t) (3 * l + r);
+                if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+                const uint64_t per = role_bytes_[i];
+                const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                const size_t f = (size_t) role_file_[i];
+                if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                drop_inner_capped(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+            }
+        } else if (const uint8_t* b = mapped_blob(l, e)) {
+            drop_inner_capped(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
+        }
+        if (released > before) {
+            invalidate_zc_pf_expert(l, e);
+        }
+    };
+
+    if (!zs_v2_cold_order_.empty()) {
+        // Strictly coldest-first (lowest-frequency, non-decode) incremental sweep with rotating cursor.
+        const size_t n_cold = zs_v2_cold_order_.size();
+        const size_t start = zs_v2_cold_cursor_ % n_cold;
+        size_t visited = 0;
+        for (; visited < n_cold && released < cap; ++visited) {
+            const auto& pr = zs_v2_cold_order_[(start + visited) % n_cold];
+            try_evict_expert(pr.first, pr.second);
+        }
+        zs_v2_cold_cursor_ = (start + visited) % n_cold;
+        // Count shielded hot-mask entries so telemetry accurately reflects protected Decode working set.
+        for (uint8_t h : zs_v2_hot_mask_) protected_cnt += (h != 0);
+    } else if (zs_v2_cold_order_configured_) {
+        if (!allow_shielded_fallback) {
+            // Wave 21 Agent 05: cold_pool was explicitly built with 0 evictable file-tier experts
+            // (all remaining experts are in VRAM/RAM/hot_shield). Return 0 immediately without scanning
+            // all n_layers * n_expert blobs or issuing mincore() syscalls.
+            for (uint8_t h : zs_v2_hot_mask_) protected_cnt += (h != 0);
+        } else {
+            // W32-01: Two-pass hot-preserving fallback when cold_pool==0:
+            // Pass 1 strictly protects `zs_v2_hot_mask_` (3.0 GiB Decode working set), RAM resident,
+            // decode-hit, recent, and active_layer experts so we only drop cold file-tier pages.
+            // Pass 2 runs ONLY if Pass 1 freed < cap/2 and still protects decode-hit/recent/RAM/active.
+            const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+            auto sweep_fallback = [&](bool respect_hot_mask) {
+                const size_t start = zs_v2_fallback_cursor_ % total;
+                size_t visited = 0;
+                for (; visited < total && released < cap; ++visited) {
+                    const size_t rev = (total - 1) - ((start + visited) % total);
+                    const int64_t l = (int64_t) (rev / (size_t) n_expert_);
+                    const int64_t e = (int64_t) (rev % (size_t) n_expert_);
+                    if (l == active_layer) {
+                        ++protected_cnt;
+                        continue;
+                    }
+                    if (respect_hot_mask && rev < zs_v2_hot_mask_.size() && zs_v2_hot_mask_[rev] != 0) {
+                        ++protected_cnt;
+                        continue;
+                    }
+                    if (complement_ready_ &&
+                        (resident_blob(rev) != nullptr || (!override_.empty() && rev < override_.size() && override_[rev] != nullptr))) {
+                        ++protected_cnt;
+                        continue;
+                    }
+                    if (zs_v2_decode_hits_ && rev < zs_v2_recent_n_ &&
+                        zs_v2_decode_hits_[rev].load(std::memory_order_relaxed) > 0) {
+                        ++protected_cnt;
+                        continue;
+                    }
+                    if (zs_v2_recent_epoch_ && rev < zs_v2_recent_n_) {
+                        const uint64_t last_ep = zs_v2_recent_epoch_[rev].load(std::memory_order_relaxed);
+                        if (last_ep > 0 && cur_ep >= last_ep && (cur_ep - last_ep) <= recency) {
+                            ++protected_cnt;
+                            continue;
+                        }
+                    }
+                    const uint64_t before = released;
+                    if (!role_ptr_.empty()) {
+                        for (int r = 0; r < 3 && released < cap; ++r) {
+                            const size_t i = (size_t) (3 * l + r);
+                            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+                            const uint64_t per = role_bytes_[i];
+                            const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                            const size_t f = (size_t) role_file_[i];
+                            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                            drop_inner_capped(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+                        }
+                    } else if (const uint8_t* b = mapped_blob(l, e)) {
+                        drop_inner_capped(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
+                    }
+                    if (released > before) {
+                        invalidate_zc_pf_expert(l, e);
+                    }
+                }
+                zs_v2_fallback_cursor_ = (start + visited) % total;
+            };
+            sweep_fallback(true);
+            if (released < cap / 2) {
+                sweep_fallback(false);
+            }
+        }
+    } else {
+        for (int64_t l = n_layers_ - 1; l >= 0 && released < cap; --l) {
+            if (l == active_layer) {
+                protected_cnt += (uint64_t) n_expert_;
+                continue;
+            }
+            for (int64_t e = n_expert_ - 1; e >= 0 && released < cap; --e) {
+                try_evict_expert(l, e);
+            }
+        }
+    }
+    // W33-01: Per-expert zc_pf_epoch_ invalidation above avoids globally invalidating all hot Decode
+    // experts (which would otherwise force MADV_POPULATE_READ storms on every window).
+    if (released > 0 && !w31_cfg_drop.w33_01_fix) {
+        zc_evict_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    if (hot_protected_out != nullptr) *hot_protected_out = protected_cnt;
+    return released;
+#else
+    (void) hot_protected_out;
+    (void) max_bytes_cap;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::read_mem_available_fast() {
+#if defined(__linux__)
+    const int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[2048];
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char* p = std::strstr(buf, "MemAvailable:");
+    if (p == nullptr) return 0;
+    p += 13;
+    while (*p == ' ' || *p == '\t') ++p;
+    uint64_t kb = 0;
+    while (*p >= '0' && *p <= '9') {
+        kb = kb * 10 + (uint64_t) (*p - '0');
+        ++p;
+    }
+    return kb << 10;
+#else
+    return 0;
+#endif
+}
+
+bool FileExpertSource::zeroswap_allow_prefetch() const {
+#if defined(__linux__)
+    static const bool guard_on = [] {
+        const char* v = std::getenv("STRATA_ZEROSWAP_GUARD");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!guard_on) return true;
+    static const uint64_t floor_b = strata::core::zeroswap_floor_bytes(std::getenv("STRATA_ZEROSWAP_FLOOR_MIB"));
+    static const uint64_t high_b = strata::core::zeroswap_high_bytes(floor_b, std::getenv("STRATA_ZEROSWAP_HIGH_MIB"));
+    const uint64_t last = zs_last_avail_.load(std::memory_order_relaxed);
+    if (last == 0) {
+        const uint64_t avail = read_mem_available_fast();
+        if (avail > 0) zs_last_avail_.store(avail, std::memory_order_relaxed);
+        return avail == 0 || avail >= high_b;
+    }
+    return last >= high_b;
+#else
+    return true;
+#endif
+}
+
+bool FileExpertSource::zeroswap_v2_allow_prefetch() const {
+#if defined(__linux__)
+    std::unique_lock<std::mutex> lk(zs_v2_mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return true;
+    if (!zs_v2_last_snap_.valid) {
+        zs_v2_last_snap_ = zeroswap_v2::read_proc_meminfo_fast();
+    }
+    static const ram_tuner::W48ZeroSwapEarlyConfig w48_early_cfg =
+        ram_tuner::W48ZeroSwapEarlyConfig::from_env();
+    if (w48_early_cfg.enabled && zs_v2_last_snap_.valid &&
+        zs_v2_last_snap_.mem_total_bytes > 0 &&
+        zs_v2_last_snap_.mem_total_bytes < ram_tuner::kConstrainedHostThresholdBytes &&
+        (zs_v2_last_snap_.mem_available_bytes == 0 ||
+         zs_v2_last_snap_.mem_available_bytes < w48_early_cfg.memavail_ceiling_bytes) &&
+        zs_v2_last_snap_.mem_free_bytes > 0 &&
+        zs_v2_last_snap_.mem_free_bytes < w48_early_cfg.memfree_trigger_bytes) {
+        return false;
+    }
+    return zs_v2_guard_.allow_prefetch(zs_v2_last_snap_);
+#else
+    return true;
+#endif
+}
+
+bool FileExpertSource::enforce_zeroswap_guard(bool force_check, const char* context) const {
+#if defined(__linux__)
+    static const bool guard_on = [] {
+        const char* v = std::getenv("STRATA_ZEROSWAP_GUARD");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!guard_on || unmapped_ || !direct_.empty()) return false;
+    static const uint64_t floor_b = coop_zeroswap_floor_bytes(std::getenv("STRATA_ZEROSWAP_FLOOR_MIB"));
+    static const uint64_t emergency_b = [] {
+        const char* v = std::getenv("STRATA_ZEROSWAP_EMERGENCY_MIB");
+        if (v != nullptr && v[0] != '\0') {
+            const long long mib = std::atoll(v);
+            if (mib >= 128) return std::min<uint64_t>(floor_b, (uint64_t) mib << 20);
+        }
+        return coop_zeroswap_emergency_bytes(floor_b);
+    }();
+    static const uint64_t cooldown_ns = [] {
+        const char* v = std::getenv("STRATA_ZEROSWAP_COOLDOWN_MS");
+        const long long ms = (v != nullptr && v[0] != '\0') ? std::atoll(v) : 2000LL;
+        return (uint64_t) std::clamp(ms, 100LL, 30000LL) * 1000000ull;
+    }();
+    const uint64_t now_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!force_check) {
+        uint64_t prev_ns = zs_last_check_ns_.load(std::memory_order_relaxed);
+        const uint64_t read_b = zs_read_since_check_.load(std::memory_order_relaxed);
+        if (prev_ns != 0 && now_ns >= prev_ns && (now_ns - prev_ns) < 32000000ull && read_b < (64ull << 20))
+            return false;
+        if (!zs_last_check_ns_.compare_exchange_strong(prev_ns, now_ns, std::memory_order_relaxed))
+            return false;
+    } else {
+        zs_last_check_ns_.store(now_ns, std::memory_order_relaxed);
+    }
+    zs_read_since_check_.store(0, std::memory_order_relaxed);
+    const uint64_t avail = read_mem_available_fast();
+    if (avail == 0) return false;
+    zs_last_avail_.store(avail, std::memory_order_relaxed);
+    const uint64_t avail_mib = avail >> 20;
+    uint64_t cur_min = zs_min_avail_mib_.load(std::memory_order_relaxed);
+    while (avail_mib < cur_min && !zs_min_avail_mib_.compare_exchange_weak(cur_min, avail_mib, std::memory_order_relaxed)) {}
+    if (avail >= floor_b) return false;
+    // w5_02 x w6_08 trim-storm guard: enforce post-trim cooldown (2s default, 5s when previous trim reclaimed <16 MiB).
+    // Only bypass normal cooldown when MemAvailable breaches emergency_b (and still keep a 500 ms floor if stalled).
+    if (!force_check) {
+        const uint64_t last_trim = zs_last_trim_ns_.load(std::memory_order_relaxed);
+        if (last_trim != 0 && now_ns >= last_trim) {
+            const uint64_t elapsed = now_ns - last_trim;
+            const bool stalled = zs_last_reclaim_bytes_.load(std::memory_order_relaxed) < (16ull << 20);
+            const uint64_t eff_cd = stalled ? std::max<uint64_t>(cooldown_ns, 5000000000ull) : cooldown_ns;
+            if (avail >= emergency_b && elapsed < eff_cd) return false;
+            if (avail < emergency_b && stalled && elapsed < 500000000ull) return false;
+        }
+    }
+    std::unique_lock<std::mutex> lk(zs_trim_mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+
+    // Stage 1: Evict ONLY cold (non-Decode-hot) pages first so Warm Decode stays 100% intact.
+    uint64_t released = decode_hot_plan_ready() ? drop_cold_page_cache() : drop_mapped_page_cache();
+    uint64_t after = read_mem_available_fast();
+
+    // Stage 2 (emergency failsafe): Only if MemAvailable is STILL below emergency_b, trim the lowest-priority
+    // tail of hot_tail gradually until above emergency_b (or floor_b) so pswpout = 0 is guaranteed without storming.
+    bool escalated = false;
+    if (decode_hot_plan_ready() && after > 0 && after < emergency_b && !hot_plan_.hot_tail.empty()) {
+        escalated = true;
+        static const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+        for (size_t ri = hot_plan_.hot_tail.size(); ri > 0; --ri) {
+            const auto& pr = hot_plan_.hot_tail[ri - 1];
+            const int64_t l = pr.first, e = pr.second;
+            if (!role_ptr_.empty()) {
+                for (int r = 0; r < 3; ++r) {
+                    const size_t i = (size_t) (3 * l + r);
+                    const uint64_t per = role_bytes_[i];
+                    const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                    const size_t f = (size_t) role_file_[i];
+                    if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                    const ColdPageRange cr = safe_cold_page_range((uint64_t) (uintptr_t) p, per, page);
+                    if (cr.empty()) continue;
+                    if (madvise((void*) (uintptr_t) cr.start, (size_t) cr.length, MADV_DONTNEED) == 0) {
+                        if (maps_[f].fd >= 0) {
+                            const uint64_t foff = (uint64_t) (p - maps_[f].base) + (cr.start - (uint64_t) (uintptr_t) p);
+                            (void) posix_fadvise(maps_[f].fd, (off_t) foff, (off_t) cr.length, POSIX_FADV_DONTNEED);
+                        }
+                        released += cr.length;
+                    }
+                }
+            } else if (const uint8_t* b = mapped_blob(l, e)) {
+                const ColdPageRange cr = safe_cold_page_range((uint64_t) (uintptr_t) b, layer_blob_bytes_[(size_t) l], page);
+                if (!cr.empty() && madvise((void*) (uintptr_t) cr.start, (size_t) cr.length, MADV_DONTNEED) == 0) {
+                    if (fd_ >= 0) {
+                        const uint64_t foff = (uint64_t) (b - base_) + (cr.start - (uint64_t) (uintptr_t) b);
+                        (void) posix_fadvise(fd_, (off_t) foff, (off_t) cr.length, POSIX_FADV_DONTNEED);
+                    }
+                    released += cr.length;
+                }
+            }
+            if ((ri & 31u) == 0) {
+                after = read_mem_available_fast();
+                if (after >= emergency_b) break;
+            }
+        }
+        after = read_mem_available_fast();
+    }
+    zs_last_trim_ns_.store(now_ns, std::memory_order_relaxed);
+    const uint64_t gained = (after > avail) ? (after - avail) : 0ull;
+    zs_last_reclaim_bytes_.store(std::max(released, gained), std::memory_order_relaxed);
+    if (after > 0) zs_last_avail_.store(after, std::memory_order_relaxed);
+    const uint64_t trims = zs_trim_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (trims == 1 || (trims % 16) == 0 || (force_check && context != nullptr)) {
+        std::fprintf(stderr,
+                     "FileExpertSource: zero-swap guard (%s, trim #%llu, %s): MemAvailable %llu MiB < %llu MiB -> "
+                     "trimmed %.2f GiB (after: %llu MiB)\n",
+                     context != nullptr ? context : "runtime", (unsigned long long) trims,
+                     escalated ? "stage2-tail" : (decode_hot_plan_ready() ? "cold-only" : "whole-file"),
+                     (unsigned long long) (avail >> 20), (unsigned long long) (floor_b >> 20),
+                     (double) released / 1073741824.0, (unsigned long long) (after >> 20));
+    }
+    return true;
+#else
+    (void) force_check; (void) context;
+    return false;
+#endif
+}
+
+bool FileExpertSource::enforce_zeroswap_guard_v2(bool force_check, const char* context) const {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || !zs_v2_guard_.config().enabled) return false;
+    const uint64_t now_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+    const uint64_t check_ns = zs_v2_guard_.config().check_interval_ms * 1000000ull;
+    if (!force_check) {
+        uint64_t prev_ns = zs_v2_last_check_ns_.load(std::memory_order_relaxed);
+        const uint64_t read_b = zs_v2_read_bytes_.load(std::memory_order_relaxed);
+        if (prev_ns != 0 && now_ns >= prev_ns && (now_ns - prev_ns) < check_ns &&
+            read_b < zs_v2_guard_.config().read_stride_bytes)
+            return false;
+        if (!zs_v2_last_check_ns_.compare_exchange_strong(prev_ns, now_ns, std::memory_order_relaxed))
+            return false;
+    } else {
+        zs_v2_last_check_ns_.store(now_ns, std::memory_order_relaxed);
+    }
+    zs_v2_read_bytes_.store(0, std::memory_order_relaxed);
+
+    zeroswap_v2::MeminfoSnapshot snap = zeroswap_v2::read_proc_meminfo_fast();
+    if (!snap.valid) return false;
+    snap.has_pswpout = zeroswap_v2::read_vmstat_pswpout(snap.pswpout_pages);
+
+    std::unique_lock<std::mutex> lk(zs_v2_mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    zs_v2_last_snap_ = snap;
+
+    const uint64_t now_ms = now_ns / 1000000ull;
+    static const ram_tuner::TunerConfig ram_cfg = ram_tuner::TunerConfig::from_env();
+    const bool constrained_strict = ram_cfg.enabled && snap.mem_total_bytes > 0 &&
+                                    snap.mem_total_bytes < ram_tuner::kConstrainedHostThresholdBytes;
+    static const ram_tuner::W48ZeroSwapEarlyConfig w48_early_cfg =
+        ram_tuner::W48ZeroSwapEarlyConfig::from_env();
+    static uint64_t w48_last_early_trim_ms = 0;
+    static uint64_t w48_last_early_released = 1;
+    static uint64_t w49_prev_pswpout_pages = 0;
+    static bool w49_has_prev_pswpout = false;
+    uint64_t w49_pswpout_delta = 0;
+    if (snap.has_pswpout) {
+        if (!w49_has_prev_pswpout) {
+            w49_prev_pswpout_pages = snap.pswpout_pages;
+            w49_has_prev_pswpout = true;
+        } else {
+            if (snap.pswpout_pages > w49_prev_pswpout_pages) {
+                w49_pswpout_delta = snap.pswpout_pages - w49_prev_pswpout_pages;
+            }
+            w49_prev_pswpout_pages = snap.pswpout_pages;
+        }
+    }
+    zeroswap_v2::GuardDecision dec = constrained_strict
+        ? zs_v2_guard_.evaluate_strict(snap, now_ms, ram_cfg.os_reserve_bytes, 250)
+        : zs_v2_guard_.evaluate(snap, now_ms);
+    bool w48_early_triggered = false;
+    if (constrained_strict && !dec.should_trim &&
+        ram_tuner::w48_should_trigger_early_memfree_low(
+            snap.mem_total_bytes, snap.mem_available_bytes, snap.mem_free_bytes,
+            now_ms, w48_last_early_trim_ms, w48_last_early_released, w48_early_cfg, w49_pswpout_delta)) {
+        dec.should_trim = true;
+        dec.trigger = zeroswap_v2::TrimTrigger::MemFreeLow;
+        dec.trim_budget_bytes = w48_early_cfg.trim_budget_bytes;
+        dec.active_cooldown_ms = w48_early_cfg.cooldown_ms;
+        w48_early_triggered = true;
+    }
+    if (!dec.should_trim) return false;
+    // W49: Suppress MemFreeLow cold-trim when MemAvail >= 3072 MiB && pswpout == 0
+    // so hot decode pages in Linux page cache are not evicted.
+    if (dec.trigger == zeroswap_v2::TrimTrigger::MemFreeLow &&
+        ram_tuner::w48_should_suppress_memfree_low(
+            snap.mem_available_bytes, snap.mem_free_bytes, w48_early_cfg, w49_pswpout_delta)) {
+        return false;
+    }
+
+    static const auto w31_cfg = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
+    const bool allow_fallback = w31_cfg.enabled &&
+        (dec.trigger == zeroswap_v2::TrimTrigger::PswpoutIncremented ||
+         dec.trigger == zeroswap_v2::TrimTrigger::MemAvailableEmergency ||
+         dec.trigger == zeroswap_v2::TrimTrigger::Both ||
+         dec.trigger == zeroswap_v2::TrimTrigger::MemFreeLow);
+    uint64_t hot_protected = 0;
+    const uint64_t released = drop_cold_pages_v2(&hot_protected, dec.trim_budget_bytes, allow_fallback);
+    zs_v2_guard_.record_cold_trim(released, hot_protected);
+    zeroswap_v2::MeminfoSnapshot after = zeroswap_v2::read_proc_meminfo_fast();
+    uint64_t shed_anon = 0;
+    if (constrained_strict && dec.trim_budget_bytes > 0) {
+        const bool after_low_free =
+            after.valid && after.mem_free_bytes > 0 && after.mem_free_bytes < w48_early_cfg.memfree_trigger_bytes;
+        const bool low_file_reclaim = released < (dec.trim_budget_bytes / 2);
+        static const bool w65_no_shed_high_avail = []() -> bool {
+            const char* e = std::getenv("STRATA_W65_NO_SHED_HIGH_AVAIL");
+            return e == nullptr || *e == '\0' || e[0] != '0';
+        }();
+        const bool avail_allows_shed = !w65_no_shed_high_avail || !after.valid ||
+            after.mem_available_bytes < w48_early_cfg.memavail_ceiling_bytes;
+        if (avail_allows_shed && (after_low_free || w49_pswpout_delta > 0 || low_file_reclaim)) {
+            shed_anon = const_cast<FileExpertSource*>(this)->shed_cold_complement_bytes(dec.trim_budget_bytes);
+            if (shed_anon > 0) {
+                const zeroswap_v2::MeminfoSnapshot after_shed = zeroswap_v2::read_proc_meminfo_fast();
+                if (after_shed.valid) after = after_shed;
+            }
+        }
+    }
+    if (w48_early_triggered) {
+        w48_last_early_trim_ms = now_ms;
+        w48_last_early_released = released + shed_anon;
+    }
+    if (after.valid) zs_v2_last_snap_ = after;
+    // No change to strict trimming. Only credit an observed soft prefill response
+    // that cleared the free-page floor. One atomic per source, never per expert.
+    const bool dedup_trim = strata::core::w36_decode::dedup_soft_trim_enabled();
+    if (dedup_trim && w31_cfg.enabled && w31_cfg.w33_01_fix) {
+        const bool credit = snap.has_pswpout && snap.pswpout_pages > 0 &&
+            zs_v2_in_prefill_.load(std::memory_order_relaxed) &&
+            dec.trigger == zeroswap_v2::TrimTrigger::PswpoutIncremented &&
+            dec.trim_budget_bytes == w31_cfg.pswpout_soft_trim_cap_bytes &&
+            dec.trim_budget_bytes >= (256ull << 20) &&
+            released >= dec.trim_budget_bytes - (1ull << 20) &&
+            after.valid && after.mem_available_bytes >= w31_cfg.pclock_evict_floor_bytes &&
+            after.mem_free_bytes >= w31_cfg.w33_pclock_memfree_target_bytes;
+        pc_lock_trim_ack_.store(credit ? snap.pswpout_pages : 0, std::memory_order_release);
+    }
+
+    const auto& tel = zs_v2_guard_.telemetry();
+    const uint64_t next_cd = (released == 0 && shed_anon == 0) ? zs_v2_guard_.current_cooldown_ms() : dec.active_cooldown_ms;
+    if (released > 0 || shed_anon > 0 || tel.zero_reclaim_skips == 1) {
+        std::fprintf(stderr,
+                     "FileExpertSource: zeroswap-v2 (%s, cold-trim #%llu, trigger=%s): MemAvail=%llu MiB "
+                     "MemFree=%llu MiB (emerg<%llu MiB, swap_gate<%llu MiB), SwapDrop=%llu KiB -> cold-trimmed %.1f MiB "
+                     "(shed_cold_pool=%.1f MiB) / cap %.0f MiB "
+                     "(hot_protected=%llu, after=%llu MiB [free=%llu MiB], next_cooldown=%llu ms, avoided_normal=%llu, "
+                     "avoided_cd=%llu, avoided_swap_noise=%llu, zero_reclaim=%llu)\n",
+                     context != nullptr ? context : "runtime", (unsigned long long) tel.trims_executed,
+                     zeroswap_v2::trim_trigger_name(dec.trigger),
+                     (unsigned long long) (snap.mem_available_bytes >> 20),
+                     (unsigned long long) (snap.mem_free_bytes >> 20),
+                     (unsigned long long) (zs_v2_guard_.config().emergency_mem_bytes >> 20),
+                     (unsigned long long) (zs_v2_guard_.config().swap_drop_mem_gate_bytes >> 20),
+                     (unsigned long long) (dec.swap_drop_bytes >> 10),
+                     (double) released / 1048576.0,
+                     (double) shed_anon / 1048576.0,
+                     (double) dec.trim_budget_bytes / 1048576.0,
+                     (unsigned long long) hot_protected,
+                     (unsigned long long) (after.valid ? (after.mem_available_bytes >> 20) : 0ull),
+                     (unsigned long long) (after.valid ? (after.mem_free_bytes >> 20) : 0ull),
+                     (unsigned long long) next_cd,
+                     (unsigned long long) tel.avoided_storm_normal_band,
+                     (unsigned long long) tel.avoided_storm_cooldown,
+                     (unsigned long long) tel.avoided_swap_noise,
+                     (unsigned long long) tel.zero_reclaim_skips);
+    }
+    return (released + shed_anon) > 0;
+#else
+    (void) force_check; (void) context;
+    return false;
+#endif
+}
+
+uint64_t FileExpertSource::warm_hot_tail(const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t max_bytes) {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || max_bytes == 0 || rank.empty() || n_layers_ <= 0 || n_expert_ <= 0) return 0;
+    static const uint64_t floor_b = strata::core::zeroswap_floor_bytes(std::getenv("STRATA_ZEROSWAP_FLOOR_MIB"));
+    const uint64_t avail0 = read_mem_available_fast();
+    const uint64_t room = avail0 > 0 ? avail0 : gate_cache_room();
+    const uint64_t budget = strata::core::zeroswap_warm_budget(room, floor_b, max_bytes);
+    if (budget == 0) return 0;
+    uint64_t warmed = 0;
+    uint64_t since_recheck = 0;
+    for (const auto& pr : rank) {
+        const int64_t l = pr.first, e = pr.second;
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (complement_ready_ && resident_blob(idx) != nullptr) continue;
+        if (idx < gpu_covered_mask_.size() && gpu_covered_mask_[idx]) continue;
+        const uint64_t b = layer_blob_bytes_[(size_t) l];
+        if (b == 0 || warmed + b > budget) break;
+        if (since_recheck >= (32ull << 20)) {
+            since_recheck = 0;
+            const uint64_t avail_now = read_mem_available_fast();
+            if (avail_now > 0) {
+                zs_last_avail_.store(avail_now, std::memory_order_relaxed);
+                if (avail_now <= floor_b) break;
+            }
+        }
+        if (!io_fds_.empty()) {
+            Span sp[3];
+            const int ns = spans(l, e, sp);
+            for (int si = 0; si < ns; ++si)
+                if (sp[si].fd >= 0)
+                    (void) posix_fadvise(sp[si].fd, (off_t) sp[si].off, (off_t) sp[si].n, POSIX_FADV_WILLNEED);
+        } else if (!role_ptr_.empty()) {
+            for (int r = 0; r < 3; ++r) {
+                const size_t i = (size_t) (3 * l + r);
+                const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * role_bytes_[i]);
+                const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
+                (void) madvise((void*) a, (size_t) ((uintptr_t) p + role_bytes_[i] - a), MADV_WILLNEED);
+            }
+        }
+        warmed += b;
+        since_recheck += b;
+    }
+    return warmed;
+#else
+    (void) rank; (void) max_bytes;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::advise_expert_willneed(int64_t layer, int64_t expert) const {
+#if defined(__linux__)
+    if (unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    static const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    uint64_t warmed = 0;
+    auto warm_range = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
+        if (p == nullptr || n == 0) return;
+        const uint64_t a = (uint64_t) (uintptr_t) p & ~(page - 1);
+        const uint64_t len = ((uint64_t) (uintptr_t) p + n - a + page - 1) & ~(page - 1);
+        if (fd >= 0) {
+            const uint64_t foff = off >= ((uint64_t) (uintptr_t) p - a) ? off - ((uint64_t) (uintptr_t) p - a) : 0;
+            (void) posix_fadvise(fd, (off_t) foff, (off_t) len, POSIX_FADV_WILLNEED);
+        }
+        (void) madvise((void*) (uintptr_t) a, (size_t) len, MADV_WILLNEED);
+        warmed += n;
+    };
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {
+            const size_t i = (size_t) (3 * layer + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+            const uint64_t per = role_bytes_[i];
+            const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+            const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+            warm_range(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+        }
+    } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+        warm_range(b, layer_blob_bytes_[(size_t) layer], fd_, (uint64_t) (b - base_));
+    }
+    return warmed;
+#else
+    (void) layer; (void) expert;
+    return 0;
+#endif
+}
+
+void FileExpertSource::configure_pc_lock_plan(pc_lock::HotResidencyPlan plan) {
+    stop_pc_lock_rewarm();
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    pc_lock_cfg_ = pc_lock::ResidencyConfig::from_env();
+    pc_lock_tel_.last_dynamic_budget_bytes = plan.budget_bytes;
+    pc_lock_plan_ = std::move(plan);
+}
+
+bool FileExpertSource::pc_lock_ready() const {
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    return pc_lock_cfg_.enabled && !pc_lock_plan_.hot_mask.empty();
+}
+
+bool FileExpertSource::is_pc_lock_hot(int64_t layer, int64_t expert) const {
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    return pc_lock_plan_.is_hot(layer, expert);
+}
+
+void FileExpertSource::stop_pc_lock_rewarm() const {
+    if (!pc_lock_active_.load(std::memory_order_acquire)) return;
+    pc_lock_cancel_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(pc_lock_thread_mu_);
+    if (pc_lock_thread_.joinable()) pc_lock_thread_.join();
+    pc_lock_active_.store(false, std::memory_order_release);
+}
+
+uint64_t FileExpertSource::pc_lock_advise_willneed(int64_t layer, int64_t expert) const {
+#if defined(__linux__)
+    if (unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    static const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
+    uint64_t warmed = 0;
+    auto warm_range = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
+        if (p == nullptr || n == 0) return;
+        warmed += pc_lock::advise_range_willneed_chunked(p, n, fd, off, page);
+    };
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {
+            const size_t i = (size_t) (3 * layer + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+            const uint64_t per = role_bytes_[i];
+            const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+            const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+            warm_range(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+        }
+    } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+        warm_range(b, layer_blob_bytes_[(size_t) layer], fd_, (uint64_t) (b - base_));
+    }
+    return warmed;
+#else
+    (void) layer; (void) expert;
+    return 0;
+#endif
+}
+
+void FileExpertSource::note_prefill_layer_done(int64_t layer) {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty()) return;
+    static const ColdReadMode mode = parse_cold_read_mode(std::getenv("STRATA_PREFILL_COLD_MODE"));
+    static const bool selective_on = parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
+    if (selective_on && decode_hot_plan_ready() && mode == ColdReadMode::SelectiveFadvise && pdirect_.empty()) {
+        (void) drop_cold_layer_pages(layer);
+    }
+    (void) enforce_zeroswap_guard_v2(false, "prefill-layer");
+#else
+    (void) layer;
+#endif
+}
+
+void FileExpertSource::prefill_handoff_warm(int64_t layer, int64_t total_layers) {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || !decode_hot_plan_ready()) return;
+    static const int64_t lead_layers = parse_handoff_lead_layers(std::getenv("STRATA_PREFILL_HANDOFF_LAYERS"));
+    const int phase = handoff_phase(layer, total_layers, lead_layers);
+    if (phase < 0) return;
+    const auto& targets = (phase == 0) ? hot_plan_.early_handoff : hot_plan_.late_handoff;
+    if (targets.empty()) return;
+
+    std::lock_guard<std::mutex> lk(handoff_mu_);
+    if (handoff_thread_.joinable()) handoff_thread_.join();
+    handoff_thread_ = std::thread([this, targets, phase, layer]() {
+        static const uint64_t floor_b = coop_zeroswap_floor_bytes(std::getenv("STRATA_ZEROSWAP_FLOOR_MIB"));
+        static const uint64_t high_b = coop_zeroswap_high_bytes(floor_b, std::getenv("STRATA_ZEROSWAP_HIGH_MIB"));
+        const uint64_t avail0 = read_mem_available_fast();
+        uint64_t requested = 0;
+        for (const auto& pr : targets) {
+            if (pr.first >= 0 && (size_t) pr.first < layer_blob_bytes_.size())
+                requested += layer_blob_bytes_[(size_t) pr.first];
+        }
+        const uint64_t budget = (avail0 == 0) ? requested : compute_handoff_warm_budget(avail0, high_b, requested);
+        if (budget == 0) return;
+        uint64_t issued_bytes = 0;
+        uint64_t issued_blobs = 0;
+        for (const auto& pr : targets) {
+            if (issued_bytes >= budget) break;
+            if ((issued_blobs & 15u) == 0 && issued_blobs > 0) {
+                const uint64_t cur = read_mem_available_fast();
+                if (cur > 0 && cur < high_b) break;
+            }
+            const uint64_t w = advise_expert_willneed(pr.first, pr.second);
+            if (w > 0) {
+                issued_bytes += w;
+                ++issued_blobs;
+            }
+        }
+        if (issued_blobs > 0) {
+            coop_handoff_warmed_blobs_.fetch_add(issued_blobs, std::memory_order_relaxed);
+            coop_handoff_warmed_bytes_.fetch_add(issued_bytes, std::memory_order_relaxed);
+            std::fprintf(stderr,
+                         "FileExpertSource: prefill->decode handoff phase %d (layer %lld): pre-warmed %llu hot experts (%.1f MiB, budget %.1f MiB)\n",
+                         phase, (long long) layer, (unsigned long long) issued_blobs,
+                         (double) issued_bytes / 1048576.0, (double) budget / 1048576.0);
+        }
+    });
+#else
+    (void) layer; (void) total_layers;
+#endif
+}
+
+zeroswap_v2::ZeroSwapV2Telemetry FileExpertSource::zeroswap_v2_telemetry() const {
+    std::lock_guard<std::mutex> lk(zs_v2_mu_);
+    return zs_v2_guard_.telemetry();
+}
+
+void FileExpertSource::log_zeroswap_v2_summary(const char* reason) const {
+#if defined(__linux__)
+    std::lock_guard<std::mutex> lk(zs_v2_mu_);
+    const auto& t = zs_v2_guard_.telemetry();
+    if (t.checks_total == 0) return;
+    std::fprintf(stderr,
+                 "FileExpertSource: zeroswap-v2 summary (%s): checks=%llu cold_trims=%llu full_file_trims=%llu "
+                 "(mem_emerg=%llu swap_drop=%llu swap_sust=%llu zero_reclaim=%llu) trimmed=%.1f MiB max_pass=%.1f MiB "
+                 "avoided_storm[normal=%llu cooldown=%llu swap_noise=%llu] "
+                 "min_mem_avail=%llu MiB max_swap_used=%llu MiB max_backoff=%llu ms\n",
+                 reason != nullptr ? reason : "summary",
+                 (unsigned long long) t.checks_total, (unsigned long long) t.trims_executed,
+                 (unsigned long long) t.full_file_trims,
+                 (unsigned long long) t.trims_by_mem_emergency, (unsigned long long) t.trims_by_swap_drop,
+                 (unsigned long long) t.trims_by_swap_sustained,
+                 (unsigned long long) t.zero_reclaim_skips,
+                 (double) t.bytes_trimmed / 1048576.0,
+                 (double) t.max_single_pass_trimmed_bytes / 1048576.0,
+                 (unsigned long long) t.avoided_storm_normal_band, (unsigned long long) t.avoided_storm_cooldown,
+                 (unsigned long long) t.avoided_swap_noise,
+                 (unsigned long long) (t.min_mem_avail_mib == ~uint64_t{0} ? 0ull : t.min_mem_avail_mib),
+                 (unsigned long long) t.max_swap_used_mib,
+                 (unsigned long long) t.max_backoff_ms_reached);
+#else
+    (void) reason;
+#endif
+}
+
+pc_lock::MincoreResidency FileExpertSource::pc_lock_expert_residency(int64_t layer, int64_t expert) const {
+    pc_lock::MincoreResidency total;
+#if defined(__linux__)
+    if (unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return total;
+    static const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
+    auto accum = [&](const uint8_t* p, uint64_t n) {
+        if (p == nullptr || n == 0) return;
+        const auto r = pc_lock::query_mincore_residency(p, n, page);
+        total.resident_pages += r.resident_pages;
+        total.total_pages += r.total_pages;
+        total.resident_bytes += r.resident_bytes;
+        total.total_bytes += r.total_bytes;
+    };
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {
+            const size_t i = (size_t) (3 * layer + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+            const uint64_t per = role_bytes_[i];
+            const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+            const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+            accum(p, per);
+        }
+    } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+        accum(b, layer_blob_bytes_[(size_t) layer]);
+    }
+#else
+    (void) layer; (void) expert;
+#endif
+    return total;
+}
+
+pc_lock::MincoreResidency FileExpertSource::measure_hot_pagecache_residency() const {
+    pc_lock::MincoreResidency total;
+#if defined(__linux__)
+    std::vector<std::pair<int32_t, int32_t>> experts;
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        experts = pc_lock_plan_.hot_experts;
+    }
+    for (const auto& pr : experts) {
+        const auto r = pc_lock_expert_residency(pr.first, pr.second);
+        total.resident_pages += r.resident_pages;
+        total.total_pages += r.total_pages;
+        total.resident_bytes += r.resident_bytes;
+        total.total_bytes += r.total_bytes;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        pc_lock_tel_.last_hot_residency_ratio = total.ratio();
+    }
+#endif
+    return total;
+}
+
+uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out) const {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || n_layers_ <= 0 || n_expert_ <= 0) return 0;
+    std::vector<uint8_t> hot_mask;
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        if (!pc_lock_cfg_.enabled || pc_lock_plan_.hot_mask.empty()) return 0;
+        hot_mask = pc_lock_plan_.hot_mask;
+    }
+    static const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
+    uint64_t released = 0;
+    uint64_t hot_skips = 0;
+    static const auto w31_cfg = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
+    uint64_t evict_cap = ~uint64_t{0};
+    if (w31_cfg.enabled) {
+        const pc_lock::SystemMemorySample mem_pre = pc_lock::sample_system_memory();
+        bool pswpout_rose = false;
+        const uint64_t trim_ack = pc_lock_trim_ack_.exchange(0, std::memory_order_acq_rel);
+        if (mem_pre.valid_vmstat) {
+            if (!pc_lock_has_pswpout_.exchange(true, std::memory_order_acq_rel)) {
+                pc_lock_last_pswpout_.store(mem_pre.pswpout_pages, std::memory_order_release);
+            } else {
+                const uint64_t prev = pc_lock_last_pswpout_.exchange(mem_pre.pswpout_pages, std::memory_order_acq_rel);
+                pswpout_rose = (mem_pre.pswpout_pages > prev);
+                if (trim_ack && strata::core::w31_02::is_duplicate_soft_trim(
+                        prev, mem_pre.pswpout_pages, trim_ack, mem_pre.mem_available_bytes,
+                        mem_pre.mem_free_bytes, mem_pre.valid_meminfo, w31_cfg)) {
+                    pswpout_rose = false;
+                    std::fprintf(stderr, "FileExpertSource: W36 skipped duplicate pc-lock trim "
+                                 "(pswpout=%llu, avail=%llu MiB, free=%llu MiB)\n",
+                                 (unsigned long long) trim_ack,
+                                 (unsigned long long) (mem_pre.mem_available_bytes >> 20),
+                                 (unsigned long long) (mem_pre.mem_free_bytes >> 20));
+                }
+            }
+        }
+        evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
+            mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
+        if (evict_cap == 0) {
+            if (hot_protected_out != nullptr) *hot_protected_out = (uint64_t) n_layers_ * (uint64_t) n_expert_;
+            return 0;
+        }
+    } else if (strata::core::w29_03_majflt_reduce_enabled()) {
+        const pc_lock::SystemMemorySample mem_pre = pc_lock::sample_system_memory();
+        if (mem_pre.valid_meminfo &&
+            mem_pre.mem_available_bytes >= strata::core::kW2903ProactiveTrimCeilingBytes) {
+            if (hot_protected_out != nullptr) *hot_protected_out = (uint64_t) n_layers_ * (uint64_t) n_expert_;
+            return 0;
+        }
+    }
+    auto drop_inner = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
+        if (p == nullptr || n == 0 || released >= evict_cap) return;
+        const pc_lock::InnerPageRange r = pc_lock::safe_inner_page_range((uint64_t) (uintptr_t) p, n, page);
+        if (r.empty()) return;
+        if (::madvise((void*) (uintptr_t) r.start, (size_t) r.length, MADV_DONTNEED) != 0) return;
+        if (fd >= 0) {
+            const uint64_t foff = off + (r.start - (uint64_t) (uintptr_t) p);
+            (void) ::posix_fadvise(fd, (off_t) foff, (off_t) r.length, POSIX_FADV_DONTNEED);
+        }
+        released += r.length;
+    };
+    for (int64_t l = 0; l < n_layers_ && released < evict_cap; ++l) {
+        for (int64_t e = 0; e < n_expert_ && released < evict_cap; ++e) {
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (idx < hot_mask.size() && hot_mask[idx] != 0) {
+                ++hot_skips;
+                continue;
+            }
+            if (complement_ready_ &&
+                (has_resident_or_planned(l, e) || (!override_.empty() && idx < override_.size() && override_[idx] != nullptr))) {
+                ++hot_skips;
+                continue;
+            }
+            const uint64_t before = released;
+            if (!role_ptr_.empty()) {
+                for (int r = 0; r < 3; ++r) {
+                    const size_t i = (size_t) (3 * l + r);
+                    if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+                    const uint64_t per = role_bytes_[i];
+                    const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                    const size_t f = (size_t) role_file_[i];
+                    if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                    drop_inner(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+                }
+            } else if (const uint8_t* b = mapped_blob(l, e)) {
+                drop_inner(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
+            }
+            if (released > before && w31_cfg.w33_01_fix) {
+                const size_t n_ep = zc_pf_epoch_n_.load(std::memory_order_acquire);
+                if (idx < n_ep) {
+                    zc_pf_epoch_[idx].store(0, std::memory_order_release);
+                }
+            }
+        }
+    }
+    if (hot_protected_out != nullptr) *hot_protected_out = hot_skips;
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        ++pc_lock_tel_.cold_eviction_passes;
+        pc_lock_tel_.cold_bytes_evicted += released;
+        pc_lock_tel_.hot_protected_skips += hot_skips;
+        // W33-01: Per-expert zc_pf_epoch_ invalidation above avoids globally invalidating hot Decode experts.
+        if (released > 0 && !w31_cfg.w33_01_fix) {
+            zc_evict_epoch_.fetch_add(1, std::memory_order_release);
+        }
+    }
+    return released;
+#else
+    (void) hot_protected_out;
+    return 0;
+#endif
+}
+
+void FileExpertSource::start_post_prefill_rewarm_async(const char* context) const {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty()) return;
+    pc_lock::ResidencyConfig cfg;
+    std::vector<std::pair<int32_t, int32_t>> hot_experts;
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        if (!pc_lock_cfg_.enabled || pc_lock_plan_.hot_experts.empty()) return;
+        cfg = pc_lock_cfg_;
+        hot_experts = pc_lock_plan_.hot_experts;
+    }
+    // Cancel any previous in-flight re-warming wave before starting a fresh post-prefill cycle.
+    stop_pc_lock_rewarm();
+    // Step 1: Synchronously evict strictly cold Prefill pages (inner full pages, never full-file MADV_DONTNEED).
+    uint64_t hot_protected = 0;
+    const uint64_t cold_evicted = evict_cold_prefill_pages(&hot_protected);
+    const std::string ctx = context != nullptr ? context : "post-prefill";
+
+    // Step 2: Launch asynchronous MADV_WILLNEED background re-warming of hot non-VRAM Decode experts
+    // dynamically budgeted to `MemTotal - RSS - 1.5 GiB` under strict Zero-Swap gating.
+    pc_lock_cancel_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(pc_lock_thread_mu_);
+    pc_lock_active_.store(true, std::memory_order_release);
+    pc_lock_thread_ = std::thread([this, cfg, hot_experts = std::move(hot_experts), cold_evicted, hot_protected, ctx]() {
+        const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
+        const uint64_t dyn_budget = pc_lock::compute_mem_avail_bounded_rewarm_budget(
+            base_mem.mem_total_bytes, base_mem.rss_bytes, base_mem.mem_available_bytes, cfg);
+        static const auto w31_cfg = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
+        const uint64_t base_rewarm_budget = strata::core::w31_02::compute_pclock_rewarm_budget(
+            dyn_budget, cold_evicted, base_mem.mem_available_bytes, base_mem.mem_free_bytes, base_mem.valid_meminfo, w31_cfg);
+        const uint64_t eff_rewarm_budget = strata::prefill::w42::compute_pclock_rewarm_budget_w46(
+            base_rewarm_budget, dyn_budget, cold_evicted,
+            base_mem.mem_available_bytes, base_mem.mem_free_bytes, base_mem.valid_meminfo,
+            cfg.swap_floor_mem_avail_bytes);
+        pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
+        uint64_t bytes_covered = 0;
+        uint64_t bytes_issued = 0;
+        uint64_t issued_experts = 0;
+        uint64_t already_hot = 0;
+        uint64_t skipped_ram = 0;
+        bool aborted_swap = false;
+
+        for (size_t idx = 0; idx < hot_experts.size(); ++idx) {
+            if (pc_lock_cancel_.load(std::memory_order_acquire)) break;
+            if (eff_rewarm_budget == 0 || bytes_issued >= eff_rewarm_budget) break;
+            if (w31_cfg.enabled || (idx & 3u) == 0) {
+                const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
+                if (!gate.allow_continue(cur)) {
+                    aborted_swap = true;
+                    break;
+                }
+            }
+            const auto& pr = hot_experts[idx];
+            if (pr.first < 0 || (size_t) pr.first >= layer_blob_bytes_.size()) continue;
+            // W24-06: Never issue MADV_WILLNEED on GGUF pages for experts already in (or streaming into)
+            // the anonymous DDR5 RAM complement; doing so duplicates gigabytes into page cache and
+            // triggers kswapd pswpout storms.
+            if (has_resident_or_planned(pr.first, pr.second)) {
+                ++skipped_ram;
+                continue;
+            }
+            const uint64_t blob_b = layer_blob_bytes_[(size_t) pr.first];
+            if (bytes_issued + blob_b > eff_rewarm_budget) break;
+            const auto res = pc_lock_expert_residency(pr.first, pr.second);
+            if (res.total_pages > 0 && res.ratio() >= cfg.rewarm_skip_resident_ratio) {
+                ++already_hot;
+                bytes_covered += blob_b;
+                continue;
+            }
+            const uint64_t w = pc_lock_advise_willneed(pr.first, pr.second);
+            if (w > 0) {
+                ++issued_experts;
+                bytes_issued += w;
+                bytes_covered += blob_b;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> tlk(pc_lock_mu_);
+            ++pc_lock_tel_.rewarm_waves;
+            pc_lock_tel_.rewarm_experts_issued += issued_experts;
+            pc_lock_tel_.rewarm_experts_already_hot += already_hot;
+            pc_lock_tel_.rewarm_bytes_issued += bytes_issued;
+            if (aborted_swap) ++pc_lock_tel_.rewarm_aborted_swap_guard;
+            pc_lock_tel_.last_dynamic_budget_bytes = dyn_budget;
+        }
+        std::fprintf(stderr,
+                     "FileExpertSource: pc-lock (%s): evicted %.1f MiB cold (protected=%llu), "
+                     "dyn_budget=%.2f GiB (MemTotal=%.2f GiB, RSS=%.2f GiB, MemAvail=%.2f GiB), "
+                     "rewarm WILLNEED=%llu (%.1f MiB), already_hot=%llu, skipped_ram=%llu%s\n",
+                     ctx.c_str(), (double) cold_evicted / 1048576.0, (unsigned long long) hot_protected,
+                     (double) dyn_budget / 1073741824.0, (double) base_mem.mem_total_bytes / 1073741824.0,
+                     (double) base_mem.rss_bytes / 1073741824.0, (double) base_mem.mem_available_bytes / 1073741824.0,
+                     (unsigned long long) issued_experts, (double) bytes_issued / 1048576.0,
+                     (unsigned long long) already_hot, (unsigned long long) skipped_ram,
+                     aborted_swap ? " [STOPPED by zero-swap gate]" : "");
+    });
+#else
+    (void) context;
+#endif
+}
+
+pc_lock::ResidencyTelemetry FileExpertSource::pc_lock_telemetry() const {
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    return pc_lock_tel_;
+}
+
+void FileExpertSource::log_pc_lock_summary(const char* reason) const {
+#if defined(__linux__)
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    if (pc_lock_tel_.cold_eviction_passes == 0 && pc_lock_tel_.rewarm_waves == 0) return;
+    std::fprintf(stderr,
+                 "FileExpertSource: pc-lock summary (%s): cold_passes=%llu cold_evicted=%.1f MiB "
+                 "full_file_evictions=%llu hot_skips=%llu rewarm_waves=%llu willneed=%llu (%.1f MiB) "
+                 "already_hot=%llu swap_guard_stops=%llu last_budget=%.2f GiB\n",
+                 reason != nullptr ? reason : "summary",
+                 (unsigned long long) pc_lock_tel_.cold_eviction_passes,
+                 (double) pc_lock_tel_.cold_bytes_evicted / 1048576.0,
+                 (unsigned long long) pc_lock_tel_.full_file_evictions,
+                 (unsigned long long) pc_lock_tel_.hot_protected_skips,
+                 (unsigned long long) pc_lock_tel_.rewarm_waves,
+                 (unsigned long long) pc_lock_tel_.rewarm_experts_issued,
+                 (double) pc_lock_tel_.rewarm_bytes_issued / 1048576.0,
+                 (unsigned long long) pc_lock_tel_.rewarm_experts_already_hot,
+                 (unsigned long long) pc_lock_tel_.rewarm_aborted_swap_guard,
+                 (double) pc_lock_tel_.last_dynamic_budget_bytes / 1073741824.0);
+#else
+    (void) reason;
+#endif
+}
+
+uint64_t FileExpertSource::drop_expert_pages(int64_t layer, int64_t expert) const {
+#if defined(__linux__)
+    if (unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    uint64_t released = 0;
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {
+            const size_t i = (size_t) (3 * layer + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+            const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+            const uint64_t per = role_bytes_[i];
+            const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+            released += nvme_zero_read::drop_mapped_range(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+        }
+    } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+        released += nvme_zero_read::drop_mapped_range(b, layer_blob_bytes_[(size_t) layer], fd_, (uint64_t) (b - base_));
+    }
+    return released;
+#else
+    (void) layer; (void) expert;
+    return 0;
+#endif
+}
+
+nvme_zero_read::WorkingSetWarmOutcome FileExpertSource::warm_non_vram_working_set(
+    const std::vector<std::pair<int32_t, int32_t>>& ranked_pairs,
+    const std::function<bool(int64_t, int64_t)>& in_vram) const {
+    nvme_zero_read::WorkingSetWarmOutcome out;
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || ranked_pairs.empty()) return out;
+    const auto cfg = nvme_zero_read::Config::from_env();
+    if (!cfg.warm_working_set) return out;
+    const auto base = nvme_zero_read::sample_host_telemetry();
+    out.mem_avail_before = base.mem_avail_bytes;
+    const auto gate = nvme_zero_read::WorkingSetWarmGate::create(base, cfg);
+    out.budget_bytes = gate.budget_bytes;
+    if (gate.budget_bytes == 0) {
+        out.mem_avail_after = base.mem_avail_bytes;
+        out.stopped_by_budget = true;
+        return out;
+    }
+
+    uint64_t checked = 0;
+    nvme_zero_read::HostTelemetrySample cur = base;
+    for (const auto& pr : ranked_pairs) {
+        const int64_t l = pr.first;
+        const int64_t e = pr.second;
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        if (in_vram && in_vram(l, e)) {
+            ++out.experts_skipped_vram;
+            continue;
+        }
+        static const bool excl_planned = [] {
+            const char* v = std::getenv("STRATA_PLAN_EXCLUDE_PLANNED_COMPLEMENT");
+            return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+        }();
+        if (excl_planned ? has_resident_or_planned(l, e) : has_resident(l, e)) {
+            ++out.experts_skipped_ram_complement;
+            continue;
+        }
+        const uint64_t blob_b = layer_blob_bytes_[(size_t) l];
+        if ((checked++ & 7u) == 0) cur = nvme_zero_read::sample_host_telemetry();
+        if (!gate.allow_next(out.bytes_warmed, blob_b, cur, out.stopped_by_swap_guard, out.stopped_by_budget)) {
+            break;
+        }
+        uint64_t issued = 0;
+        if (!role_ptr_.empty()) {
+            for (int r = 0; r < 3; ++r) {
+                const size_t i = (size_t) (3 * l + r);
+                if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+                const size_t f = (size_t) role_file_[i];
+                if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                const uint64_t per = role_bytes_[i];
+                const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                issued += nvme_zero_read::advise_willneed_range(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+            }
+        } else if (const uint8_t* b = mapped_blob(l, e)) {
+            issued += nvme_zero_read::advise_willneed_range(b, blob_b, fd_, (uint64_t) (b - base_));
+        }
+        if (issued > 0) {
+            ++out.experts_warmed;
+            out.bytes_warmed += blob_b;
+        }
+    }
+    const auto after = nvme_zero_read::sample_host_telemetry();
+    out.mem_avail_after = after.mem_avail_bytes;
+    out.pswpout_delta = (after.valid_vmstat && base.valid_vmstat && after.pswpout_pages >= base.pswpout_pages)
+                            ? (after.pswpout_pages - base.pswpout_pages)
+                            : 0;
+#else
+    (void) ranked_pairs; (void) in_vram;
+#endif
+    return out;
 }
 
 bool FileExpertSource::drop_mapping_verified(std::string& why) {
@@ -3160,6 +5117,169 @@ void FileExpertSource::release_startup_stage() {
     stage_of_.clear();
     stage_blob_ = 0;
 }
+
+size_t FileExpertSource::stage_buffer_count() const {
+    return stage_buf_.size();
+}
+
+uint64_t FileExpertSource::trim_stage_buffers(size_t keep_cap) {
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    const size_t n = stage_buf_.size();
+    if (n <= keep_cap || stage_blob_ == 0) return 0;
+
+    // Identify slots to keep: all currently busy slots, plus up to keep_cap most-recently-used idle slots.
+    std::vector<size_t> idle_idx;
+    idle_idx.reserve(n);
+    size_t busy_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (stage_busy_[i]) ++busy_count;
+        else idle_idx.push_back(i);
+    }
+    const size_t idle_keep = keep_cap > busy_count ? (keep_cap - busy_count) : 0;
+    if (idle_idx.size() <= idle_keep) return 0;
+
+    std::sort(idle_idx.begin(), idle_idx.end(), [&](size_t a, size_t b) {
+        return stage_used_[a] > stage_used_[b];
+    });
+    std::vector<uint8_t> keep_mask(n, 0);
+    for (size_t i = 0; i < n; ++i)
+        if (stage_busy_[i]) keep_mask[i] = 1;
+    for (size_t j = 0; j < idle_keep; ++j)
+        keep_mask[idle_idx[j]] = 1;
+
+    uint64_t freed_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (keep_mask[i]) continue;
+        if (i < stage_ev_live_.size() && stage_ev_live_[i] && i < stage_ev_.size() && stage_ev_[i] != nullptr) {
+            (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+            (void) cudaGetLastError();
+            stage_ev_live_[i] = 0;
+        }
+        if (i < stage_ev_.size() && stage_ev_[i] != nullptr) {
+            (void) cudaEventDestroy((cudaEvent_t) stage_ev_[i]);
+            stage_ev_[i] = nullptr;
+        }
+        stage_buf_[i].reset();
+        ++freed_count;
+    }
+
+    // Compact parallel vectors and rebuild lookup maps cleanly.
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!keep_mask[i]) continue;
+        if (w != i) {
+            stage_buf_[w] = std::move(stage_buf_[i]);
+            stage_key_[w] = stage_key_[i];
+            stage_epoch_[w] = stage_epoch_[i];
+            stage_used_[w] = stage_used_[i];
+            stage_busy_[w] = stage_busy_[i];
+            stage_pf_[w] = stage_pf_[i];
+            if (w < stage_ev_.size() && i < stage_ev_.size()) stage_ev_[w] = stage_ev_[i];
+            if (w < stage_ev_live_.size() && i < stage_ev_live_.size()) stage_ev_live_[w] = stage_ev_live_[i];
+        }
+        ++w;
+    }
+    stage_buf_.resize(w);
+    stage_key_.resize(w);
+    stage_epoch_.resize(w);
+    stage_used_.resize(w);
+    stage_busy_.resize(w);
+    stage_pf_.resize(w);
+    if (stage_ev_.size() > w) stage_ev_.resize(w);
+    if (stage_ev_live_.size() > w) stage_ev_live_.resize(w);
+    stage_buf_.shrink_to_fit();
+    stage_key_.shrink_to_fit();
+    stage_epoch_.shrink_to_fit();
+    stage_used_.shrink_to_fit();
+    stage_busy_.shrink_to_fit();
+    stage_pf_.shrink_to_fit();
+    stage_ev_.shrink_to_fit();
+    stage_ev_live_.shrink_to_fit();
+
+    stage_of_.clear();
+    stage_idx_.clear();
+    for (size_t i = 0; i < w; ++i) {
+        if (stage_key_[i] >= 0) stage_of_[stage_key_[i]] = i;
+        if (stage_buf_[i]) stage_idx_[stage_buf_[i].get()] = i;
+    }
+    return freed_count * stage_blob_;
+}
+
+#if defined(__linux__)
+bool FileExpertSource::open_fast_batch_fds(
+    fast_complement::ScopedFdSet& out_fds, std::string& err, bool try_odirect) const {
+    const bool gguf_layout = !role_ptr_.empty();
+    if (gguf_layout && !paths_.empty()) {
+        return out_fds.open_paths(paths_, err, try_odirect);
+    }
+    if (!gguf_layout && fd_ >= 0) {
+        return out_fds.dup_single_fd(fd_, err);
+    }
+    err = "FileExpertSource::open_fast_batch_fds: source has no open file descriptors";
+    return false;
+}
+
+bool FileExpertSource::read_batch_direct_coalesced(
+    const fast_complement::ScopedFdSet& fds,
+    const std::pair<int32_t, int32_t>* pairs,
+    uint8_t* const* dst_ptrs,
+    size_t count,
+    bool* used_odirect_out,
+    std::string& err) const {
+    if (used_odirect_out != nullptr) *used_odirect_out = false;
+    if (count == 0) return true;
+    if (pairs == nullptr || dst_ptrs == nullptr || fds.empty()) {
+        err = "FileExpertSource::read_batch_direct_coalesced: invalid arguments";
+        return false;
+    }
+    const bool gguf_layout = !role_ptr_.empty();
+    std::vector<fast_complement::ReadSpan> spans;
+    spans.reserve(count * (gguf_layout ? 3u : 1u));
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t l = pairs[i].first;
+        const int64_t e = pairs[i].second;
+        uint8_t* dst = dst_ptrs[i];
+        if (dst == nullptr || l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) {
+            err = "FileExpertSource::read_batch_direct_coalesced: pair out of bounds";
+            return false;
+        }
+        if (!gguf_layout) {
+            const uint64_t b = layer_blob_bytes_[static_cast<size_t>(l)];
+            const uint64_t foff = layer_offsets_[static_cast<size_t>(l)] + static_cast<uint64_t>(e) * b;
+            spans.push_back(fast_complement::ReadSpan{0, foff, b, dst, static_cast<uint32_t>(i)});
+        } else {
+            uint64_t at = 0;
+            for (int r = 0; r < 3; ++r) {
+                const size_t ri = static_cast<size_t>(3 * l + r);
+                if (ri >= role_ptr_.size() || ri >= role_bytes_.size() || ri >= role_file_.size()) {
+                    err = "FileExpertSource::read_batch_direct_coalesced: missing GGUF role metadata";
+                    return false;
+                }
+                const int fi = role_file_[ri];
+                if (fi < 0 || static_cast<size_t>(fi) >= maps_.size() || maps_[static_cast<size_t>(fi)].base == nullptr) {
+                    err = "FileExpertSource::read_batch_direct_coalesced: missing GGUF shard map";
+                    return false;
+                }
+                const uint64_t per = role_bytes_[ri];
+                const uint64_t foff = static_cast<uint64_t>(role_ptr_[ri] - maps_[static_cast<size_t>(fi)].base) +
+                                      static_cast<uint64_t>(e) * per;
+                spans.push_back(fast_complement::ReadSpan{fi, foff, per, dst + at, static_cast<uint32_t>(i)});
+                at += per;
+            }
+        }
+    }
+    const fast_complement::FastComplementConfig fcfg = fast_complement::FastComplementConfig::from_env();
+    auto plan = fast_complement::build_sorted_coalesced_plan(
+        std::move(spans), count, fcfg.coalesce_gap_bytes, fcfg.max_chunk_bytes);
+    const auto st = fast_complement::execute_coalesced_plan(plan, fds, fcfg, fcfg.hot_io_threads, nullptr);
+    if (used_odirect_out != nullptr) *used_odirect_out = st.used_odirect;
+    if (st.failed_chunks > 0 || st.spans_completed != plan.spans.size()) {
+        err = "FileExpertSource::read_batch_direct_coalesced: " + std::to_string(st.failed_chunks) + " failed chunks";
+        return false;
+    }
+    return true;
+}
+#endif
 
 bool FileExpertSource::map_view(std::string& why) {
 #if defined(_WIN32)
@@ -3408,12 +5528,18 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     sc.req.clear();
     uint64_t total = 0;
     int last_file = -1;
+    static const uint64_t kGap = []() -> uint64_t {
+        const char* e = std::getenv("STRATA_W65_ODIRECT_GAP_KIB");
+        if (e == nullptr || *e == '\0') return 512ull << 10;
+        const long long v = std::atoll(e);
+        return v > 0 ? (uint64_t) v * 1024ull : 0ull;
+    }();
     for (size_t w : sc.order) {
         Window& x = sc.win[w];
         if (!sc.req.empty() && x.file == last_file) {
             Req& q = sc.req.back();
             const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
-            if (x.a0 <= end && std::max(end, xend) - q.a0 <= kMerge) {
+            if (x.a0 <= end + kGap && std::max(end, xend) - q.a0 <= kMerge) {
                 if (xend > end) {
                     total += xend - end;
                     q.size = xend - q.a0;
@@ -3497,6 +5623,29 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
 
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
     if ((role_ptr_.empty() && !io_pf_) || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    // W51: When io_prefetch + lookahead are active, route warm() to io_workers_ (8 async threads)
+    // instead of returning early into cold_pipe_ (which left io_prefetch at 0 read ahead).
+    static const auto w51_dec_cfg = ram_tuner::W51DecodePrefetchConfig::from_env();
+    const bool route_to_io_workers = ram_tuner::w51_should_route_warm_to_io_workers(
+        io_pf_, io_ahead_, gate_open(), !direct_.empty(), w51_dec_cfg);
+    // Wave 15 Agent 07: Route L+1/L+2 lookahead directly into bounded <= 64 MiB io_uring/preadv
+    // ring buffer when io_workers_ lookahead is not active.
+    if (!route_to_io_workers && cold_pipe_ && cold_pipe_->ready() && direct_.empty()) {
+        std::vector<int64_t> cold_pred;
+        cold_pred.reserve((size_t) n);
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t e = experts[j];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            if (complement_ready_ && resident_blob(index) != nullptr) continue;
+            cold_pred.push_back(e);
+        }
+        if (!cold_pred.empty()) {
+            cold_pipe_->submit_lookahead(layer, cold_pred.data(), cold_pred.size());
+            warm_count_.fetch_add((uint64_t) cold_pred.size(), std::memory_order_relaxed);
+        }
+        return;
+    }
     uint32_t stamp;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
@@ -3515,10 +5664,42 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
             continue;                                                    // in the RAM copy
         if (warm_stamp_) warm_stamp_[index].store(stamp, std::memory_order_relaxed);
         warm_count_.fetch_add(1, std::memory_order_relaxed);
-        if (io_pf_ && direct_.empty() && gate_open()) {   // read it ahead with pread on the I/O threads (instead of an madvise hint)
-            if (io_ahead_) io_enqueue(layer, e, true);
+        if (io_pf_ && direct_.empty() && gate_open()) {   // read it ahead with pread on the I/O threads (kick all 3 slices concurrently via WILLNEED first)
+            if (io_ahead_ && zeroswap_v2_allow_prefetch()) {
+#if defined(__linux__)
+                Span sp[3];
+                const int ns = spans(layer, e, sp);
+                for (int si = 0; si < ns; ++si)
+                    if (sp[si].fd >= 0 && !resident_sampled_n(sp[si].p, sp[si].n))
+                        (void) posix_fadvise(sp[si].fd, (off_t) sp[si].off, (off_t) sp[si].n, POSIX_FADV_WILLNEED);
+#endif
+                io_enqueue(layer, e, true);
+            }
             continue;
         }
+#if defined(__linux__)
+        if (!zeroswap_v2_allow_prefetch()) break;
+        if (role_ptr_.empty()) {
+            const int fd = !io_fds_.empty() ? io_fds_[0] : fd_;
+            if (fd >= 0 && (size_t) layer < layer_offsets_.size() && (size_t) layer < layer_blob_bytes_.size()) {
+                const uint64_t per = layer_blob_bytes_[(size_t) layer];
+                uint64_t run_end = (uint64_t) e + 1;
+                while (j + 1 < n && experts[j + 1] == (int64_t) run_end &&
+                       (run_end - (uint64_t) e + 1) * per <= (16ULL << 20)) {
+                    const size_t next_idx = (size_t) layer * (size_t) n_expert_ + (size_t) experts[j + 1];
+                    if (complement_ready_ && resident_blob(next_idx) != nullptr) break;
+                    if (warm_stamp_) warm_stamp_[next_idx].store(stamp, std::memory_order_relaxed);
+                    warm_count_.fetch_add(1, std::memory_order_relaxed);
+                    ++run_end;
+                    ++j;
+                }
+                const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) e * per;
+                const uint64_t len = (run_end - (uint64_t) e) * per;
+                (void) ::posix_fadvise(fd, (off_t) off, (off_t) len, POSIX_FADV_WILLNEED);
+            }
+            continue;
+        }
+#endif
         if (role_ptr_.empty() || unmapped_) continue;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
@@ -3573,7 +5754,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     n_expert_ = n_expert;
     k_ = k < 1 ? 1 : k > (int) n_expert ? (int) n_expert : k;
     src_ = src;
-    x_.assign((size_t) (8 * n_embd), 0.f);
+    x_.assign((size_t) (strata::kernels::kWindowMaxT * n_embd), 0.f);
     thread_ = std::thread([this] {
         strata::platform::name_this_thread("strata-lookahead");
         strata::aux_cpus::pin_current_thread();
@@ -3589,7 +5770,7 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
         // Zero-drop latest-submission overwrite: even when busy_ is true, overwrite the pending staging slot
         // (worker runs from work_x_ / work_res_) so the freshest L+1/L+2 prediction is never skipped!
         if (pending_) skipped_.fetch_add(1, std::memory_order_relaxed);  // superseded unstarted older layer
-        n_tok_ = std::min<int64_t>(n_tok, 8);
+        n_tok_ = std::min<int64_t>(n_tok, (int64_t) strata::kernels::kWindowMaxT);
         std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
         layer_ = layer + 1;
         has_res_ = host_res != nullptr;
@@ -3699,10 +5880,11 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
 }
 
 void RouterLookahead::run() {
-    std::vector<float> logits((size_t) (8 * n_expert_));
+    std::vector<float> logits((size_t) (strata::kernels::kWindowMaxT * n_expert_));
     std::vector<int32_t> order((size_t) n_expert_);
     std::vector<int64_t> want;
     std::vector<float> wconf;   // 149-prefetch: per wanted expert, its best rank's confidence (warm_scored)
+    std::vector<int32_t> wvotes;   // multi-token vote count per wanted expert for PCIe DMA priority scheduling
     for (;;) {
         int64_t layer, nt;
         const int32_t* host_res;   // res_: layer_'s row first (submit leaves it alone while busy_)
@@ -3733,6 +5915,7 @@ void RouterLookahead::run() {
         layer = layer0 + dj;
         want.clear();
         wconf.clear();
+        wvotes.clear();
         const bool scored = src_->wants_scores();
         // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
@@ -3785,8 +5968,15 @@ void RouterLookahead::run() {
                     // confidence: 1 for a token's top pick down to 1/k_ for its k_-th, the best over the window's tokens,
                     // halved for every layer further ahead than the next (a deeper guess is less often right)
                     const float c = (float) (k_ - j) / (float) k_ * (dj == 0 ? 1.0f : std::pow(0.5f, (float) dj));
-                    if (it == want.end()) { want.push_back(e); wconf.push_back(c); }
-                    else if (scored && c > wconf[(size_t) (it - want.begin())]) wconf[(size_t) (it - want.begin())] = c;
+                    if (it == want.end()) {
+                        want.push_back(e);
+                        wconf.push_back(c);
+                        wvotes.push_back(1);
+                    } else {
+                        const size_t wi = (size_t) (it - want.begin());
+                        ++wvotes[wi];
+                        if (c > wconf[wi]) wconf[wi] = c;
+                    }
                 }
                 if (stats_on_ && dj == 0)
                     for (int s = 0; s < 3; ++s)
@@ -3819,8 +6009,18 @@ void RouterLookahead::run() {
         }
         if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
         else src_->warm(layer, want.data(), (int64_t) want.size());
-        if (fs != nullptr && dj == 0)   // the next layer only: a deeper guess is too often wrong to spend a copy on
-            for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);
+        if (fs != nullptr && dj == 0 && !want.empty()) {
+            // Rank next-layer predictions by expected hit value (rank confidence * multi-token consensus)
+            // so the highest-value experts claim PCIe Gen3 x4 budget and priority-queue slots first.
+            std::vector<std::pair<float, int32_t>> ranked;
+            ranked.reserve(want.size());
+            for (size_t i = 0; i < want.size(); ++i) {
+                const float score = wconf[i] * (1.0f + 0.5f * (float) (wvotes[i] > 1 ? wvotes[i] - 1 : 0));
+                ranked.emplace_back(score, (int32_t) want[i]);
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (const auto& [score, e] : ranked) fs->predict(src_, layer, e, score);
+        }
         predicted_.fetch_add((int64_t) want.size(), std::memory_order_relaxed);
         }
         busy_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -3833,9 +6033,16 @@ void RouterLookahead::run() {
 }
 
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
-    (void) ids;
-    (void) k;
+    zs_v2_active_layer_.store(layer, std::memory_order_relaxed);
+    if (cold_pipe_ && cold_pipe_->ready()) {
+        cold_pipe_->set_current_layer(layer);
+    }
+    if (ids != nullptr && k > 0) {
+        for (int64_t j = 0; j < k; ++j) note_expert_active_v2(layer, ids[j]);
+    }
     if (!staged()) return;
+    // Wave 14: lock-free fastpath when already on `layer` (avoids redundant stage_mu_ lock/unlock).
+    if (io_cur_layer_.load(std::memory_order_relaxed) == layer) return;
     bool new_window = false;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
@@ -3843,6 +6050,7 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             ++epoch_;
             new_window = layer < last_layer_;
             last_layer_ = layer;
+            io_cur_layer_.store(layer, std::memory_order_relaxed);
             io_epoch_.store(epoch_, std::memory_order_relaxed);   // 149-prefetch: the workers' deadline clock
         }
     }
@@ -3918,7 +6126,294 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 // copy_blob made one ~2 MB request each - and NTFS serves the unbuffered reads of a mapped file one at a time, so the
 // request size is what sets the rate (see read_direct).  The blobs the RAM copy holds are copied as before.
 bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
-    if ((direct_.empty() && pdirect_.empty()) || n <= 1) return ExpertSource::copy_blobs(layers, experts, dst, n);
+    if (n == 0) return true;
+#if defined(__linux__)
+    static const ColdReadMode cold_mode = parse_cold_read_mode(std::getenv("STRATA_PREFILL_COLD_MODE"));
+    static const bool selective_on = parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
+    static const bool disable_odirect = [] {
+        const char* v = std::getenv("STRATA_W48_PREFILL_ODIRECT");
+        return v != nullptr && *v != '\0' && std::atoi(v) == 0;
+    }();
+    uint64_t avail_b = 0;
+    uint64_t free_b = 0;
+    if (selective_on && cold_mode == ColdReadMode::SelectiveFadvise && !pdirect_.empty() && !disable_odirect) {
+        const auto msnap = ram_tuner::read_host_mem_snapshot();
+        if (msnap.valid) {
+            avail_b = msnap.mem_avail_bytes;
+            free_b = msnap.mem_free_bytes;
+        }
+    }
+    // W51: Restore mode_is_odirect / MemAvail >= 3072 MiB guard so selective-fadvise uses
+    // fast buffered pread + PrefillWarmer MADV_WILLNEED when MemAvail >= 3072 MiB.
+    const bool use_selective_odirect = ram_tuner::w48_should_use_selective_odirect(
+        selective_on, cold_mode == ColdReadMode::Off, !pdirect_.empty(), disable_odirect,
+        cold_mode == ColdReadMode::SelectiveODirect, avail_b, free_b);
+    if (direct_.empty() && decode_hot_plan_ready() && use_selective_odirect) {
+        thread_local std::vector<Fill> cold_direct_fills;
+        thread_local std::vector<std::pair<int64_t, int64_t>> cold_to_drop;
+        cold_direct_fills.clear();
+        cold_to_drop.clear();
+        uint64_t bytes = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t l = layers[i], e = experts[i];
+            if (base_ == nullptr || dst[i] == nullptr || l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return false;
+            const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (complement_ready_ &&
+                (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) {
+                if (!copy_blob(l, e, dst[i])) return false;
+                continue;
+            }
+            const uint64_t b = layer_blob_bytes_[(size_t) l];
+            const bool is_hot = hot_plan_.is_hot(l, e);
+            if (is_hot) {
+                // Hot Decode expert: read through OS page cache (fast cache hit, never evicted).
+                if (!copy_from_files(l, e, dst[i])) return false;
+                coop_hot_protected_skips_.fetch_add(1, std::memory_order_relaxed);
+                bytes += b;
+            } else if (use_selective_odirect) {
+                // Cold expert in Hybrid Selective O_DIRECT mode: bypass page cache completely.
+                cold_direct_fills.push_back({0, l, e, dst[i]});
+                bytes += b;
+            } else {
+                // Cold expert in SelectiveFadvise mode: fast buffered read, then immediate chunk DONTNEED.
+                if (!copy_from_files(l, e, dst[i])) return false;
+                cold_to_drop.emplace_back(l, e);
+                bytes += b;
+            }
+        }
+        if (!cold_direct_fills.empty()) {
+            if (!read_direct(cold_direct_fills.data(), cold_direct_fills.size())) {
+                for (const Fill& f : cold_direct_fills) {
+                    if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+                    cold_to_drop.emplace_back(f.layer, f.e);
+                }
+            } else {
+                coop_cold_odirect_blobs_.fetch_add(cold_direct_fills.size(), std::memory_order_relaxed);
+            }
+        }
+        if (!cold_to_drop.empty() && strata::prefill::w42::should_drop_cold_pages_during_copy_blobs_w46()) {
+            for (const auto& pr : cold_to_drop) {
+                (void) drop_cold_expert_pages(pr.first, pr.second);
+            }
+        }
+        if (bytes > 0) {
+            file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                               std::memory_order_relaxed);
+            file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            zs_v2_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            (void) enforce_zeroswap_guard_v2(false, "prefill-copy_blobs");
+        }
+        return true;
+    }
+#endif
+#if defined(__linux__)
+    if (direct_.empty() && !use_selective_odirect && n > 1) {
+        static const bool coalesce_preadv_on = [] {
+            const char* v = std::getenv("STRATA_W43_PF_COALESCE_PREADV");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (coalesce_preadv_on) {
+            auto preadv_full = [](int fd, struct iovec* iov, int iovcnt, off_t off, uint64_t expected) -> bool {
+                uint64_t rem = expected;
+                int idx = 0;
+                while (rem > 0 && idx < iovcnt) {
+                    const ssize_t got = ::preadv(fd, iov + idx, iovcnt - idx, off);
+                    if (got < 0) {
+                        if (errno == EINTR) continue;
+                        return false;
+                    }
+                    if (got == 0) return false;
+                    uint64_t adv = (uint64_t) got;
+                    off += (off_t) adv;
+                    rem -= adv;
+                    while (idx < iovcnt && adv > 0) {
+                        if (adv >= iov[idx].iov_len) {
+                            adv -= iov[idx].iov_len;
+                            ++idx;
+                        } else {
+                            iov[idx].iov_base = (uint8_t*) iov[idx].iov_base + adv;
+                            iov[idx].iov_len -= (size_t) adv;
+                            adv = 0;
+                        }
+                    }
+                }
+                return rem == 0;
+            };
+            static const int64_t max_preadv_gap = [] {
+                const char* v = std::getenv("STRATA_W44_PF_PREADV_GAP");
+                return (v && v[0]) ? std::clamp<int64_t>(std::atoi(v), 0, 4) : 0;
+            }();
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t bytes = 0;
+            constexpr size_t kMaxIov = 256;
+            constexpr size_t kTrashBytes = 65536;
+            uint8_t trash[kTrashBytes];
+            auto append_gap_iovs = [&](struct iovec* iov, size_t& iov_n, uint64_t gap_bytes) -> bool {
+                while (gap_bytes > 0) {
+                    if (iov_n >= kMaxIov) return false;
+                    const size_t chunk = (size_t) std::min<uint64_t>(gap_bytes, (uint64_t) kTrashBytes);
+                    iov[iov_n].iov_base = trash;
+                    iov[iov_n].iov_len = chunk;
+                    ++iov_n;
+                    gap_bytes -= chunk;
+                }
+                return true;
+            };
+            size_t i = 0;
+            while (i < n) {
+                const int64_t l = layers[i], e = experts[i];
+                if (dst[i] == nullptr || l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return false;
+                const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                if (complement_ready_ &&
+                    (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) {
+                    if (!copy_blob(l, e, dst[i])) return false;
+                    ++i;
+                    continue;
+                }
+                const uint64_t max_per_iov = (size_t) l < layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) l] : 0;
+                size_t end = i + 1;
+                size_t est_iov = 1;
+                while (end < n &&
+                       layers[end] == l && experts[end] > experts[end - 1]) {
+                    const int64_t gap = (int64_t) experts[end] - (int64_t) experts[end - 1] - 1;
+                    if (gap > max_preadv_gap) break;
+                    if (dst[end] == nullptr) return false;
+                    const size_t nidx = (size_t) l * (size_t) n_expert_ + (size_t) experts[end];
+                    if (complement_ready_ &&
+                        (resident_blob(nidx) != nullptr || (!override_.empty() && override_[nidx] != nullptr))) {
+                        break;
+                    }
+                    const uint64_t gap_bytes_est = (uint64_t) gap * max_per_iov;
+                    const size_t gap_iovs_est = (gap_bytes_est == 0)
+                        ? 0
+                        : (size_t) ((gap_bytes_est + kTrashBytes - 1) / kTrashBytes);
+                    if (est_iov + gap_iovs_est + 1 > kMaxIov) break;
+                    est_iov += gap_iovs_est + 1;
+                    ++end;
+                }
+                const size_t cnt = end - i;
+                bool run_ok = false;
+                if (cnt >= 2 && role_ptr_.empty()) {
+                    const int fd = !io_fds_.empty() ? io_fds_[0] : fd_;
+                    const uint64_t per = layer_blob_bytes_[(size_t) l];
+                    if (fd >= 0 && per > 0 && (size_t) l < layer_offsets_.size()) {
+                        struct iovec iov[kMaxIov];
+                        size_t iov_n = 0;
+                        uint64_t total_read = 0;
+                        bool iov_ok = true;
+                        for (size_t k = 0; k < cnt; ++k) {
+                            if (k > 0) {
+                                const uint64_t gap = (uint64_t) (experts[i + k] - experts[i + k - 1] - 1);
+                                if (gap > 0) {
+                                    const uint64_t gbytes = gap * per;
+                                    if (!append_gap_iovs(iov, iov_n, gbytes)) { iov_ok = false; break; }
+                                    total_read += gbytes;
+                                }
+                            }
+                            if (iov_n >= kMaxIov) { iov_ok = false; break; }
+                            iov[iov_n].iov_base = dst[i + k];
+                            iov[iov_n].iov_len = (size_t) per;
+                            ++iov_n;
+                            total_read += per;
+                        }
+                        const off_t off0 = (off_t) (layer_offsets_[(size_t) l] + (uint64_t) e * per);
+                        if (iov_ok && preadv_full(fd, iov, (int) iov_n, off0, total_read)) {
+                            run_ok = true;
+                            bytes += total_read;
+                            for (size_t k = 0; k < cnt; ++k) note_expert_active_v2(l, experts[i + k]);
+                        }
+                    }
+                } else if (cnt >= 2 && !role_ptr_.empty() && !unmapped_) {
+                    bool all_roles_ok = true;
+                    uint64_t at = 0;
+                    uint64_t roles_read = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t ri = (size_t) (3 * l + r);
+                        const uint64_t per = role_bytes_[ri];
+                        const size_t f = (size_t) role_file_[ri];
+                        const int fd = f < io_fds_.size() ? io_fds_[f]
+                                     : (f < maps_.size() && !maps_[f].closed ? maps_[f].fd : -1);
+                        if (fd < 0 || f >= maps_.size() || maps_[f].base == nullptr) {
+                            all_roles_ok = false;
+                            break;
+                        }
+                        struct iovec iov[kMaxIov];
+                        size_t iov_n = 0;
+                        uint64_t total_read = 0;
+                        bool iov_ok = true;
+                        for (size_t k = 0; k < cnt; ++k) {
+                            if (k > 0) {
+                                const uint64_t gap = (uint64_t) (experts[i + k] - experts[i + k - 1] - 1);
+                                if (gap > 0) {
+                                    const uint64_t gbytes = gap * per;
+                                    if (!append_gap_iovs(iov, iov_n, gbytes)) { iov_ok = false; break; }
+                                    total_read += gbytes;
+                                }
+                            }
+                            if (iov_n >= kMaxIov) { iov_ok = false; break; }
+                            iov[iov_n].iov_base = dst[i + k] + at;
+                            iov[iov_n].iov_len = (size_t) per;
+                            ++iov_n;
+                            total_read += per;
+                        }
+                        const off_t off0 = (off_t) ((uint64_t) (role_ptr_[ri] - maps_[f].base) + (uint64_t) e * per);
+                        if (!iov_ok || !preadv_full(fd, iov, (int) iov_n, off0, total_read)) {
+                            all_roles_ok = false;
+                            break;
+                        }
+                        roles_read += total_read;
+                        at += per;
+                    }
+                    if (all_roles_ok) {
+                        run_ok = true;
+                        bytes += roles_read;
+                        for (size_t k = 0; k < cnt; ++k) note_expert_active_v2(l, experts[i + k]);
+                    }
+                }
+                if (!run_ok) {
+                    for (size_t k = i; k < end; ++k) {
+                        if (!copy_from_files(layers[k], experts[k], dst[k])) return false;
+                    }
+                }
+                i = end;
+            }
+            if (bytes > 0) {
+                file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                   std::memory_order_relaxed);
+                file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                io_pread_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                if (zs_v2_read_bytes_.fetch_add(bytes, std::memory_order_relaxed) + bytes >= zs_v2_guard_.config().read_stride_bytes)
+                    (void) enforce_zeroswap_guard_v2(false, "prefill-copy_blobs");
+            }
+            if (selective_on && decode_hot_plan_ready() && cold_mode != ColdReadMode::Off &&
+                strata::prefill::w42::should_drop_cold_pages_during_copy_blobs_w46()) {
+                for (size_t k = 0; k < n; ++k) {
+                    const int64_t l = layers[k], e = experts[k];
+                    if (l >= 0 && e >= 0 && l < n_layers_ && e < n_expert_ && !hot_plan_.is_hot(l, e)) {
+                        (void) drop_cold_expert_pages(l, e);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+#endif
+    if ((direct_.empty() && pdirect_.empty()) || n <= 1) {
+        if (!ExpertSource::copy_blobs(layers, experts, dst, n)) return false;
+#if defined(__linux__)
+        if (direct_.empty() && selective_on && decode_hot_plan_ready() && cold_mode != ColdReadMode::Off &&
+            strata::prefill::w42::should_drop_cold_pages_during_copy_blobs_w46()) {
+            for (size_t k = 0; k < n; ++k) {
+                const int64_t l = layers[k], e = experts[k];
+                if (l >= 0 && e >= 0 && l < n_layers_ && e < n_expert_ && !hot_plan_.is_hot(l, e)) {
+                    (void) drop_cold_expert_pages(l, e);
+                }
+            }
+        }
+#endif
+        return true;
+    }
     thread_local std::vector<Fill> fills;
     fills.clear();
     uint64_t bytes = 0;
@@ -4007,6 +6502,35 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
         bytes += trim(role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]), role_bytes_[i]);
     }
     return bytes;
+#elif defined(__linux__)
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (complement_ready_ &&
+        (resident_blob(index) != nullptr || (!override_.empty() && index < override_.size() && override_[index] != nullptr))) {
+        return 0;
+    }
+    if (decode_hot_plan_ready() && hot_plan_.is_hot(layer, expert)) {
+        return 0;
+    }
+    if (!unmapped_) {
+        return drop_cold_expert_pages(layer, expert);
+    }
+    // Unmapped path: still evict OS page cache via posix_fadvise(POSIX_FADV_DONTNEED) on open fds.
+    static const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
+    auto fadvise_inner = [&](int fd, uint64_t foff, uint64_t len) -> uint64_t {
+        if (fd < 0 || len == 0 || page == 0) return 0;
+        const uint64_t a = (foff + page - 1) / page * page;
+        const uint64_t b = (foff + len) / page * page;
+        if (b <= a) return 0;
+        (void) ::posix_fadvise(fd, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
+        return b - a;
+    };
+    if (role_ptr_.empty() && (size_t) layer < layer_offsets_.size() && (size_t) layer < layer_blob_bytes_.size()) {
+        const int fd = !io_fds_.empty() ? io_fds_[0] : fd_;
+        const uint64_t per = layer_blob_bytes_[(size_t) layer];
+        return fadvise_inner(fd, layer_offsets_[(size_t) layer] + (uint64_t) expert * per, per);
+    }
+    return 0;
 #else
     (void) layer; (void) expert;
     return 0;
@@ -4068,7 +6592,32 @@ bool FileExpertSource::pin_cache_complement(
                          (double) before / 1073741824.0, (double) after / 1073741824.0);
     }
 #endif
+#if defined(__linux__)
+    // Wave 5: release startup model/expert file page cache BEFORE measuring MemAvailable for budget sizing,
+    // so stale read-once pages from GPU cache fill do not artificially crush RAM residency to ~1.88 GiB.
+    {
+        static const bool pre_drop = [] {
+            const char* v = std::getenv("STRATA_PIN_PRE_DROP");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (pre_drop) {
+            (void) drop_mapped_page_cache();
+            for (const std::string& p : extra_drop_files_) {
+                const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                    ::close(fd);
+                }
+            }
+        }
+    }
+#endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    const uint64_t full_complement_bytes = bytes;
+    const ram_tuner::TunerConfig ram_cfg = ram_tuner::TunerConfig::from_env();
+    const ram_tuner::HostMemSnapshot host_snap = ram_tuner::read_host_mem_snapshot();
+    const bool constrained_host = ram_cfg.enabled && host_snap.valid &&
+                                  host_snap.mem_total_bytes < ram_tuner::kConstrainedHostThresholdBytes;
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
@@ -4089,7 +6638,9 @@ bool FileExpertSource::pin_cache_complement(
         budget_physical = physical;
         const uint64_t available = std::min(physical, budget_commit);
         const char* limit = budget_commit < physical ? "commit" : "RAM";
-        const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit, headroom_bytes);
+        const uint64_t clamp_margin = constrained_host ? ram_cfg.safety_margin_bytes : (256ull << 20);
+        const uint64_t clamped = ram_tuner::clamp_budget_with_margin(
+            budget_bytes, physical, budget_commit, headroom_bytes, clamp_margin);
         if (budget_bytes > clamped) {
             // #403: 256 MiB under the room, so the engine's own allocations after this reading still leave the
             // headroom (a budget clamped to exactly the room failed the safety check below on a reading a few MB
@@ -4341,6 +6892,9 @@ bool FileExpertSource::pin_cache_complement(
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     bool paced = false;         ///< #1250: the pages are taken in steps and page-locked afterwards
+    bool arena_mmap = false;    ///< STRATA_EXPERT_THP: allocated via 2 MiB-aligned anonymous mmap (>=24 GiB RAM)
+    uint64_t arena_mmap_bytes = 0;
+    bool arena_thp = false;
     uint64_t locked = 0;
     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
@@ -4354,9 +6908,17 @@ bool FileExpertSource::pin_cache_complement(
         else {
             if (partial_pin > 0) (void) cudaHostUnregister(arena);
             if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+#if defined(__linux__)
+            if (arena_mmap) (void) munmap(arena, (size_t) arena_mmap_bytes);
+            else std::free(arena);
+#else
             std::free(arena);
+#endif
         }
         arena = nullptr;
+        arena_mmap = false;
+        arena_mmap_bytes = 0;
+        arena_thp = false;
     };
 #if defined(__linux__)
     // #1250: the cached pages of the model files this source maps (the engine read them itself), given back
@@ -4394,9 +6956,12 @@ bool FileExpertSource::pin_cache_complement(
         // STRATA_NUMA_SPLIT placement forces the drop and the paced path whatever the guard (STRATA_PIN_GUARD=0 included)
         const uint64_t pace_reserve = [&] {
             const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
-            return v != nullptr && std::atof(v) > 0 ? (uint64_t) (std::atof(v) * 1073741824.0)
-                                                     : std::max<uint64_t>(headroom_bytes, 2ull << 30);
+            if (v != nullptr && std::atof(v) > 0) return (uint64_t) (std::atof(v) * 1073741824.0);
+            const uint64_t min_floor = constrained_host ? ram_cfg.total_startup_safety_floor_bytes() : (2ull << 30);
+            return std::max<uint64_t>(headroom_bytes, min_floor);
         }();
+        ram_tuner::LiveSwapGuard swap_guard;
+        swap_guard.arm_from_proc(pace_reserve, ram_cfg.hard_runtime_floor_bytes);
 #if defined(__linux__)
         if (pin) {
             static const int guard = [] {
@@ -4474,23 +7039,173 @@ bool FileExpertSource::pin_cache_complement(
                 std::fflush(stderr);
             }
             errno = 0;
-            if (paced) {   // page-aligned: the steps are registered on page boundaries
+#if defined(__linux__)
+            // Wave 8 Agent 03: Host-RAM THP Auto-Gate.
+            // Automatically disables STRATA_EXPERT_THP (MADV_HUGEPAGE) when total host RAM < 24 GiB
+            // (preventing 2 MiB compaction swap storms such as 142,988 pswpout / 949 ms/win on 14.7 GiB a8),
+            // and explicitly advises MADV_NOHUGEPAGE on low-RAM pageable complement slabs.
+            const pc_lock::ThpGateConfig thp_cfg = pc_lock::ThpGateConfig::from_env();
+            const pc_lock::SystemMemorySample thp_mem = pc_lock::read_proc_meminfo();
+            const pc_lock::ThpGateDecision thp_dec =
+                pc_lock::evaluate_thp_host_ram_gate(thp_cfg, thp_mem.mem_total_bytes, numa.place, bytes);
+            if (thp_dec.auto_disabled_low_ram) {
+                std::fprintf(stderr,
+                             "FileExpertSource: STRATA_EXPERT_THP=%d auto-disabled (%s: host MemTotal %.2f GiB < %.0f GiB; "
+                             "preventing 2 MiB compaction swap storm)\n",
+                             thp_cfg.thp_mode, thp_dec.reason,
+                             (double) thp_mem.mem_total_bytes / 1073741824.0,
+                             (double) thp_cfg.min_host_ram_bytes / 1073741824.0);
+            } else if (thp_dec.allowed) {
+                bool thp_ok = (thp_cfg.thp_mode >= 2);
+                if (!thp_ok) {
+                    bool sysfs_ok = false;
+                    if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
+                        char buf[128] = {};
+                        if (std::fgets(buf, sizeof(buf), f)) sysfs_ok = (std::strstr(buf, "[never]") == nullptr);
+                        std::fclose(f);
+                    }
+                    uint64_t order9_free = 0;
+                    if (sysfs_ok) {
+                        if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
+                            char line[512];
+                            while (std::fgets(line, sizeof(line), f)) {
+                                char* p = std::strstr(line, "Normal");
+                                if (!p) continue;
+                                p += 6;
+                                for (int ord = 0; ord <= 10; ++ord) {
+                                    char* end = nullptr;
+                                    unsigned long cnt = std::strtoul(p, &end, 10);
+                                    if (end == p) break;
+                                    p = end;
+                                    if (ord >= 9) order9_free += (uint64_t) cnt << (ord - 9);
+                                }
+                            }
+                            std::fclose(f);
+                        }
+                        thp_ok = (order9_free >= 16);
+                    }
+                }
+                if (thp_ok) {
+                    constexpr uint64_t kHugePage = pc_lock::kHugePageBytes;
+                    const uint64_t aligned_bytes = (bytes + kHugePage - 1) & ~(kHugePage - 1);
+                    void* raw = ::mmap(nullptr, (size_t) (aligned_bytes + kHugePage), PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (raw != MAP_FAILED) {
+                        const uintptr_t base_addr = (uintptr_t) raw;
+                        const uintptr_t aligned_addr = (base_addr + kHugePage - 1) & ~(uintptr_t) (kHugePage - 1);
+                        const size_t head = (size_t) (aligned_addr - base_addr);
+                        const size_t tail = (size_t) ((base_addr + aligned_bytes + kHugePage) - (aligned_addr + aligned_bytes));
+                        if (head > 0) (void) ::munmap(raw, head);
+                        if (tail > 0) (void) ::munmap((void*) (aligned_addr + aligned_bytes), tail);
+                        arena = (void*) aligned_addr;
+                        arena_mmap = true;
+                        arena_mmap_bytes = aligned_bytes;
+                        if (::madvise(arena, (size_t) aligned_bytes, MADV_HUGEPAGE) == 0) {
+                            arena_thp = true;
+                            std::fprintf(stderr,
+                                         "FileExpertSource: complement slab using 2 MiB THP (%.2f GiB, host RAM %.2f GiB >= %.0f GiB)\n",
+                                         (double) aligned_bytes / 1073741824.0,
+                                         (double) thp_mem.mem_total_bytes / 1073741824.0,
+                                         (double) thp_cfg.min_host_ram_bytes / 1073741824.0);
+                        } else {
+                            std::fprintf(stderr,
+                                         "FileExpertSource: WARNING: madvise(MADV_HUGEPAGE) failed (errno %d); using 4 KiB pages\n",
+                                         errno);
+                        }
+                    }
+                }
+            }
+#endif
+            if (arena == nullptr && paced) {   // page-aligned: the steps are registered on page boundaries
 #if !defined(_WIN32)
                 void* aligned = nullptr;
                 const uint64_t page = 4096;
                 if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
 #endif
 #if defined(__linux__)
-                // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
-                // takes 4 KiB pages (one call, no VMA split)
-                if (arena != nullptr && numa.place) {
+                // STRATA_NUMA_SPLIT or low-RAM (<24 GiB) host: take 4 KiB pages (no 2 MiB THP compaction).
+                if (arena != nullptr && (numa.place || thp_dec.advise_nohugepage)) {
                     if (madvise(arena, (size_t) ((bytes + page - 1) / page * page), MADV_NOHUGEPAGE) != 0)
                         std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
                                              "failed (errno %d)\n", errno);
                 }
 #endif
-            } else {
+            } else if (arena == nullptr) {
+#if defined(__linux__)
+                if (constrained_host && !pin) {
+                    // Wave 12: Evict cold mmap weight pages before allocating & touching pageable RAM slots
+                    // so kswapd never pushes anonymous complement pages to swap (pswpout == 0).
+                    drop_file_cache();
+                }
+#endif
                 arena = std::malloc((size_t) bytes);
+#if defined(__linux__)
+                if (arena != nullptr && constrained_host && !pin) {
+                    const uint64_t page = 4096;
+                    const uintptr_t p0 = ((uintptr_t) arena + page - 1) & ~(uintptr_t) (page - 1);
+                    const uintptr_t p1 = ((uintptr_t) arena + (size_t) bytes) & ~(uintptr_t) (page - 1);
+                    if (p1 > p0) (void) madvise((void*) p0, (size_t) (p1 - p0), MADV_NOHUGEPAGE);
+                    // W23-06: When fast_complement async_cold is active, synchronously zero-touch ONLY
+                    // the hot_shield prefix [0, touch_limit) under LiveSwapGuard. The cold_pool tail is
+                    // committed incrementally inside AsyncColdPoolStreamer under LiveSwapGuard, saving
+                    // ~1.5-1.8 s of single-threaded startup faults and ~4.9 GiB of startup commit peak.
+                    const auto w23_opt = strata::core::startup_load_opt::StartupLoadOptConfig::from_env();
+                    const auto w23_fcfg = fast_complement::FastComplementConfig::from_env();
+                    const bool w23_verify = (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr);
+                    const bool w23_lazy_cold = strata::core::startup_load_opt::lazy_cold_touch_active(
+                        w23_opt, w23_fcfg.enabled, w23_fcfg.async_cold, w23_verify);
+                    const uint64_t touch_limit = w23_lazy_cold
+                        ? strata::core::startup_load_opt::compute_hot_touch_limit(
+                              bytes, w23_fcfg.hot_shield_bytes, w23_opt.hot_touch_margin_bytes)
+                        : bytes;
+                    // Paced touch under strict LiveSwapGuard (MemAvailable >= pace_reserve + step && pswpout == 0).
+                    const uint64_t kStep = ram_cfg.pin_step_bytes;
+                    uint64_t got = 0;
+                    const char* stop = nullptr;
+                    while (got < touch_limit) {
+                        const uint64_t step = std::min<uint64_t>(kStep, touch_limit - got);
+                        const auto snap = ram_tuner::read_host_mem_snapshot();
+                        if (snap.valid && !swap_guard.allow_step_with_evict(
+                                snap, step,
+                                [&]() { drop_file_cache(); },
+                                []() { return ram_tuner::read_host_mem_snapshot(); }, &stop)) {
+                            break;
+                        }
+                        for (uint64_t at = got; at < got + step; at += page) ((volatile uint8_t*) arena)[at] = 0;
+                        got += step;
+                    }
+                    if (w23_lazy_cold && got >= touch_limit && touch_limit < bytes) {
+                        std::fprintf(stderr,
+                                     "FileExpertSource: w23-06 lazy cold_pool touch: touched %.2f GiB hot_shield "
+                                     "upfront, deferring %.2f GiB cold_pool to LiveSwapGuard-paced async stream\n",
+                                     (double) touch_limit / 1073741824.0,
+                                     (double) (bytes - touch_limit) / 1073741824.0);
+                    }
+                    if (got < touch_limit) {
+                        // Truncate cleanly at an expert boundary so complement never exceeds safe RAM room.
+                        uint64_t cut = got;
+                        for (size_t i = 0; i < offsets.size(); ++i) {
+                            if (offsets[i] == kNoComplement) continue;
+                            const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
+                            if (offsets[i] < got && offsets[i] + b > got) {
+                                cut = std::min(cut, offsets[i]);
+                            }
+                        }
+                        for (size_t i = 0; i < offsets.size(); ++i) {
+                            if (offsets[i] != kNoComplement && offsets[i] >= cut) offsets[i] = kNoComplement;
+                        }
+                        if (bytes > cut) {
+                            const uintptr_t r0 = ((uintptr_t) arena + (size_t) cut + page - 1) & ~(uintptr_t) (page - 1);
+                            const uintptr_t r1 = ((uintptr_t) arena + (size_t) bytes) & ~(uintptr_t) (page - 1);
+                            if (r1 > r0) (void) madvise((void*) r0, (size_t) (r1 - r0), MADV_DONTNEED);
+                        }
+                        std::fprintf(stderr, "FileExpertSource: pageable complement capped at %.2f / %.2f GiB (%s)\n",
+                                     (double) cut / 1073741824.0, (double) bytes / 1073741824.0,
+                                     stop != nullptr ? stop : "zero-swap guard");
+                        bytes = cut;
+                    }
+                }
+#endif
             }
             if (arena == nullptr) {
                 const int allocation_errno = errno;
@@ -4519,6 +7234,7 @@ bool FileExpertSource::pin_cache_complement(
                     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
                     return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
                 }();
+                uint64_t lock_end = bytes;
                 if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the
@@ -4526,7 +7242,8 @@ bool FileExpertSource::pin_cache_complement(
                     // allocated then, the driver only pins them), so a blob never straddles two registrations.  The
                     // hottest experts come first in the arena: they are the pinned ones; the rest is locked pageable
                     // memory, as when the driver refuses the page-locking.
-                    constexpr uint64_t kStep = 1ull << 30, kPage = 4096;
+                    const uint64_t kStep = constrained_host ? ram_cfg.pin_step_bytes : (256ull << 20);
+                    constexpr uint64_t kPage = 4096;
                     uint64_t got = 0;
                     const char* stop = nullptr;
                     while (got < bytes) {
@@ -4534,6 +7251,9 @@ bool FileExpertSource::pin_cache_complement(
                         uint64_t avail_now = 0;
                         if (!available_memory_bytes(avail_now) || !detail::pin_step_fits(avail_now, step, pace_reserve)) {
                             stop = "the RAM left would fall under the reserve";
+                            break;
+                        }
+                        if (constrained_host && !swap_guard.allow_proc_step(step, &stop)) {
                             break;
                         }
 #if defined(__linux__)
@@ -4583,6 +7303,7 @@ bool FileExpertSource::pin_cache_complement(
                         if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                     }
                     lock_off = partial_pin;
+                    lock_end = got;
                     char msg[240];
                     if (stop != nullptr)
                         std::snprintf(msg, sizeof msg, "WARNING: only %.2f of %.2f GiB could be page-locked (%s); the rest is "
@@ -4632,8 +7353,8 @@ bool FileExpertSource::pin_cache_complement(
                 if (!paced) lock_off = partial_pin;
                 // (paced: lock_off was set above)
                 const strata::platform::LockResult lr =
-                    lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
-                                     : strata::platform::LockResult{true, 0, ""};
+                    lock_off < lock_end ? strata::platform::lock_resident((uint8_t*) arena + lock_off, lock_end - lock_off)
+                                        : strata::platform::LockResult{true, 0, ""};
                 locked = lr.locked_bytes;
                 note += (note.empty() ? "" : "; ") + lr.note;
             }
@@ -4641,7 +7362,96 @@ bool FileExpertSource::pin_cache_complement(
         host = (const uint8_t*) arena;
     }
 
+    bool used_fast_loader = false;
+#if defined(__linux__)
+    fast_complement::CoalescedPlan pending_cold_plan;
+    fast_complement::ScopedFdSet pending_cold_fds;
+    fast_complement::FastComplementConfig fast_cfg = fast_complement::FastComplementConfig::from_env();
+    bool launch_async_cold = false;
+    if (fast_cfg.enabled && bytes > 0 && host != nullptr) {
+        const bool verify_mode = (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr);
+        const bool allow_async = fast_cfg.async_cold && !verify_mode;
+        const bool gguf_layout = !role_ptr_.empty();
+        fast_complement::ScopedFdSet hot_fds;
+        std::string fd_err;
+        bool fds_ok = false;
+        if (gguf_layout && !paths_.empty()) {
+            fds_ok = hot_fds.open_paths(paths_, fd_err, fast_cfg.use_odirect);
+        } else if (!gguf_layout && fd_ >= 0) {
+            fds_ok = hot_fds.dup_single_fd(fd_, fd_err);
+        }
+        if (fds_ok) {
+            auto part = fast_complement::partition_hot_and_cold(
+                n_layers_, n_expert_, layer_blob_bytes_, offsets,
+                fast_cfg.hot_shield_bytes, rank, allow_async);
+            auto build_spans = [&](const std::vector<uint32_t>& slots) -> std::vector<fast_complement::ReadSpan> {
+                std::vector<fast_complement::ReadSpan> spans;
+                spans.reserve(slots.size() * (gguf_layout ? 3u : 1u));
+                for (uint32_t idx : slots) {
+                    const int64_t l = static_cast<int64_t>(idx) / n_expert_;
+                    const int64_t e = static_cast<int64_t>(idx) % n_expert_;
+                    const uint64_t dst_off = offsets[idx];
+                    const uint64_t b = layer_blob_bytes_[static_cast<size_t>(l)];
+                    if (dst_off == kNoComplement || dst_off > bytes || b > bytes - dst_off) continue;
+                    uint8_t* dst = const_cast<uint8_t*>(host) + static_cast<size_t>(dst_off);
+                    if (!gguf_layout) {
+                        const uint64_t foff = layer_offsets_[static_cast<size_t>(l)] + static_cast<uint64_t>(e) * b;
+                        spans.push_back(fast_complement::ReadSpan{0, foff, b, dst, idx});
+                    } else {
+                        uint64_t at = 0;
+                        for (int r = 0; r < 3; ++r) {
+                            const size_t ri = static_cast<size_t>(3 * l + r);
+                            const int fi = role_file_[ri];
+                            const uint64_t per = role_bytes_[ri];
+                            const uint64_t foff = static_cast<uint64_t>(role_ptr_[ri] - maps_[static_cast<size_t>(fi)].base) +
+                                                  static_cast<uint64_t>(e) * per;
+                            spans.push_back(fast_complement::ReadSpan{fi, foff, per, dst + at, idx});
+                            at += per;
+                        }
+                    }
+                }
+                return spans;
+            };
+            const uint8_t spans_per_expert = gguf_layout ? 3 : 1;
+            complement_readiness_.init(offsets.size(), part.hot_slots, part.cold_slots, spans_per_expert);
+            auto hot_plan = fast_complement::build_sorted_coalesced_plan(
+                build_spans(part.hot_slots), part.hot_slots.size(),
+                fast_cfg.coalesce_gap_bytes, fast_cfg.max_chunk_bytes);
+            const auto hot_st = fast_complement::execute_coalesced_plan(
+                hot_plan, hot_fds, fast_cfg, fast_cfg.hot_io_threads, &complement_readiness_);
+            if (hot_st.failed_chunks == 0) {
+                used_fast_loader = true;
+                std::fprintf(stderr,
+                             "FileExpertSource: fast hot_shield loaded %.2f GiB (%zu experts) in %.2f s "
+                             "(%.2f GiB/s, %s, %zu -> %zu chunks, %.1fx coalesce)\n",
+                             static_cast<double>(hot_st.payload_bytes) / 1073741824.0,
+                             part.hot_slots.size(),
+                             hot_st.elapsed_ms / 1000.0,
+                             hot_st.payload_gb_s(),
+                             hot_st.used_odirect ? "O_DIRECT AIO QD=32" : "buffered pread",
+                             hot_plan.spans.size(), hot_plan.chunks.size(),
+                             hot_plan.coalesce_ratio());
+                if (!part.cold_slots.empty()) {
+                    pending_cold_plan = fast_complement::build_sorted_coalesced_plan(
+                        build_spans(part.cold_slots), part.cold_slots.size(),
+                        fast_cfg.coalesce_gap_bytes, fast_cfg.max_chunk_bytes);
+                    pending_cold_fds = std::move(hot_fds);
+                    launch_async_cold = true;
+                } else {
+                    complement_readiness_.finish_async();
+                }
+            } else {
+                std::fprintf(stderr,
+                             "FileExpertSource: fast complement hot_shield had %zu failed chunks; falling back to legacy loader\n",
+                             hot_st.failed_chunks);
+                complement_readiness_.reset();
+            }
+        }
+    }
+#endif
+
     // Copied layer by layer on a few threads: the page faults of the mapped file are the cost, and they overlap.
+    if (!used_fast_loader) {
 #if !defined(_WIN32)
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) {
@@ -4731,6 +7541,29 @@ bool FileExpertSource::pin_cache_complement(
                 return;
             }
 #endif
+            } else {
+                // GGUF in place: release this layer's mapped role pages so the copy does not bloat OS page cache
+                const uint64_t page = (uint64_t) page_size;
+                for (int r = 0; r < 3; ++r) {
+                    const size_t ri = (size_t) (3 * layer + r);
+                    if (ri >= role_ptr_.size() || ri >= role_bytes_.size() || ri >= role_file_.size()) continue;
+                    const size_t fi = (size_t) role_file_[ri];
+                    if (fi >= maps_.size() || maps_[fi].closed || maps_[fi].base == nullptr) continue;
+                    const uint8_t* rp = role_ptr_[ri];
+                    const uint64_t rlen = role_bytes_[ri] * (uint64_t) n_expert_;
+                    if (rp == nullptr || rlen == 0) continue;
+                    const uint64_t a = ((uint64_t) (uintptr_t) rp + page - 1) & ~(page - 1);
+                    const uint64_t b = ((uint64_t) (uintptr_t) rp + rlen) & ~(page - 1);
+                    if (b > a) {
+                        (void) madvise((void*) (uintptr_t) a, (size_t) (b - a), MADV_DONTNEED);
+#if !defined(__APPLE__)
+                        if (maps_[fi].fd >= 0) {
+                            const uint64_t off = (uint64_t) (rp - maps_[fi].base) + (a - (uint64_t) (uintptr_t) rp);
+                            (void) posix_fadvise(maps_[fi].fd, (off_t) off, (off_t) (b - a), POSIX_FADV_DONTNEED);
+                        }
+#endif
+                    }
+                }
             }
 #endif
             const int64_t done = layers_done.fetch_add(1) + 1;
@@ -4761,6 +7594,7 @@ bool FileExpertSource::pin_cache_complement(
         release();
         return false;
     }
+    }  // if (!used_fast_loader)
 #if defined(_WIN32)
     // The mapped pages this process touched (the GPU cache's fill and this copy) leave its working set for the
     // standby list: VirtualUnlock on pages that are not locked does exactly that (it then reports ERROR_NOT_LOCKED).
@@ -4792,6 +7626,7 @@ bool FileExpertSource::pin_cache_complement(
     complement_host_ = host;
     complement_device_ = device;
     complement_bytes_ = bytes;
+    complement_total_bytes_ = full_complement_bytes;
     complement_offsets_ = std::move(offsets);
     complement_pinned_ = (pinned_ok || partial_pin > 0) && bytes > 0;
     complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
@@ -4802,7 +7637,123 @@ bool FileExpertSource::pin_cache_complement(
     complement_lock_off_ = lock_off;
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
+    gpu_covered_mask_.assign((size_t) (n_layers_ * n_expert_), 0);
+    gpu_covered_bytes_ = 0;
+    auto mark_gpu = [&](const std::vector<std::pair<int32_t, int32_t>>& pairs) {
+        for (const auto& pr : pairs) {
+            if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+            const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+            if (gpu_covered_mask_[idx]) continue;
+            gpu_covered_mask_[idx] = 1;
+            if (idx >= complement_offsets_.size() || complement_offsets_[idx] == kNoComplement)
+                gpu_covered_bytes_ += layer_blob_bytes_[(size_t) pr.first];
+        }
+    };
+    mark_gpu(primary_gpu_pairs);
+    mark_gpu(additional_gpu_pairs);
+    complement_mmap_ = arena_mmap;
+    complement_mmap_bytes_ = arena_mmap_bytes;
+    complement_thp_ = arena_thp;
     complement_ready_ = true;
+    init_complement_water_level_pool(rank, primary_gpu_pairs, pair_slot, lend_from_slot);
+#if defined(__linux__)
+    if (launch_async_cold) {
+        if (!complement_streamer_) {
+            complement_streamer_ = std::make_unique<fast_complement::AsyncColdPoolStreamer>();
+        }
+        std::fprintf(stderr,
+                     "FileExpertSource: starting async cold_pool stream: %.2f GiB (%zu experts, %zu -> %zu chunks)\n",
+                     static_cast<double>(pending_cold_plan.payload_bytes) / 1073741824.0,
+                     pending_cold_plan.expert_count,
+                     pending_cold_plan.spans.size(),
+                     pending_cold_plan.chunks.size());
+        const auto sp_cfg = strata::core::solo_parity::SoloParityRecoveryConfig::from_env();
+        std::function<bool(uint64_t)> cold_guard_cb;
+        uint64_t cold_guard_step = ram_cfg.pin_step_bytes;
+        if (constrained_host && !pin) {
+            ram_tuner::LiveSwapGuard cold_guard;
+            const uint64_t cold_reserve = ram_tuner::compute_cold_pool_guard_reserve(headroom_bytes, ram_cfg);
+            cold_guard.arm_from_proc(cold_reserve, ram_cfg.hard_runtime_floor_bytes);
+            std::fprintf(stderr,
+                         "FileExpertSource: cold_pool LiveSwapGuard armed: reserve=%.2f GiB, hard_floor=%.2f GiB "
+                         "(headroom=%.2f GiB, reserve_fix=%d)\n",
+                         static_cast<double>(cold_reserve) / 1073741824.0,
+                         static_cast<double>(ram_cfg.hard_runtime_floor_bytes) / 1073741824.0,
+                         static_cast<double>(headroom_bytes) / 1073741824.0,
+                         ram_cfg.cold_pool_reserve_fix ? 1 : 0);
+            if (sp_cfg.cold_pool_guard_evict) {
+                std::vector<std::string> evict_paths =
+                    strata::core::solo_parity::build_cold_evict_paths(paths_, extra_drop_files_);
+                cold_guard_step = strata::core::solo_parity::cold_guard_initial_step(
+                    ram_cfg.pin_step_bytes, true);
+                const bool use_targeted_evict = ram_cfg.cold_pool_reserve_fix;
+                static const bool targeted_evict = [] {
+                    const char* v = std::getenv("STRATA_COLD_GUARD_TARGETED_EVICT");
+                    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+                }();
+                cold_guard_cb = [this, guard = cold_guard,
+                                 drop_paths = std::move(evict_paths),
+                                 use_targeted_evict,
+                                 evict_budget = uint32_t{2},
+                                 last_evict_tp = std::chrono::steady_clock::time_point{}](uint64_t step_b) mutable -> bool {
+                    const auto snap = ram_tuner::read_host_mem_snapshot();
+                    if (!snap.valid) return true;
+                    auto evict_cb = [this, &drop_paths, &last_evict_tp]() {
+                        if (targeted_evict) {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (last_evict_tp.time_since_epoch().count() != 0 &&
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_evict_tp).count() < 250) {
+                                return;
+                            }
+                            last_evict_tp = now;
+                            // W26-04: Evict ONLY cold/covered pages first, preserving warm-set file-tier experts
+                            // and STRATA_EMBED_MMAP instead of wiping the entire GGUF page cache 250-491x.
+                            if (!this->unbuffered() && this->drop_cold_pages_v2(nullptr, 256ull << 20) > 0) {
+                                return;
+                            }
+                        }
+                        for (const std::string& p : drop_paths) {
+                            const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+                            if (fd >= 0) {
+                                (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                                ::close(fd);
+                            }
+                        }
+                    };
+                    if (use_targeted_evict) {
+                        return guard.allow_step_with_targeted_evict(
+                            snap, step_b, evict_cb,
+                            []() { return ram_tuner::read_host_mem_snapshot(); },
+                            evict_budget, nullptr);
+                    }
+                    return guard.allow_step_with_evict(
+                        snap, step_b, evict_cb,
+                        []() { return ram_tuner::read_host_mem_snapshot(); },
+                        nullptr);
+                };
+            } else {
+                cold_guard_cb = [guard = cold_guard](uint64_t step_b) mutable -> bool {
+                    return guard.allow_proc_step(step_b, nullptr);
+                };
+            }
+        }
+        complement_streamer_->start(std::move(pending_cold_plan), std::move(pending_cold_fds),
+                                    fast_cfg, &complement_readiness_, true,
+                                    std::move(cold_guard_cb), cold_guard_step,
+                                    sp_cfg.cold_pool_guard_evict);
+    }
+#endif
+    {
+        const auto hcfg = strata::core::heap_compact::HeapCompactConfig::from_env();
+        if (hcfg.enabled) {
+            const uint64_t trimmed = trim_stage_buffers(hcfg.stage_buf_post_cap);
+            if (trimmed > 0) {
+                std::fprintf(stderr,
+                             "FileExpertSource: trimmed idle staging buffers after complement load (-%.1f MiB, cap=%zu)\n",
+                             (double) trimmed / (1024.0 * 1024.0), hcfg.stage_buf_post_cap);
+            }
+        }
+    }
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
@@ -4844,8 +7795,29 @@ bool FileExpertSource::pin_cache_complement(
     return true;
 }
 
+void FileExpertSource::wait_complement_async() {
+#if defined(__linux__)
+    if (complement_streamer_) complement_streamer_->wait();
+#endif
+}
+
+void FileExpertSource::stop_complement_async() {
+#if defined(__linux__)
+    if (complement_streamer_) {
+        complement_streamer_->stop();
+        complement_streamer_.reset();
+    }
+#endif
+}
+
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
+    if (!complement_readiness_.is_ready_or_inactive(index)) return nullptr;
+    if (water_shed_count_.load(std::memory_order_acquire) != 0 &&
+        index < water_slot_state_n_ &&
+        water_slot_state_[index].load(std::memory_order_acquire) != 0) {
+        return nullptr;
+    }
     return detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, nullptr);
 }
 
@@ -4853,6 +7825,18 @@ bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     return resident_blob(index) != nullptr;
+}
+
+bool FileExpertSource::has_resident_or_planned(int64_t layer, int64_t expert) const {
+    if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
+    static const bool rescue_failed = [] {
+        const char* v = std::getenv("STRATA_FAILED_COMPLEMENT_RESCUE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (rescue_failed && complement_readiness_.state_of(index) == strata::core::fast_complement::SlotState::Failed) return false;
+    return index < complement_offsets_.size() && complement_offsets_[index] != kNoComplement;
 }
 
 bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bounce) {
@@ -4900,6 +7884,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         std::string reason = "requires a fully mapped/pinned RAM complement";
         void* device = nullptr;
         if (eligible && xstage_pinned_ && cudaHostGetDevicePointer(&device, p, 0) == cudaSuccess && device) {
+            wait_complement_async();
             try {
                 std::vector<uint64_t> sizes(complement_offsets_.size(), 0);
                 for (size_t i = 0; i < sizes.size(); ++i) {
@@ -4933,16 +7918,52 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
 }
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
-    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
-        exchange_buffer(q, layer) == nullptr) return false;
-    const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    return stage_exchange_cross(layer, in, layer, out, q);
+}
+
+ExchangeRefusalReason FileExpertSource::diagnose_stage_exchange_cross(int64_t in_layer, int64_t in,
+                                                                      int64_t out_layer, int64_t out,
+                                                                      int64_t q) const {
+    ExchangeEligibilityInput ev{};
+    ev.in_layer = in_layer;
+    ev.in_expert = in;
+    ev.out_layer = out_layer;
+    ev.out_expert = out;
+    ev.n_layers = n_layers_;
+    ev.n_expert = n_expert_;
+    if (in_layer >= 0 && in_layer < n_layers_ && out_layer >= 0 && out_layer < n_layers_ &&
+        in >= 0 && in < n_expert_ && out >= 0 && out < n_expert_) {
+        ev.in_blob_bytes = layer_blob_bytes_[(size_t) in_layer];
+        ev.out_blob_bytes = layer_blob_bytes_[(size_t) out_layer];
+        ev.in_has_resident = has_resident(in_layer, in);
+        ev.out_has_resident = has_resident(out_layer, out);
+        ev.out_has_planned_or_shed = has_resident_or_planned(out_layer, out);
+        ev.exchange_rotation_active = exchange_storage_.active();
+        ev.has_exchange_buffer = exchange_buffer(q, out_layer) != nullptr;
+        const size_t i_in = (size_t) in_layer * (size_t) n_expert_ + (size_t) in;
+        const size_t i_out = (size_t) out_layer * (size_t) n_expert_ + (size_t) out;
+        ev.out_pending_or_failed = complement_readiness_.is_pending_or_failed(i_out);
+        ev.out_already_overridden = !override_.empty() && i_out < override_.size() && override_[i_out] != nullptr;
+        for (const Exchange& x : staged_) {
+            if (x.in == i_in || x.out == i_out || x.q == q) {
+                ev.staged_collision = true;
+                break;
+            }
+        }
+    }
+    return validate_exchange_eligibility(ev, adapt_exchange_safe_enabled());
+}
+
+bool FileExpertSource::stage_exchange_cross(int64_t in_layer, int64_t in, int64_t out_layer, int64_t out, int64_t q) {
+    if (diagnose_stage_exchange_cross(in_layer, in, out_layer, out, q) != ExchangeRefusalReason::None) {
+        exchange_refusals_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const size_t i_in = (size_t) in_layer * (size_t) n_expert_ + (size_t) in;
+    const size_t i_out = (size_t) out_layer * (size_t) n_expert_ + (size_t) out;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
-    if (override_[i_out] != nullptr) return false;
-    for (const Exchange& x : staged_)
-        if (x.in == i_in || x.q == q) return false;
-    override_[i_out] = exchange_buffer(q, layer);
-    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer]});
+    override_[i_out] = exchange_buffer(q, out_layer);
+    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) out_layer]});
     return true;
 }
 
@@ -5005,11 +8026,18 @@ int64_t FileExpertSource::commit_exchanges() {
 
 bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
+        (adapt_exchange_safe_enabled() && exchange_round_active_.load(std::memory_order_acquire)) ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
+    if (!complement_readiness_.is_ready_or_inactive(i_out)) return false;
+    if (water_shed_count_.load(std::memory_order_acquire) != 0 &&
+        ((i_out < water_slot_state_n_ && water_slot_state_[i_out].load(std::memory_order_acquire) != 0) ||
+         (i_in < water_slot_state_n_ && water_slot_state_[i_in].load(std::memory_order_acquire) != 0))) {
+        return false;
+    }
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
@@ -5027,11 +8055,18 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
 
 bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_t out) {
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
+        (adapt_exchange_safe_enabled() && exchange_round_active_.load(std::memory_order_acquire)) ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
+    if (!complement_readiness_.is_ready_or_inactive(i_out)) return false;
+    if (water_shed_count_.load(std::memory_order_acquire) != 0 &&
+        ((i_out < water_slot_state_n_ && water_slot_state_[i_out].load(std::memory_order_acquire) != 0) ||
+         (i_in < water_slot_state_n_ && water_slot_state_[i_in].load(std::memory_order_acquire) != 0))) {
+        return false;
+    }
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
@@ -5056,11 +8091,18 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
 // may have read `src` a while ago (149-prefetch: ram_install)
 bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src) {
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
+        (adapt_exchange_safe_enabled() && exchange_round_active_.load(std::memory_order_acquire)) ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out || src == nullptr)
         return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
+    if (!complement_readiness_.is_ready_or_inactive(i_out)) return false;
+    if (water_shed_count_.load(std::memory_order_acquire) != 0 &&
+        ((i_out < water_slot_state_n_ && water_slot_state_[i_out].load(std::memory_order_acquire) != 0) ||
+         (i_in < water_slot_state_n_ && water_slot_state_[i_in].load(std::memory_order_acquire) != 0))) {
+        return false;
+    }
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
@@ -5076,12 +8118,450 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     return true;
 }
 
+bool FileExpertSource::ram_adapt_guard_allows(uint64_t next_bytes) const {
+    const ram_tuner::TunerConfig ram_cfg = ram_tuner::TunerConfig::from_env();
+    if (!ram_cfg.enabled) return true;
+    const ram_tuner::HostMemSnapshot snap = ram_tuner::read_host_mem_snapshot();
+    if (!snap.valid) return true;
+    std::lock_guard<std::mutex> lk(ram_guard_mu_);
+    if (!ram_adapt_guard_armed_) {
+        ram_adapt_guard_.arm(ram_cfg.ram_adapt_floor_bytes, snap.pswpout,
+                             ram_cfg.ram_adapt_floor_bytes,
+                             ram_cfg.ram_adapt_check_inactive_file);
+        ram_adapt_guard_armed_ = true;
+    }
+    return ram_adapt_guard_.check_and_update(snap, next_bytes);
+}
+
+bool FileExpertSource::ram_swap_circuit_tripped() const {
+    std::lock_guard<std::mutex> lk(ram_guard_mu_);
+    return ram_adapt_guard_armed_ && ram_adapt_guard_.tripped;
+}
+
+FileExpertSource::PrefillTrimStats FileExpertSource::trim_non_essential_caches_for_prefill(
+    uint64_t target_reclaim_bytes) {
+    PrefillTrimStats st;
+    // 1. Cancel queued or completed-but-uninstalled RAM_ADAPT2 jobs and free their anonymous buffers.
+    //    Leave any in-flight state==1 job untouched so ram_worker() has zero data races.
+    {
+        std::lock_guard<std::mutex> lk(ram_mu_);
+        for (auto it = ram_jobs_.begin(); it != ram_jobs_.end();) {
+            if ((*it)->state != 1) {
+                st.ram_job_bytes_freed += (uint64_t) (*it)->buf.capacity();
+                ++st.ram_jobs_canceled;
+                it = ram_jobs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+#if defined(__linux__)
+    // 2. Drop cold file-backed page cache if mapped/buffered.
+    if (!unbuffered()) {
+        const uint64_t cap = target_reclaim_bytes > 0
+                                 ? std::max<uint64_t>(target_reclaim_bytes, 256ull << 20)
+                                 : (512ull << 20);
+        st.cold_pages_dropped = drop_cold_pages_v2(nullptr, cap);
+        if (st.cold_pages_dropped == 0 && !decode_hot_plan_ready()) {
+            st.cold_pages_dropped = drop_mapped_page_cache();
+        }
+    }
+#endif
+    // 3. Return free glibc arena pages to the kernel before prefill pinned/anon spike.
+    st.heap_trimmed = strata::core::release_free_heap();
+    return st;
+}
+
+void FileExpertSource::init_complement_water_level_pool(
+    const std::vector<std::pair<int32_t, int32_t>>* rank,
+    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
+    const std::vector<int32_t>& pair_slot,
+    int64_t lend_from_slot) {
+    std::lock_guard<std::mutex> lk(water_mu_);
+    water_hot_shield_.clear();
+    water_cold_order_.clear();
+    water_slot_state_.reset();
+    water_slot_state_n_ = 0;
+    water_cold_total_bytes_ = 0;
+    water_shed_count_.store(0, std::memory_order_relaxed);
+    water_shed_bytes_.store(0, std::memory_order_relaxed);
+    water_decode_ticks_.store(0, std::memory_order_relaxed);
+
+#if defined(__linux__)
+    // Dynamic anonymous MADV_DONTNEED water-level shedding applies only to pageable (non-pinned,
+    // non-locked, non-rotated) DDR5 complements on Linux.
+    if (!complement_ready_ || complement_host_ == nullptr || complement_pinned_ ||
+        complement_locked_ > 0 || exchange_storage_.active() || n_layers_ <= 0 || n_expert_ <= 0) {
+        return;
+    }
+    const auto wcfg = ram_tuner::WaterLevelConfig::from_env();
+    water_ctrl_.arm_from_proc(wcfg);
+    if (!wcfg.enabled) return;
+
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    water_hot_shield_.assign(total, 0);
+    water_slot_state_.reset(new std::atomic<uint8_t>[total]);
+    for (size_t i = 0; i < total; ++i) water_slot_state_[i].store(0, std::memory_order_relaxed);
+    water_slot_state_n_ = total;
+
+    // Protect all lent-slot refill experts inside hot_shield.
+    if (lend_from_slot >= 0 && pair_slot.size() == primary_gpu_pairs.size()) {
+        for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+            if (pair_slot[i] < lend_from_slot) continue;
+            const auto& pr = primary_gpu_pairs[i];
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_) {
+                water_hot_shield_[(size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second] = 1;
+            }
+        }
+    }
+
+    // Build ordered list of all DDR5-resident complement experts (hottest first if `rank` provided).
+    std::vector<size_t> resident_hottest_first;
+    resident_hottest_first.reserve(total);
+    std::vector<uint8_t> seen(total, 0);
+    if (rank != nullptr) {
+        for (const auto& pr : *rank) {
+            if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
+            const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+            if (idx >= complement_offsets_.size() || seen[idx]) continue;
+            if (complement_offsets_[idx] != kNoComplement) {
+                seen[idx] = 1;
+                resident_hottest_first.push_back(idx);
+            }
+        }
+    }
+    for (size_t idx = 0; idx < total && idx < complement_offsets_.size(); ++idx) {
+        if (!seen[idx] && complement_offsets_[idx] != kNoComplement) {
+            seen[idx] = 1;
+            resident_hottest_first.push_back(idx);
+        }
+    }
+
+    // Partition DDR5 complement into protected hot_shield (hottest prefix) vs elastic cold_pool (coldest tail).
+    const size_t n_res = resident_hottest_first.size();
+    const size_t frac_keep = (size_t) ((double) n_res * (double) wcfg.hot_shield_frac);
+    uint64_t hot_bytes = 0;
+    size_t hot_experts = 0;
+    for (size_t i = 0; i < n_res; ++i) {
+        const size_t idx = resident_hottest_first[i];
+        const uint64_t b = layer_blob_bytes_[idx / (size_t) n_expert_];
+        if (water_hot_shield_[idx] || i < frac_keep || hot_bytes < wcfg.hot_shield_min_bytes) {
+            water_hot_shield_[idx] = 1;
+            hot_bytes += b;
+            ++hot_experts;
+        }
+    }
+
+    // Coldest-first eviction order: reverse walk over non-hot_shield DDR5 complement experts.
+    water_cold_order_.reserve(n_res > hot_experts ? n_res - hot_experts : 0);
+    for (size_t i = n_res; i-- > 0;) {
+        const size_t idx = resident_hottest_first[i];
+        if (water_hot_shield_[idx]) continue;
+        water_cold_order_.push_back(idx);
+        water_cold_total_bytes_ += layer_blob_bytes_[idx / (size_t) n_expert_];
+    }
+
+    std::fprintf(stderr,
+                 "FileExpertSource: water-level controller armed (prefill_floor=%llu MiB, target=%llu MiB, "
+                 "no_shed>=%llu MiB, decode_repop>=%llu MiB, r_host_bf16=%d, hot_shield=%.2f GiB [%zu experts], "
+                 "cold_pool=%.2f GiB [%zu experts])\n",
+                 (unsigned long long) (wcfg.prefill_safe_floor_bytes >> 20),
+                 (unsigned long long) (wcfg.prefill_target_headroom_bytes >> 20),
+                 (unsigned long long) (wcfg.no_shed_ceiling_bytes >> 20),
+                 (unsigned long long) (wcfg.decode_repop_floor_bytes >> 20),
+                 wcfg.r_host_bf16 ? 1 : 0,
+                 (double) hot_bytes / 1073741824.0, hot_experts,
+                 (double) water_cold_total_bytes_ / 1073741824.0, water_cold_order_.size());
+#else
+    (void) rank; (void) primary_gpu_pairs; (void) pair_slot; (void) lend_from_slot;
+#endif
+}
+
+uint64_t FileExpertSource::shed_cold_complement_bytes(uint64_t target_bytes) {
+#if defined(__linux__)
+    if (target_bytes == 0 || !complement_ready_ || complement_host_ == nullptr ||
+        complement_pinned_ || complement_locked_ > 0 || exchange_storage_.active() || !staged_.empty()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(water_mu_);
+    if (water_cold_order_.empty() || !water_slot_state_) return 0;
+
+    static const uint64_t page = [] {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? (uint64_t) ps : 4096ull;
+    }();
+
+    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+    intervals.reserve(256);
+    uint64_t selected_bytes = 0;
+    uint64_t selected_experts = 0;
+    ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
+
+    for (const size_t idx : water_cold_order_) {
+        if (selected_bytes >= target_bytes) break;
+        if (idx >= complement_offsets_.size() || idx >= water_slot_state_n_) continue;
+        if (idx < water_hot_shield_.size() && water_hot_shield_[idx]) continue;
+        if (!override_.empty() && idx < override_.size() && override_[idx] != nullptr) continue;
+
+        const uint64_t at = complement_offsets_[idx];
+        if (at == kNoComplement || at >= complement_bytes_) continue;
+        const int64_t l = (int64_t) (idx / (size_t) n_expert_);
+        const int64_t e = (int64_t) (idx % (size_t) n_expert_);
+        const uint64_t b = layer_blob_bytes_[(size_t) l];
+        if (b == 0 || b > complement_bytes_ - at) continue;
+
+        uint8_t expected = 0;
+        if (!water_slot_state_[idx].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) continue;
+
+        if (fs != nullptr) {
+            fs->hold(l, (int32_t) e);
+            fs->unhold(l, (int32_t) e);
+        }
+        const uintptr_t base_addr = (uintptr_t) (complement_host_ + (size_t) at);
+        intervals.emplace_back(base_addr, base_addr + (uintptr_t) b);
+        selected_bytes += b;
+        ++selected_experts;
+    }
+
+    if (selected_experts == 0) return 0;
+
+    // Merge contiguous shed cold_pool intervals and shrink strictly inward to full page boundaries
+    // so MADV_DONTNEED NEVER touches any byte belonging to hot_shield or a live resident neighbor.
+    const auto ranges = ram_tuner::merge_and_align_dontneed_ranges(std::move(intervals), page);
+    uint64_t advised_bytes = 0;
+    for (const auto& r : ranges) {
+        if (r.second > r.first) {
+            if (::madvise((void*) r.first, (size_t) (r.second - r.first), MADV_DONTNEED) == 0) {
+                advised_bytes += (uint64_t) (r.second - r.first);
+            }
+        }
+    }
+
+    water_shed_count_.fetch_add(selected_experts, std::memory_order_release);
+    water_shed_bytes_.fetch_add(selected_bytes, std::memory_order_release);
+    water_ctrl_.record_shed(selected_experts, advised_bytes);
+    (void) strata::core::release_free_heap();
+    return advised_bytes;
+#else
+    (void) target_bytes;
+    return 0;
+#endif
+}
+
+bool FileExpertSource::repop_shed_expert(size_t index) {
+#if defined(__linux__)
+    if (!complement_ready_ || complement_host_ == nullptr || index >= complement_offsets_.size() ||
+        index >= water_slot_state_n_ || !water_slot_state_) {
+        return false;
+    }
+    const uint64_t at = complement_offsets_[index];
+    const int64_t layer = (int64_t) (index / (size_t) n_expert_);
+    const int64_t expert = (int64_t) (index % (size_t) n_expert_);
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    if (at == kNoComplement || at > complement_bytes_ || bytes == 0 || bytes > complement_bytes_ - at) return false;
+
+    uint8_t expected = 1;
+    if (!water_slot_state_[index].compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = copy_from_files(layer, expert, (uint8_t*) complement_host_ + (size_t) at);
+    file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                       std::memory_order_relaxed);
+    if (!ok) {
+        water_slot_state_[index].store(1, std::memory_order_release);
+        return false;
+    }
+
+    // Immediately drop clean file page-cache pages touched by copy_from_files so repop doesn't bloat page cache.
+    static const uint64_t page = [] {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? (uint64_t) ps : 4096ull;
+    }();
+    if (role_ptr_.empty() && base_ != nullptr && fd_ >= 0 && (size_t) layer < layer_offsets_.size()) {
+        const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) expert * bytes;
+        const uint64_t a = (off + page - 1) & ~(page - 1);
+        const uint64_t b = (off + bytes) & ~(page - 1);
+        if (b > a && b <= mapped_bytes_) {
+            (void) ::madvise((void*) (base_ + (size_t) a), (size_t) (b - a), MADV_DONTNEED);
+            (void) ::posix_fadvise(fd_, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
+        }
+    }
+
+    water_slot_state_[index].store(0, std::memory_order_release);
+    water_shed_count_.fetch_sub(1, std::memory_order_release);
+    water_shed_bytes_.fetch_sub(bytes, std::memory_order_release);
+    water_ctrl_.record_repop(1, bytes);
+    return true;
+#else
+    (void) index;
+    return false;
+#endif
+}
+
+bool FileExpertSource::try_lazy_repop_on_demand(int64_t layer, int64_t expert) {
+#if defined(__linux__)
+    if (!complement_ready_ || water_shed_count_.load(std::memory_order_acquire) == 0 ||
+        zs_v2_in_prefill_.load(std::memory_order_relaxed) || layer < 0 || layer >= n_layers_ ||
+        expert < 0 || expert >= n_expert_) {
+        return false;
+    }
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (idx >= water_slot_state_n_ || !water_slot_state_ ||
+        water_slot_state_[idx].load(std::memory_order_acquire) != 1) {
+        return false;
+    }
+    const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    const auto snap = ram_tuner::read_host_mem_snapshot();
+    if (!water_ctrl_.allow_on_demand_repop(snap, bytes)) return false;
+    return repop_shed_expert(idx);
+#else
+    (void) layer; (void) expert;
+    return false;
+#endif
+}
+
+uint64_t FileExpertSource::ensure_prefill_water_level(int64_t super_tokens, int32_t active_batch) {
+#if defined(__linux__)
+    if (!complement_ready_ || complement_pinned_ || complement_locked_ > 0 ||
+        exchange_storage_.active() || water_cold_total_bytes_ == 0) {
+        return 0;
+    }
+    const auto snap = ram_tuner::read_host_mem_snapshot();
+    const uint64_t shed_b = water_shed_bytes_.load(std::memory_order_acquire);
+    const uint64_t res_cold_b = water_cold_total_bytes_ > shed_b ? (water_cold_total_bytes_ - shed_b) : 0;
+    const auto dec = water_ctrl_.evaluate_prefill_superchunk(snap, super_tokens, active_batch, res_cold_b);
+    if (dec.action != ram_tuner::WaterLevelAction::ShedColdPool || dec.bytes_to_shed == 0) return 0;
+
+    const uint64_t freed = shed_cold_complement_bytes(dec.bytes_to_shed);
+    if (freed > 0) {
+        const auto after = ram_tuner::read_host_mem_snapshot();
+        std::fprintf(stderr,
+                     "FileExpertSource: water-level prefill shed %.1f MiB cold_pool (S=%lld, B=%d, reason=%s, "
+                     "MemAvail %.0f->%.0f MiB, shed_total=%llu experts, pswpout_delta=%llu)\n",
+                     (double) freed / 1048576.0, (long long) super_tokens, (int) active_batch,
+                     dec.reason,
+                     (double) snap.mem_avail_bytes / 1048576.0,
+                     (double) after.mem_avail_bytes / 1048576.0,
+                     (unsigned long long) water_shed_count_.load(std::memory_order_relaxed),
+                     (unsigned long long) dec.pswpout_delta);
+    }
+    return freed;
+#else
+    (void) super_tokens; (void) active_batch;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::ensure_anon_alloc_water_level(uint64_t alloc_bytes, const char* reason_tag) {
+#if defined(__linux__)
+    if (alloc_bytes == 0 || !complement_ready_ || complement_pinned_ || complement_locked_ > 0 ||
+        exchange_storage_.active() || water_cold_total_bytes_ == 0) {
+        return 0;
+    }
+    const auto snap = ram_tuner::read_host_mem_snapshot();
+    const uint64_t shed_b = water_shed_bytes_.load(std::memory_order_acquire);
+    const uint64_t res_cold_b = water_cold_total_bytes_ > shed_b ? (water_cold_total_bytes_ - shed_b) : 0;
+    const auto dec = water_ctrl_.evaluate_anon_alloc(snap, alloc_bytes, res_cold_b);
+    if (dec.action != ram_tuner::WaterLevelAction::ShedColdPool || dec.bytes_to_shed == 0) return 0;
+
+    const uint64_t freed = shed_cold_complement_bytes(dec.bytes_to_shed);
+    if (freed > 0) {
+        const auto after = ram_tuner::read_host_mem_snapshot();
+        std::fprintf(stderr,
+                     "FileExpertSource: water-level %s shed %.1f MiB cold_pool (alloc=%.1f MiB, reason=%s, "
+                     "MemAvail %.0f->%.0f MiB, shed_total=%llu experts, pswpout_delta=%llu)\n",
+                     reason_tag != nullptr ? reason_tag : "anon-alloc",
+                     (double) freed / 1048576.0,
+                     (double) alloc_bytes / 1048576.0,
+                     dec.reason,
+                     (double) snap.mem_avail_bytes / 1048576.0,
+                     (double) after.mem_avail_bytes / 1048576.0,
+                     (unsigned long long) water_shed_count_.load(std::memory_order_relaxed),
+                     (unsigned long long) dec.pswpout_delta);
+    }
+    return freed;
+#else
+    (void) alloc_bytes; (void) reason_tag;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::decode_water_level_tick(int32_t active_batch) {
+#if defined(__linux__)
+    (void) active_batch;
+    if (!complement_ready_ || complement_pinned_ || complement_locked_ > 0 ||
+        exchange_storage_.active() || water_cold_total_bytes_ == 0 ||
+        (adapt_exchange_safe_enabled() && exchange_round_active_.load(std::memory_order_acquire))) {
+        return 0;
+    }
+    const auto wcfg = water_ctrl_.config();
+    if (!wcfg.enabled) return 0;
+    const uint64_t tick = water_decode_ticks_.fetch_add(1, std::memory_order_relaxed);
+    if ((tick % std::max<uint32_t>(1u, wcfg.decode_check_interval)) != 0) return 0;
+
+    const auto snap = ram_tuner::read_host_mem_snapshot();
+    const uint64_t shed_n = water_shed_count_.load(std::memory_order_acquire);
+    const uint64_t shed_b = water_shed_bytes_.load(std::memory_order_acquire);
+    const uint64_t res_cold_b = water_cold_total_bytes_ > shed_b ? (water_cold_total_bytes_ - shed_b) : 0;
+    const uint64_t blob_b = !layer_blob_bytes_.empty() ? layer_blob_bytes_[0] : 0;
+    const auto dec = water_ctrl_.evaluate_decode_tick(snap, res_cold_b, shed_n, blob_b);
+
+    if (dec.action == ram_tuner::WaterLevelAction::ShedColdPool && dec.bytes_to_shed > 0) {
+        const uint64_t freed = shed_cold_complement_bytes(dec.bytes_to_shed);
+        if (freed > 0) {
+            const auto after = ram_tuner::read_host_mem_snapshot();
+            std::fprintf(stderr,
+                         "FileExpertSource: water-level decode shed %.1f MiB cold_pool (%s, MemAvail %.0f->%.0f MiB)\n",
+                         (double) freed / 1048576.0, dec.reason,
+                         (double) snap.mem_avail_bytes / 1048576.0,
+                         (double) after.mem_avail_bytes / 1048576.0);
+        }
+        return freed;
+    }
+
+    if (dec.action == ram_tuner::WaterLevelAction::RepopColdPool && dec.max_experts_to_repop > 0) {
+        // Re-populate hottest-first among shed cold_pool experts (reverse walk of water_cold_order_).
+        std::vector<size_t> to_repop;
+        to_repop.reserve((size_t) dec.max_experts_to_repop);
+        {
+            std::lock_guard<std::mutex> lk(water_mu_);
+            for (size_t i = water_cold_order_.size(); i-- > 0 && to_repop.size() < (size_t) dec.max_experts_to_repop;) {
+                const size_t idx = water_cold_order_[i];
+                if (idx < water_slot_state_n_ && water_slot_state_[idx].load(std::memory_order_acquire) == 1) {
+                    to_repop.push_back(idx);
+                }
+            }
+        }
+        uint64_t repop_bytes = 0;
+        for (const size_t idx : to_repop) {
+            const auto cur = ram_tuner::read_host_mem_snapshot();
+            const uint64_t b = layer_blob_bytes_[idx / (size_t) n_expert_];
+            if (!water_ctrl_.allow_on_demand_repop(cur, b)) break;
+            if (repop_shed_expert(idx)) repop_bytes += b;
+        }
+        return repop_bytes;
+    }
+    return 0;
+#else
+    (void) active_batch;
+    return 0;
+#endif
+}
+
 // ---- 149-prefetch: staged promotions.  The read of `in` runs on this source's own thread (one at a time: the drive's
 // queue stays the decode's first); the install is the decode thread's (ram_install, at a window boundary).
 bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
     if (!complement_ready_ || complement_host_ == nullptr || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
         in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
+    // W24-06: Reject incoming experts that already own a complement table slot (e.g., water-shed or
+    // still-streaming cold_pool) because install_resident() must reject them; avoids wasted NVMe reads.
+    if (has_resident_or_planned(layer, in)) return false;
+    // Dedicated in-place RAM_ADAPT2 MemAvailable floor + strict latched pswpout circuit-breaker gate.
+    const uint64_t need_bytes = (size_t) layer < layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) layer] : 0;
+    if (!ram_adapt_guard_allows(need_bytes)) return false;
+    const uint64_t max_q_bytes = ram_tuner::TunerConfig::from_env().ram_adapt_max_queue_bytes;
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
         static const size_t cap = [] {
@@ -5089,8 +8569,12 @@ bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
             return v != nullptr ? (size_t) std::max(1, std::atoi(v)) : (size_t) 64;
         }();
         if (ram_jobs_.size() >= cap) return false;
-        for (const auto& j : ram_jobs_)
+        uint64_t queued_bytes = 0;
+        for (const auto& j : ram_jobs_) {
             if (j->layer == layer && (j->in == in || j->out == out || j->in == out || j->out == in)) return false;
+            if ((size_t) j->layer < layer_blob_bytes_.size()) queued_bytes += layer_blob_bytes_[(size_t) j->layer];
+        }
+        if (max_q_bytes > 0 && queued_bytes + need_bytes > max_q_bytes) return false;
         auto j = std::make_unique<RamJob>();
         j->layer = layer; j->in = in; j->out = out; j->state = 0;
         ram_jobs_.push_back(std::move(j));
@@ -5112,6 +8596,17 @@ bool FileExpertSource::ram_queued(int64_t layer, int64_t expert) const {
 
 void FileExpertSource::ram_worker() {
     strata::platform::name_this_thread("strata-ram");
+    const ram_tuner::TunerConfig ram_cfg = ram_tuner::TunerConfig::from_env();
+    {
+        const ram_tuner::HostMemSnapshot init_snap = ram_tuner::read_host_mem_snapshot();
+        std::lock_guard<std::mutex> lk(ram_guard_mu_);
+        if (!ram_adapt_guard_armed_) {
+            ram_adapt_guard_.arm(ram_cfg.ram_adapt_floor_bytes, init_snap.pswpout,
+                                 ram_cfg.ram_adapt_floor_bytes,
+                                 ram_cfg.ram_adapt_check_inactive_file);
+            ram_adapt_guard_armed_ = true;
+        }
+    }
     for (;;) {
         RamJob* job = nullptr;
         {
@@ -5128,11 +8623,87 @@ void FileExpertSource::ram_worker() {
             job->state = 1;
         }
         const uint64_t bytes = layer_blob_bytes_[(size_t) job->layer];
-        job->buf.resize((size_t) bytes);
-        const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = copy_from_files(job->layer, job->in, job->buf.data());
-        file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                           std::memory_order_relaxed);
+        bool ok = false;
+        bool allow_read = !ram_cfg.enabled;
+        if (ram_cfg.enabled) {
+            const ram_tuner::HostMemSnapshot pre = ram_tuner::read_host_mem_snapshot();
+            if (!pre.valid) {
+                allow_read = true;
+            } else {
+                bool tripped_now = false;
+                {
+                    std::lock_guard<std::mutex> lk(ram_guard_mu_);
+                    allow_read = ram_adapt_guard_.check_and_update(pre, bytes);
+                    tripped_now = ram_adapt_guard_.tripped;
+                }
+                if (!allow_read && !tripped_now) {
+#if defined(__linux__)
+                    // Evict cold mmap pages when MemAvailable is tight (never bypassing a tripped pswpout breaker).
+                    if (!unbuffered()) (void) drop_cold_pages_v2(nullptr, 256ull << 20);
+#endif
+                    const ram_tuner::HostMemSnapshot post = ram_tuner::read_host_mem_snapshot();
+                    if (post.valid) {
+                        std::lock_guard<std::mutex> lk(ram_guard_mu_);
+                        allow_read = ram_adapt_guard_.check_and_update(post, bytes);
+                    }
+                }
+            }
+        }
+        if (allow_read) {
+            static const bool reuse_buf = [] {
+                const char* v = std::getenv("STRATA_RAM_ADAPT_BUF_REUSE");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            if (reuse_buf && job->buf.empty()) {
+                std::lock_guard<std::mutex> lk(ram_mu_);
+                if (!ram_buf_pool_.empty()) {
+                    job->buf = std::move(ram_buf_pool_.back());
+                    ram_buf_pool_.pop_back();
+                }
+            }
+            job->buf.resize((size_t) bytes);
+            const auto t0 = std::chrono::steady_clock::now();
+            ok = copy_from_files(job->layer, job->in, job->buf.data());
+            file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                               std::memory_order_relaxed);
+#if defined(__linux__)
+            // Drop clean page-cache pages touched by background promotion so ram_adapt2 never bloats page cache or triggers pswpout.
+            // Wave 90: Always run MADV_DONTNEED/POSIX_FADV_DONTNEED (reverted W88/W89 skip guard; W89 16 MiB anonymous NativeEmbed hot-row cache is immune).
+            if (ok && ram_cfg.enabled) {
+                const long ps = sysconf(_SC_PAGESIZE);
+                const uint64_t page = ps > 0 ? (uint64_t) ps : 4096ull;
+                if (role_ptr_.empty() && base_ != nullptr && fd_ >= 0 &&
+                    (size_t) job->layer < layer_offsets_.size()) {
+                    const uint64_t off = layer_offsets_[(size_t) job->layer] + (uint64_t) job->in * bytes;
+                    const uint64_t a = (off + page - 1) & ~(page - 1);
+                    const uint64_t b = (off + bytes) & ~(page - 1);
+                    if (b > a && b <= mapped_bytes_) {
+                        (void) madvise((void*) (base_ + (size_t) a), (size_t) (b - a), MADV_DONTNEED);
+                        (void) posix_fadvise(fd_, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
+                    }
+                } else if (!role_ptr_.empty()) {
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t ri = (size_t) (3 * job->layer + r);
+                        if (ri >= role_ptr_.size() || ri >= role_bytes_.size() || ri >= role_file_.size()) continue;
+                        const size_t fi = (size_t) role_file_[ri];
+                        if (fi >= maps_.size() || maps_[fi].closed || maps_[fi].base == nullptr) continue;
+                        const uint8_t* rp = role_ptr_[ri] + (size_t) job->in * (size_t) role_bytes_[ri];
+                        const uint64_t rlen = role_bytes_[ri];
+                        if (rp == nullptr || rlen == 0) continue;
+                        const uint64_t a = ((uint64_t) (uintptr_t) rp + page - 1) & ~(page - 1);
+                        const uint64_t b = ((uint64_t) (uintptr_t) rp + rlen) & ~(page - 1);
+                        if (b > a) {
+                            (void) madvise((void*) (uintptr_t) a, (size_t) (b - a), MADV_DONTNEED);
+                            if (maps_[fi].fd >= 0) {
+                                const uint64_t off = (uint64_t) (rp - maps_[fi].base) + (a - (uint64_t) (uintptr_t) rp);
+                                (void) posix_fadvise(maps_[fi].fd, (off_t) off, (off_t) (b - a), POSIX_FADV_DONTNEED);
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+        }
         if (ok) {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
             ram_staged_reads_.fetch_add(1, std::memory_order_relaxed);
@@ -5162,6 +8733,19 @@ int64_t FileExpertSource::ram_install(const int32_t* host_res, int64_t n_expert)
         if (install_resident(j->layer, j->in, j->out, j->buf.data())) ++n;
         else ram_install_skips_.fetch_add(1, std::memory_order_relaxed);
     }
+    static const bool reuse_buf = [] {
+        const char* v = std::getenv("STRATA_RAM_ADAPT_BUF_REUSE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (reuse_buf && !done.empty()) {
+        std::lock_guard<std::mutex> lk(ram_mu_);
+        for (auto& j : done) {
+            if (ram_buf_pool_.size() >= 4) break;
+            if (!j->buf.empty() && j->buf.capacity() <= (4ull << 20)) {
+                ram_buf_pool_.push_back(std::move(j->buf));
+            }
+        }
+    }
     return n;
 }
 
@@ -5174,6 +8758,7 @@ void FileExpertSource::ram_stop() {
     if (ram_thread_.joinable()) ram_thread_.join();
     std::lock_guard<std::mutex> lk(ram_mu_);
     ram_jobs_.clear();
+    ram_buf_pool_.clear();
     ram_quit_ = false;
 }
 
@@ -5276,6 +8861,10 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     bool from_files = true;
     if (complement_ready_) {
         result = resident_blob(index);
+        if (result == nullptr && water_shed_count_.load(std::memory_order_acquire) != 0 &&
+            try_lazy_repop_on_demand(layer, expert)) {
+            result = resident_blob(index);
+        }
         if (result != nullptr) {
             ram_reads_.fetch_add(1, std::memory_order_relaxed);
             from_files = false;
@@ -5285,7 +8874,10 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
-        if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
+        if (const uint8_t* ring_p = lookup_cold_ring_ptr(layer, expert); ring_p != nullptr) {
+            result = ring_p;
+            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+        } else if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
             result = io_blob(layer, expert);              // staged when it had to be read, the mapping when cached
         } else if (staged()) {
             result = staged_blob(layer, expert);          // counts its bytes
@@ -5316,6 +8908,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
+    if (!complement_readiness_.is_ready_or_inactive(at_index)) return false;
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
@@ -5495,6 +9088,587 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+bool cpu_expert_batch_dedup_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_CPU_EXPERT_BATCH_DEDUP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+#if defined(__linux__)
+namespace {
+
+inline bool decode_igpu_batched_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_DECODE_IGPU_BATCHED");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        const char* t = std::getenv("STRATA_DECODE_IGPU_TRI_HETERO");
+        return t != nullptr && t[0] != '\0' && std::atoi(t) != 0;
+    }();
+    return enabled;
+}
+
+inline bool decode_igpu_native_dq_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_DECODE_IGPU_NATIVE_DEQUANT");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return decode_igpu_batched_enabled();
+    }();
+    return enabled;
+}
+
+inline bool decode_igpu_any_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_DECODE_IGPU_EXPERTS");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return decode_igpu_batched_enabled() || decode_igpu_native_dq_enabled();
+    }();
+    return enabled;
+}
+
+// Wave 12: Unified Radeon 780M + Ryzen AVX-512 cooperative dispatch helper.
+// Shared across PINGPONG=0 (expert_pool_dispatch_multi, npend==0 AND npend>0 cold-overlap)
+// and PINGPONG=1 (expert_pool_dispatch_dual), with Linux mmap zc_roles[3] support and live telemetry.
+void run_igpu_or_cpu_multi(
+    ExpertDispatch& d,
+    const strata::kernels::cpu::ExpertLayout& lay,
+    int64_t layer,
+    int njobs,
+    bool native,
+    strata::kernels::cpu::NativeArithmetic arithmetic,
+    const float* const* job_x_ptrs,
+    const int32_t* job_eids,
+    const std::array<const uint8_t*, 3>* job_zc_roles,
+    bool allow_lpt_sort_on_cpu_only)
+{
+    using namespace strata::kernels::cpu;
+    if (njobs <= 0) return;
+
+    const bool decode_igpu_batched = decode_igpu_batched_enabled();
+    const bool decode_igpu_native_dq = decode_igpu_native_dq_enabled();
+    const bool decode_igpu_on = decode_igpu_any_enabled();
+
+    bool ran_coop = false;
+    if (decode_igpu_on && native && arithmetic == NativeArithmetic::Default &&
+        job_x_ptrs != nullptr && job_eids != nullptr) {
+        using IgpuH = strata::prefill::Igpu780mHelper;
+        using IgpuGate = strata::prefill::IgpuDispatchGate;
+        using IgpuSync = strata::prefill::IgpuSyncMode;
+        using IgpuReject = strata::prefill::IgpuBatchReject;
+
+        static const IgpuGate igpu_gate = [&] {
+            IgpuGate g{};
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_MIN_NT"); v && v[0]) {
+                g.min_nt = std::clamp(std::atoi(v), 1, IgpuH::kDecodeMaxNt);
+            } else {
+                g.min_nt = decode_igpu_batched ? 2 : (decode_igpu_native_dq ? 4 : 8);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_MIN_JOBS"); v && v[0]) {
+                g.min_jobs = std::max(1, std::atoi(v));
+            } else {
+                g.min_jobs = decode_igpu_batched ? 3 : 4;
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_ROW_TRIGGER"); v && v[0]) {
+                g.row_trigger = std::max(1, std::atoi(v));
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_BURST_MIN_JOBS"); v && v[0]) {
+                g.burst_min_jobs = std::max(3, std::atoi(v));
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_MIN_NT_PAIR"); v && v[0]) {
+                g.min_nt_pair = std::clamp(std::atoi(v), 1, IgpuH::kDecodeMaxNt);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_PAIR_MIN_MAX_NT"); v && v[0]) {
+                g.pair_min_max_nt = std::clamp(std::atoi(v), 0, IgpuH::kDecodeMaxNt);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_PAIR_MIN_SUM_NT"); v && v[0]) {
+                g.pair_min_sum_nt = std::max(1, std::atoi(v));
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_COOP_CPU_THREADS"); v && v[0]) {
+                g.coop_cpu_threads = std::clamp(std::atoi(v), 0, 32);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_MIN_SUM_NT"); v && v[0]) {
+                g.min_sum_nt = std::max(1, std::atoi(v));
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_SOLO_MIN_NT"); v && v[0]) {
+                g.solo_min_nt = std::clamp(std::atoi(v), 0, IgpuH::kDecodeMaxNt);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_MIN_PROFIT_US"); v && v[0]) {
+                g.min_profit_us = std::clamp(std::atof(v), 0.0, 200.0);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_UMA_CONTENTION"); v && v[0]) {
+                g.uma_contention = std::clamp(std::atof(v), 1.0, 1.5);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_SYNC_MODE"); v && v[0]) {
+                if (std::strcmp(v, "poll") == 0 || std::strcmp(v, "0") == 0) {
+                    g.sync_mode = IgpuSync::Poll;
+                } else if (std::strcmp(v, "fence") == 0 || std::strcmp(v, "sync") == 0 || std::strcmp(v, "2") == 0) {
+                    g.sync_mode = IgpuSync::Fence;
+                } else {
+                    g.sync_mode = IgpuSync::UmaRing;
+                }
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_POLL_US"); v && v[0]) {
+                g.poll_spin_us = std::clamp(std::atoi(v), 0, 5000);
+            }
+            if (const char* v = std::getenv("STRATA_DECODE_IGPU_EVENT_EVERY"); v && v[0]) {
+                g.event_sample_every = std::clamp(std::atoi(v), 0, 256);
+            }
+            return g;
+        }();
+        const int igpu_min_nt = igpu_gate.min_nt;
+        const int igpu_min_jobs = igpu_gate.min_jobs;
+        static const int igpu_batch_max_experts = [] {
+            const char* v = std::getenv("STRATA_DECODE_IGPU_BATCH_MAX_EXPERTS");
+            const int val = (v && v[0]) ? std::atoi(v) : 12;
+            return std::clamp(val, 1, IgpuH::kDecodeMaxBatchExperts);
+        }();
+        static const bool igpu_double_buf = [] {
+            const char* v = std::getenv("STRATA_DECODE_IGPU_DOUBLE_BUF");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        static const double igpu_ema_alpha = [] {
+            const char* v = std::getenv("STRATA_DECODE_IGPU_EMA_ALPHA");
+            return (v && v[0]) ? std::clamp(std::atof(v), 0.02, 0.50) : 0.15;
+        }();
+        static const bool igpu_stats = [] {
+            const char* v = std::getenv("STRATA_DECODE_IGPU_STATS");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        static const double igpu_max_us_per_exp = [] {
+            const char* v = std::getenv("STRATA_DECODE_IGPU_MAX_US_PER_EXP");
+            if (v && v[0]) return std::max(0.0, std::atof(v));
+            return strata::prefill::IgpuLatencyCircuitBreaker::kDefaultMaxUsPerExp;
+        }();
+        static const bool igpu_mincore_check = IgpuH::mincore_check_enabled();
+        static thread_local strata::prefill::IgpuLatencyCircuitBreaker igpu_breaker(
+            igpu_max_us_per_exp, strata::prefill::IgpuLatencyCircuitBreaker::kDefaultWindow);
+
+        if (igpu_breaker.tripped()) {
+            ++d.igpu_skip_breaker;
+            // Bypass 780M in O(1): 100% lossless CPU pool fallback below
+            if (allow_lpt_sort_on_cpu_only && njobs > 1) {
+                std::stable_sort(d.jobs_multi.begin(), d.jobs_multi.begin() + njobs,
+                                 [](const ExpertJobMulti& a, const ExpertJobMulti& b) { return a.nt > b.nt; });
+            }
+            d.pool->run_split_multi_native(lay.fmt[(size_t) layer], d.jobs_multi.data(), njobs, arithmetic);
+            return;
+        }
+
+        struct CoalGroup {
+            const uint8_t* blob = nullptr;
+            const NativeFmt* fmt = nullptr;
+            const uint8_t* zc_roles[3] = {nullptr, nullptr, nullptr};
+            int32_t eid = -1;
+            int nt = 0;
+            int first_src = 0;
+            int src_count = 0;
+            int row_off = 0;
+        };
+        static thread_local std::vector<CoalGroup> coal_groups;
+        static thread_local std::vector<int> coal_src_idx;
+        static thread_local std::vector<const float*> coal_x_rows;
+        static thread_local std::vector<float*> coal_out_rows;
+
+        int fast_max_nt = 0;
+        int fast_sum_nt = 0;
+        bool need_coalesce = false;
+        for (int ji = 0; ji < njobs; ++ji) {
+            const int jnt = d.jobs_multi[(size_t) ji].nt;
+            if (jnt > fast_max_nt) fast_max_nt = jnt;
+            fast_sum_nt += jnt;
+            if (jnt == MAXT) need_coalesce = true;
+        }
+
+        const bool fast_bypass = !need_coalesce &&
+            (decode_igpu_batched ? igpu_gate.quick_reject(njobs, fast_max_nt, fast_sum_nt)
+                                 : (njobs < igpu_min_jobs || fast_max_nt < igpu_min_nt));
+
+        if (fast_bypass) {
+            ++d.igpu_skip_gate;
+        } else {
+            auto& igpu = IgpuH::instance();
+            if (!igpu.ready()) {
+                ++d.igpu_skip_init;
+            } else {
+                static bool logged_once = false;
+                if (!logged_once) {
+                    logged_once = true;
+                    const char* smode = (igpu_gate.sync_mode == IgpuSync::UmaRing) ? "uma_ring"
+                                      : (igpu_gate.sync_mode == IgpuSync::Fence)   ? "fence"
+                                                                                   : "poll";
+                    std::fprintf(stderr,
+                        "strata decode: Radeon 780M cooperative expert offload armed (%s, zerocopy=%s, uma_ring=%s, zc_mmap=on, native_dequant=%s, batched=%s, double_buf=%s, sync=%s, min_nt=%d, min_sum_nt=%d, min_jobs=%d, max_experts=%d, mincore=%s, max_us_per_exp=%.0f)\n",
+                        igpu.device_name(), igpu.zerocopy_ready() ? "on" : "off",
+                        igpu.uma_ring_ready() ? "on" : "off",
+                        (decode_igpu_native_dq && igpu.native_dequant_ready()) ? "on" : "off",
+                        (decode_igpu_batched && igpu.batched_native_ready()) ? "on" : "off",
+                        igpu_double_buf ? "on" : "off", smode,
+                        igpu_gate.min_nt, igpu_gate.min_sum_nt,
+                        igpu_gate.min_jobs, igpu_batch_max_experts,
+                        igpu_mincore_check ? "on" : "off", igpu_max_us_per_exp);
+                }
+
+                static thread_local std::vector<ExpertJobMulti> cpu_split_jobs;
+                static thread_local std::vector<ExpertJobMulti> ig_fallback_jobs;
+
+                if (decode_igpu_batched && igpu.batched_native_ready()) {
+                    static thread_local strata::prefill::IgpuOnlineLoadBalancer igpu_lb(igpu_ema_alpha);
+                    static thread_local uint64_t poll_hits = 0;
+                    static thread_local uint64_t fence_falls = 0;
+                    constexpr int kMaxHintLayers = 128;
+                    static thread_local int32_t igpu_hint_eids[kMaxHintLayers][IgpuH::kDecodeMaxBatchExperts]{};
+                    static thread_local int igpu_hint_n[kMaxHintLayers]{};
+                    static thread_local std::vector<int> sorted_idx;
+                    static thread_local std::vector<int> sorted_nt;
+
+                    coal_groups.clear();
+                    coal_src_idx.clear();
+                    coal_x_rows.clear();
+                    coal_out_rows.clear();
+                    coal_groups.reserve((size_t) njobs);
+                    coal_src_idx.reserve((size_t) njobs);
+                    coal_x_rows.reserve((size_t) fast_sum_nt);
+                    coal_out_rows.reserve((size_t) fast_sum_nt);
+
+                    auto copy_zc = [&](CoalGroup& g, int ji) {
+                        if (job_zc_roles != nullptr) {
+                            g.zc_roles[0] = job_zc_roles[(size_t) ji][0];
+                            g.zc_roles[1] = job_zc_roles[(size_t) ji][1];
+                            g.zc_roles[2] = job_zc_roles[(size_t) ji][2];
+                        }
+                    };
+
+                    if (!need_coalesce) {
+                        for (int ji = 0; ji < njobs; ++ji) {
+                            const ExpertJobMulti& jb = d.jobs_multi[(size_t) ji];
+                            CoalGroup g{};
+                            g.blob = jb.blob;
+                            g.fmt = jb.fmt;
+                            copy_zc(g, ji);
+                            g.eid = job_eids[(size_t) ji];
+                            g.nt = jb.nt;
+                            g.first_src = (int) coal_src_idx.size();
+                            g.src_count = 1;
+                            g.row_off = (int) coal_x_rows.size();
+                            coal_src_idx.push_back(ji);
+                            const float* const* xptr = job_x_ptrs + (size_t) ji * (size_t) MAXT;
+                            for (int m = 0; m < jb.nt; ++m) {
+                                coal_x_rows.push_back(xptr[m]);
+                                coal_out_rows.push_back(jb.out[m]);
+                            }
+                            coal_groups.push_back(g);
+                        }
+                    } else {
+                        static thread_local std::vector<uint8_t> used_job;
+                        used_job.assign((size_t) njobs, 0u);
+                        for (int ji = 0; ji < njobs; ++ji) {
+                            if (used_job[(size_t) ji]) continue;
+                            const ExpertJobMulti& jb0 = d.jobs_multi[(size_t) ji];
+                            CoalGroup g{};
+                            g.blob = jb0.blob;
+                            g.fmt = jb0.fmt;
+                            copy_zc(g, ji);
+                            g.eid = job_eids[(size_t) ji];
+                            g.first_src = (int) coal_src_idx.size();
+                            g.row_off = (int) coal_x_rows.size();
+                            for (int k2 = ji; k2 < njobs; ++k2) {
+                                if (used_job[(size_t) k2]) continue;
+                                const ExpertJobMulti& jbk = d.jobs_multi[(size_t) k2];
+                                if (jbk.blob == jb0.blob && jbk.fmt == jb0.fmt &&
+                                    g.nt + jbk.nt <= IgpuH::kDecodeMaxNt) {
+                                    used_job[(size_t) k2] = 1u;
+                                    coal_src_idx.push_back(k2);
+                                    ++g.src_count;
+                                    const float* const* xptr = job_x_ptrs + (size_t) k2 * (size_t) MAXT;
+                                    for (int m = 0; m < jbk.nt; ++m) {
+                                        coal_x_rows.push_back(xptr[m]);
+                                        coal_out_rows.push_back(jbk.out[m]);
+                                    }
+                                    g.nt += jbk.nt;
+                                }
+                            }
+                            coal_groups.push_back(g);
+                        }
+                    }
+
+                    const int n_coal = (int) coal_groups.size();
+                    const auto& lfmt = lay.fmt[(size_t) layer];
+                    // Wave 14: Partition DDR5-resident candidates (mincore verified) ahead of any non-resident/swapped
+                    // experts so 780M NEVER touches a cold NVMe or swapped-out page inside the timed launch window.
+                    static thread_local std::vector<uint8_t> coal_res;
+                    coal_res.resize((size_t) n_coal);
+                    int n_res_coal = 0;
+                    for (int ci = 0; ci < n_coal; ++ci) {
+                        const CoalGroup& cg = coal_groups[(size_t) ci];
+                        bool res = true;
+                        if (igpu_mincore_check) {
+                            const bool is_zc = (cg.zc_roles[0] != nullptr && cg.zc_roles[1] != nullptr && cg.zc_roles[2] != nullptr);
+                            const auto* cf = is_zc ? &lfmt : (cg.fmt ? cg.fmt : &lfmt);
+                            res = is_zc ? IgpuH::zc_roles_fully_resident_ddr5(cg.zc_roles, lfmt)
+                                        : IgpuH::range_fully_resident_ddr5(cg.blob, cf->bytes);
+                        }
+                        coal_res[(size_t) ci] = res ? 1u : 0u;
+                        if (res) ++n_res_coal;
+                    }
+                    sorted_idx.resize((size_t) n_coal);
+                    for (int ci = 0; ci < n_coal; ++ci) sorted_idx[(size_t) ci] = ci;
+                    std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int a, int b) {
+                        if (coal_res[(size_t) a] != coal_res[(size_t) b]) return coal_res[(size_t) a] > coal_res[(size_t) b];
+                        return coal_groups[(size_t) a].nt > coal_groups[(size_t) b].nt;
+                    });
+                    sorted_nt.resize((size_t) n_coal);
+                    for (int ci = 0; ci < n_coal; ++ci) sorted_nt[(size_t) ci] = coal_groups[(size_t) sorted_idx[(size_t) ci]].nt;
+
+                    const size_t aligned_blob = (lfmt.bytes + 63u) & ~size_t(63u);
+                    const int cap_by_mem = (aligned_blob > 0) ? (int) (IgpuH::kRawBlobCapBytes / aligned_blob) : 0;
+                    const int k_upper = (n_coal == 1) ? 1 : (n_coal - 1);
+                    const bool is_burst = (n_coal >= igpu_gate.burst_min_jobs || fast_sum_nt >= igpu_gate.row_trigger);
+                    const int burst_cap = is_burst ? IgpuH::kDecodeMaxBatchExperts : igpu_batch_max_experts;
+                    const int max_k = std::min({burst_cap, cap_by_mem, k_upper, n_res_coal});
+
+                    int staged_hits_for_k[IgpuH::kDecodeMaxBatchExperts + 1]{};
+                    const uint8_t* cand_blobs[IgpuH::kDecodeMaxBatchExperts]{};
+                    uint32_t cand_sizes[IgpuH::kDecodeMaxBatchExperts]{};
+                    int acc_rows = 0;
+                    int eff_max_k = 0;
+                    for (int q = 0; q < max_k; ++q) {
+                        const CoalGroup& cg = coal_groups[(size_t) sorted_idx[(size_t) q]];
+                        const int cand_min_nt = (is_burst || q >= 1) ? 1 : igpu_gate.min_nt;
+                        if (cg.nt < cand_min_nt || cg.nt > IgpuH::kDecodeMaxNt) break;
+                        if (acc_rows + cg.nt > IgpuH::kDecodeBatchMaxRows) break;
+                        acc_rows += cg.nt;
+                        const bool is_zc = (cg.zc_roles[0] != nullptr && cg.zc_roles[1] != nullptr && cg.zc_roles[2] != nullptr);
+                        const auto* cf = is_zc ? &lfmt : (cg.fmt ? cg.fmt : &lfmt);
+                        cand_blobs[q] = is_zc ? cg.zc_roles[0] : cg.blob;
+                        cand_sizes[q] = (uint32_t) cf->bytes;
+                        eff_max_k = q + 1;
+                        staged_hits_for_k[eff_max_k] = igpu.peek_next_slot_staged_hits(
+                            (int) layer, cand_blobs, cand_sizes, eff_max_k);
+                    }
+
+                    const int max_cpu_threads = d.pool != nullptr
+                        ? std::max(1, d.pool->physical_workers() + (d.pool->host_works() ? 1 : 0))
+                        : 8;
+                    strata::prefill::IgpuOnlineLoadBalancer::Decision dec{};
+                    if (!igpu_breaker.allow_dispatch()) {
+                        ++d.igpu_skip_breaker;
+                    } else {
+                        // Wave 14/15: Filter non-resident mmap candidates via mincore() before choosing k
+                        // so 780M only receives DDR5-resident experts (0 NVMe page faults; 100% lossless CPU fallback).
+                        int resident_max_k = eff_max_k;
+                        if (igpu_mincore_check) {
+                            resident_max_k = 0;
+                            for (int q = 0; q < eff_max_k; ++q) {
+                                const CoalGroup& cg = coal_groups[(size_t) sorted_idx[(size_t) q]];
+                                const bool is_zc = (cg.zc_roles[0] != nullptr && cg.zc_roles[1] != nullptr && cg.zc_roles[2] != nullptr);
+                                const auto* cf = is_zc ? &lfmt : (cg.fmt ? cg.fmt : &lfmt);
+                                const bool res_ok = is_zc
+                                    ? strata::prefill::zc_roles_fully_resident_ddr5(cg.zc_roles, lfmt)
+                                    : strata::prefill::is_range_resident_ddr5(cg.blob, cf->bytes);
+                                if (!res_ok) {
+                                    ++d.igpu_skip_nonres;
+                                    break;
+                                }
+                                resident_max_k = q + 1;
+                            }
+                        }
+                        if (resident_max_k > 0) {
+                            dec = igpu_lb.choose_batch_count(
+                                sorted_nt.data(), n_coal, igpu_gate, resident_max_k, lfmt.bytes,
+                                staged_hits_for_k, true, max_cpu_threads);
+                        }
+                    }
+                    if (dec.k > 0) {
+                        const int sel_n = dec.k;
+                        strata::prefill::IgpuDecodeTask ig_tasks[IgpuH::kDecodeMaxBatchExperts];
+                        ig_fallback_jobs.clear();
+                        int zc_in_batch = 0;
+                        for (int s = 0; s < sel_n; ++s) {
+                            const CoalGroup& cg = coal_groups[(size_t) sorted_idx[(size_t) s]];
+                            ig_tasks[s].fmt = cg.fmt;
+                            ig_tasks[s].blob = cg.blob;
+                            ig_tasks[s].zc_roles[0] = cg.zc_roles[0];
+                            ig_tasks[s].zc_roles[1] = cg.zc_roles[1];
+                            ig_tasks[s].zc_roles[2] = cg.zc_roles[2];
+                            if (cg.zc_roles[0] && cg.zc_roles[1] && cg.zc_roles[2]) ++zc_in_batch;
+                            ig_tasks[s].tok_idx = nullptr;
+                            ig_tasks[s].x_f32_rows = coal_x_rows.data() + cg.row_off;
+                            ig_tasks[s].out_rows = coal_out_rows.data() + cg.row_off;
+                            ig_tasks[s].nt = cg.nt;
+                            for (int u = 0; u < cg.src_count; ++u) {
+                                ig_fallback_jobs.push_back(d.jobs_multi[(size_t) coal_src_idx[(size_t) (cg.first_src + u)]]);
+                            }
+                        }
+
+                        const bool record_ev = igpu_lb.should_sample_gpu_events(igpu_gate.event_sample_every);
+                        const auto tl0 = std::chrono::steady_clock::now();
+                        IgpuH::BatchedDecodeHandle bhandle;
+                        IgpuReject rej = IgpuReject::None;
+                        if (igpu.begin_decode_batched(lfmt, (int) layer, ig_tasks, sel_n, nullptr,
+                                                      bhandle, igpu_gate.sync_mode, record_ev, d.pool, &rej)) {
+                            const auto tl1 = std::chrono::steady_clock::now();
+                            cpu_split_jobs.clear();
+                            cpu_split_jobs.reserve((size_t) njobs);
+                            for (int q = sel_n; q < n_coal; ++q) {
+                                const CoalGroup& cg = coal_groups[(size_t) sorted_idx[(size_t) q]];
+                                for (int u = 0; u < cg.src_count; ++u) {
+                                    cpu_split_jobs.push_back(d.jobs_multi[(size_t) coal_src_idx[(size_t) (cg.first_src + u)]]);
+                                }
+                            }
+                            if (!cpu_split_jobs.empty()) {
+                                // Wave 13: Cap CPU physical cores (SMT strictly off) while 780M streams shared DDR5,
+                                // preventing IMC/Infinity-Fabric thrashing and keeping combined BW near ~80-86 GB/s.
+                                ExpertPool::CoopThreadGuard coop_guard(d.pool, dec.cpu_threads);
+                                d.pool->run_split_multi_native(lfmt, cpu_split_jobs.data(),
+                                                               (int) cpu_split_jobs.size(), arithmetic);
+                            }
+                            const auto tl2 = std::chrono::steady_clock::now();
+
+                            // Wave 12 / Wave 13: Async Double-Buffer pre-staging for BOTH contiguous RAM blobs
+                            // AND Linux cold_mode==3 mmap zero-copy experts (zc_roles[3]), yielding in ~20 ns
+                            // via UmaRing atomic poll so Layer L's critical path is never extended.
+                            const int next_l = (int) layer + 1;
+                            if (igpu_double_buf && d.src != nullptr &&
+                                next_l < lay.n_layers && next_l < kMaxHintLayers && igpu_hint_n[next_l] > 0) {
+                                FileExpertSource* fsrc = dynamic_cast<FileExpertSource*>(d.src);
+                                const auto& next_fmt = lay.fmt[(size_t) next_l];
+                                if (fsrc != nullptr && d.cold_mode >= 3 && next_fmt.bytes > 0) {
+                                    const uint8_t* nzc[IgpuH::kDecodeMaxBatchExperts][3]{};
+                                    int nn_zc = 0;
+                                    for (int q = 0; q < igpu_hint_n[next_l]; ++q) {
+                                        const int32_t eid = igpu_hint_eids[next_l][q];
+                                        if (eid >= 0 && eid < d.n_expert) {
+                                            const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
+                                            if (fsrc->zc_roles(next_l, eid, zp) && zp[0] && zp[1] && zp[2]) {
+                                                nzc[nn_zc][0] = zp[0];
+                                                nzc[nn_zc][1] = zp[1];
+                                                nzc[nn_zc][2] = zp[2];
+                                                ++nn_zc;
+                                            }
+                                        }
+                                    }
+                                    if (nn_zc > 0) {
+                                        (void) igpu.stage_next_layer_zc_blobs(bhandle, next_l, nzc, next_fmt, nn_zc);
+                                    }
+                                } else {
+                                    const uint8_t* nb[IgpuH::kDecodeMaxBatchExperts]{};
+                                    uint32_t ns[IgpuH::kDecodeMaxBatchExperts]{};
+                                    int nn = 0;
+                                    const uint32_t next_sz = (uint32_t) next_fmt.bytes;
+                                    for (int q = 0; q < igpu_hint_n[next_l]; ++q) {
+                                        const int32_t eid = igpu_hint_eids[next_l][q];
+                                        if (eid >= 0 && eid < d.n_expert) {
+                                            const uint8_t* bp = fsrc != nullptr
+                                                ? fsrc->resident_blob(next_l, eid)
+                                                : (!d.src->transient(next_l, eid) ? d.src->blob_stable(next_l, eid) : nullptr);
+                                            if (bp != nullptr && next_sz > 0) {
+                                                nb[nn] = bp;
+                                                ns[nn] = next_sz;
+                                                ++nn;
+                                            }
+                                        }
+                                    }
+                                    if (nn > 0) (void) igpu.stage_next_layer_blobs(bhandle, next_l, nb, ns, nn);
+                                }
+                            }
+
+                            double obs_igpu_us = 0.0, obs_wait_us = 0.0;
+                            bool has_gpu_ev = false, used_fence = false;
+                            const int staged_hits = bhandle.staged_hits;
+                            const int eff_poll_spin_us = igpu_gate.adaptive_poll_spin_us(dec.pred_igpu_us);
+                            const bool fin_ok = igpu.finish_decode_batched(
+                                bhandle, &obs_igpu_us, &obs_wait_us, &has_gpu_ev,
+                                eff_poll_spin_us, &used_fence);
+                            if (!fin_ok) {
+                                ++d.igpu_skip_other;
+                                if (!ig_fallback_jobs.empty()) {
+                                    d.pool->run_split_multi_native(lfmt, ig_fallback_jobs.data(),
+                                                                   (int) ig_fallback_jobs.size(), arithmetic);
+                                }
+                            } else {
+                                if (used_fence) ++fence_falls; else { ++poll_hits; ++d.igpu_async_retires; }
+                                const double obs_launch_us = std::chrono::duration<double, std::micro>(tl1 - tl0).count();
+                                const double obs_cpu_us = std::chrono::duration<double, std::micro>(tl2 - tl1).count();
+                                const double eff_igpu_us = strata::prefill::IgpuLatencyCircuitBreaker::effective_dispatch_igpu_us(
+                                    obs_launch_us, obs_cpu_us, obs_igpu_us, obs_wait_us, has_gpu_ev);
+                                igpu_breaker.record_dispatch(eff_igpu_us, sel_n);
+                                d.igpu_experts += sel_n;
+                                d.igpu_layers += 1;
+                                d.igpu_zc_experts += zc_in_batch;
+                                d.ms_igpu += eff_igpu_us * 1e-3;
+                                igpu_lb.observe(dec.pred_launch_us, obs_launch_us,
+                                                dec.pred_cpu_us, obs_cpu_us,
+                                                dec.pred_igpu_us, obs_igpu_us,
+                                                obs_wait_us, has_gpu_ev, sel_n, staged_hits);
+                                if (igpu_breaker.observe(eff_igpu_us, sel_n)) {
+                                    const double fence_pct = (poll_hits + fence_falls) > 0
+                                        ? (100.0 * (double) fence_falls / (double) (poll_hits + fence_falls))
+                                        : 0.0;
+                                    std::fprintf(stderr,
+                                        "strata decode: Radeon 780M latency circuit-breaker TRIPPED "
+                                        "(ema=%.1f us/exp > limit=%.1f us/exp over %llu dispatches; "
+                                        "last: k=%d eff=%.1fus launch=%.1fus gpu=%.1fus wait=%.1fus has_ev=%d fence_rate=%.1f%%) "
+                                        "-- bypassing 780M for decode (100%% lossless CPU fallback)\n",
+                                        igpu_breaker.trip_ema_us(), igpu_breaker.max_us_per_exp(),
+                                        (unsigned long long) igpu_breaker.samples(),
+                                        sel_n, eff_igpu_us, obs_launch_us, obs_igpu_us, obs_wait_us,
+                                        has_gpu_ev ? 1 : 0, fence_pct);
+                                }
+                                if (layer >= 0 && layer < kMaxHintLayers) {
+                                    igpu_hint_n[layer] = sel_n;
+                                    for (int s = 0; s < sel_n; ++s) {
+                                        igpu_hint_eids[layer][s] = coal_groups[(size_t) sorted_idx[(size_t) s]].eid;
+                                    }
+                                }
+                                if (igpu_stats && (igpu_lb.observations() % 40u) == 0u) {
+                                    const double hit_pct = igpu_lb.total_staged_tries() > 0
+                                        ? (100.0 * (double) igpu_lb.total_staged_hits() / (double) igpu_lb.total_staged_tries())
+                                        : 0.0;
+                                    const double poll_pct = (poll_hits + fence_falls) > 0
+                                        ? (100.0 * (double) poll_hits / (double) (poll_hits + fence_falls))
+                                        : 0.0;
+                                    std::fprintf(stderr,
+                                        "strata decode 780M-w14: obs=%llu igpu_experts=%lld igpu_ms=%.2f zc=%lld avg_k=%.2f ema_us_per_exp=%.1f ema_scale(cpu=%.2f,igpu=%.2f,launch=%.2f) skew=%.1fus |skew|=%.1fus dbuf_hit=%.1f%% poll_hit=%.1f%%\n",
+                                        (unsigned long long) igpu_lb.observations(),
+                                        (long long) d.igpu_experts, d.ms_igpu, (long long) d.igpu_zc_experts,
+                                        (double) igpu_lb.total_experts() / (double) igpu_lb.observations(),
+                                        igpu_breaker.ema_us_per_exp(),
+                                        igpu_lb.cpu_scale(), igpu_lb.igpu_scale(), igpu_lb.launch_scale(),
+                                        igpu_lb.ema_skew_us(), igpu_lb.ema_abs_skew_us(), hit_pct, poll_pct);
+                                }
+                            }
+                            ran_coop = true;
+                        } else {
+                            if (rej == IgpuReject::UnsupportedDtype) ++d.igpu_skip_dtype;
+                            else if (rej == IgpuReject::NotReady) ++d.igpu_skip_init;
+                            else if (rej == IgpuReject::NonResident) ++d.igpu_skip_nonres;
+                            else ++d.igpu_skip_other;
+                        }
+                    } else {
+                        if (n_res_coal == 0) ++d.igpu_skip_nonres;
+                        else ++d.igpu_skip_lb;
+                    }
+                } else {
+                    ++d.igpu_skip_init;
+                }
+            }
+        }
+    }
+
+    if (!ran_coop) {
+        if (allow_lpt_sort_on_cpu_only && njobs > 1) {
+            std::stable_sort(d.jobs_multi.begin(), d.jobs_multi.begin() + njobs,
+                             [](const ExpertJobMulti& a, const ExpertJobMulti& b) { return a.nt > b.nt; });
+        }
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) layer], d.jobs_multi.data(), njobs, arithmetic);
+        else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+    }
+}
+
+} // namespace
+#endif
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
@@ -5510,7 +9684,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (d.layers == 0) d.lookahead->stats_window_start();
             d.lookahead->stats_score(d.layers, ids, n_tok * k, d.host_res, d.pcie_num);
         }
-        d.lookahead->submit(d.layers, x_f, n_tok, d.host_res);   // CS-T: warm layer + 1
+        // Wave 20 (w20_08): defer lookahead->submit() until after CPU experts finish and *host_flag_ptr is
+        // signaled, so lookahead work runs in the GPU attention shadow instead of extending Host-Sync.
     }
     if (k < 1 || n_tok * k > kMaxWindowEntries) {
         d.failed = true;
@@ -5531,21 +9706,140 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     };
     const auto c0 = std::chrono::steady_clock::now();
     const FileExpertSource::DecodeScope decode_scope;   // 149 STRATA_IO_PF_GATE: this thread reads for the decode
+    static const bool adapt_unique_win = [] {
+        const char* v = std::getenv("STRATA_ADAPT_UNIQUE_WINDOW");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    static const bool dec_batch_fp = [] {
+        const char* v = std::getenv("STRATA_DEC_BATCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    static const bool zero_miss_fp_env = [] {
+        const char* v = std::getenv("STRATA_HOST_ZERO_MISS_FASTPATH");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    static const bool host_fastpath_shadow_fs = [] {
+        const char* v = std::getenv("STRATA_HOST_FASTPATH_SHADOW_FS");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    static const bool defer_markov_env = [] {
+        const char* v = std::getenv("STRATA_DEFER_MARKOV_POST_SIGNAL");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    static const auto w27_cfg = strata::core::w27_03::SoloParityRecoveryW27Config::from_env();
+    static const auto w28_cfg = strata::core::w28_03::DecodeCpuSyncOptConfig::from_env();
+    const bool fs_shadow_only = d.fs != nullptr && d.fs->shadow_only;
+    const bool fs_dev_hits_shadow = d.fs != nullptr && d.fs->device_hits_shadow;
+    const bool shadow_fs_fix = host_fastpath_shadow_fs && w27_cfg.shadow_fs_fastpath;
+    const bool defer_markov_fix = defer_markov_env && w27_cfg.defer_markov_after_flag;
+    auto run_markov_predict = [&](const int32_t* obs_ids) {
+        if (d.markov == nullptr || d.host_res == nullptr || d.src == nullptr) return;
+        MarkovExpertPredictor::Prediction mpred[MarkovExpertPredictor::kMaxPredPerLayer];
+        const int np = d.markov->observe_and_predict(d.layers, obs_ids, n_tok, k, d.host_res,
+                                                     mpred, MarkovExpertPredictor::kMaxPredPerLayer);
+        if (np > 0 && d.layers + 1 < lay.n_layers) {
+            const int64_t next_l = d.layers + 1;
+            const auto& mcfg = d.markov->config();
+            int64_t warm_ids[MarkovExpertPredictor::kMaxPredPerLayer];
+            int n_warm = 0;
+            const uint64_t next_bb = (uint64_t) lay.blob_bytes(next_l);
+            const uint64_t pf_cap = std::min<uint64_t>(next_bb, 32768ull);
+            for (int p = 0; p < np; ++p) {
+                const int32_t pe = mpred[p].expert;
+                if (pe < 0 || pe >= d.n_expert) continue;
+                if (mpred[p].vram_score >= mcfg.min_vram_score && d.fs != nullptr) {
+                    d.fs->predict(d.src, next_l, pe);
+                    d.markov->note_vram_promotion(1);
+                }
+                if (mpred[p].score >= mcfg.min_l3_score) {
+                    if (!d.src->transient(next_l, pe)) {
+                        const uint8_t* bp = d.src->blob_stable(next_l, pe);
+                        if (bp != nullptr) {
+#if defined(__GNUC__) || defined(__clang__)
+                            for (uint64_t off = 0; off < pf_cap; off += 256ull)
+                                __builtin_prefetch(bp + off, 0, 2);
+#endif
+                            d.markov->note_l3_prefetch(1);
+                        }
+                    } else if (d.src->warms()) {
+                        warm_ids[n_warm++] = (int64_t) pe;
+                    }
+                }
+            }
+            if (n_warm > 0) {
+                d.src->warm(next_l, warm_ids, n_warm);
+                d.markov->note_l3_prefetch((uint64_t) n_warm);
+            }
+        }
+    };
+    // Wave 24 (w24_07) + W27-02 + W27-03: O(n) zero-miss layer fast path on device_hits_only partial-residency windows.
+    // Shadow-only ForesightSwap (0 B VRAM, 0 swap slots) and Markov 2-hop no longer disable this fast path:
+    // snapshot ids[], immediately signal *host_flag_ptr (<0.3 us), then run begin_layer/usage/Markov/post_signal_maintenance in GPU shadow.
+    if (d.plan != nullptr && (n_tok * k) <= d.plan->cap && (n_tok * k) <= kMaxWindowEntries &&
+        strata::core::w27_03::can_use_zero_miss_fastpath_w27(
+            d.plan->device_hits_only, dec_batch_fp, d.peer != nullptr, d.remote_count > 0,
+            d.fs != nullptr, fs_shadow_only, fs_dev_hits_shadow,
+            d.host_res != nullptr, d.markov != nullptr,
+            zero_miss_fp_env, shadow_fs_fix, defer_markov_fix)) {
+        const int64_t n_fp = n_tok * k;
+        const int32_t* const res_row = d.host_res + (size_t) d.layers * (size_t) d.n_expert;
+        int32_t ids_snap[kMaxWindowEntries];
+        bool all_vram_hits = true;
+        for (int64_t i = 0; i < n_fp; ++i) {
+            const int32_t e = ids[i];
+            ids_snap[i] = e;
+            if (e < 0 || e >= d.n_expert || res_row[(size_t) e] < 0) {
+                all_vram_hits = false;
+                break;
+            }
+        }
+        if (all_vram_hits) {
+            if (d.plan->host_flag_ptr != nullptr && d.plan->host_flag_want > 0 &&
+                !d.plan->peer_signals_flag && !d.plan->host_flag_signaled) {
+                strata::core::signal_host_flag_once(d.plan->host_flag_ptr, d.plan->host_flag_want, d.plan->host_flag_signaled);
+            }
+            d.plan->cpu_jobs = 0;
+            d.src->begin_layer(d.layers, ids_snap, n_fp);
+            if (!d.usage.empty()) {
+                float* u = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+                if (adapt_unique_win) {
+                    for (int64_t i = 0; i < n_fp; ++i) {
+                        const int32_t e = ids_snap[i];
+                        bool dup = false;
+                        for (int64_t j = 0; j < i; ++j)
+                            if (ids_snap[j] == e) { dup = true; break; }
+                        if (!dup) u[(size_t) e] += 1.0f;
+                    }
+                } else {
+                    for (int64_t i = 0; i < n_fp; ++i) u[(size_t) ids_snap[i]] += 1.0f;
+                }
+            }
+            run_markov_predict(ids_snap);
+            if (d.src != nullptr) d.src->post_signal_maintenance();
+            d.cache_hits += n_fp;
+            ++d.layers;
+            d.experts += n_fp;
+            d.ms_plan += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+            return;
+        }
+    }
     // 149-cold STRATA_COLD_OVERLAP: 0 off, 1 overlap, 2 measure only, 3 overlap + zero-copy, 4 zero-copy only.
     // 0.2.0: unset, 4 for the GGUF read in place on Linux (zero-copy needs the page cache's residency query), else 0
     static const int cold_env = [] {
         const char* v = std::getenv("STRATA_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::clamp(std::atoi(v), 0, 4);
     }();
-    d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
+    d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 3 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
-    static const bool adapt_unique_win = [] {
-        const char* v = std::getenv("STRATA_ADAPT_UNIQUE_WINDOW");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    if (!d.usage.empty()) {
+    const bool defer_host_ovh = strata::core::w28_03::can_defer_host_overhead(
+        d.plan != nullptr && d.plan->device_hits_only,
+        d.plan != nullptr && d.plan->host_flag_ptr != nullptr && d.plan->host_flag_want > 0,
+        d.plan != nullptr && d.plan->peer_signals_flag,
+        w28_cfg.defer_host_overhead) && !(d.pcie_num > 0 || d.pcie_model.on);
+    auto update_usage_fn = [&]() {
+        if (d.usage.empty()) return;
         float* u = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         if (adapt_unique_win) {
             for (int64_t i = 0; i < n_tok * k; ++i) {
@@ -5560,6 +9854,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n_tok * k; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) u[(size_t) ids[i]] += 1.0f;
         }
+    };
+    if (!defer_host_ovh) {
+        update_usage_fn();
     }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
@@ -5577,18 +9874,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.remote[r]->holds(d.layers, e)) return true;
             return false;
         };
+        // Wave 14: O(1) stack-resident dedup table (replaces O(N^2) inner scan over up to 512 entries per layer).
+        constexpr int kFastExpertCap = 1024;
+        int16_t seen_first[kFastExpertCap];
+        const bool fast_dedup = d.n_expert > 0 && d.n_expert <= kFastExpertCap;
+        if (fast_dedup) std::memset(seen_first, -1, (size_t) d.n_expert * sizeof(int16_t));
         for (int64_t i = 0; i < n; ++i) {
             if (ids[i] == -2) {
                 first_of[i] = -1;
                 kind[i] = -2;
                 continue;
             }
-            first_of[i] = i;
-            for (int64_t j = 0; j < i; ++j)
-                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
+            const int32_t e = ids[i];
+            if (fast_dedup && e >= 0 && e < d.n_expert) {
+                if (seen_first[e] >= 0) {
+                    first_of[i] = seen_first[e];
+                } else {
+                    seen_first[e] = (int16_t) i;
+                    first_of[i] = i;
+                }
+            } else {
+                first_of[i] = i;
+                for (int64_t j = 0; j < i; ++j)
+                    if (ids[j] == e) { first_of[i] = first_of[j]; break; }
+            }
             if (first_of[i] == i) {
                 distinct[nd++] = i;
-                const int32_t e = ids[i];
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
@@ -5675,41 +9986,52 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
-        // STRATA_ADAPT_FETCH / STRATA_WATERFILL_MISS: select the best misses for PCIe (shared misses m_e >= 2 first under water-filling)
+        // STRATA_ADAPT_FETCH / STRATA_WATERFILL_MISS / STRATA_PCIE_PRIO_MISS (default 1):
+        // select the highest-value misses for PCIe Gen3 x4 DMA (multi-token shared misses first, then usage).
+        static const bool prio_miss_on = [] {
+            const char* v = std::getenv("STRATA_PCIE_PRIO_MISS");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
         const bool adapt_fetch_on = m > 0 && d.fetch_can(d.layers);
         const bool wf_active = waterfill_on && pcie_ok && n_tok >= 2;
-        const bool pick_on = adapt_fetch_on || wf_active;
+        const bool prio_active = prio_miss_on && m > 0 && pcie_ok;
+        const bool pick_on = adapt_fetch_on || wf_active || prio_active;
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
-        if (pick_on) {
+        int mult[kMaxWindowEntries];
+        for (int q = 0; q < nd; ++q) {
+            pick[q] = false;
+            mult[q] = 1;
+        }
+        if (pick_on || (d.fs != nullptr && !defer_host_ovh)) {
             int mq[kMaxWindowEntries], nm = 0;
-            int mult[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) {
-                pick[q] = false;
-                mult[q] = 1;
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
-                // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
-                if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) && d.src->pinned(d.layers, e)) {
-                    if (wf_active) {
-                        int cnt = 0;
-                        for (int64_t i = distinct[q]; i < n; ++i)
-                            if (first_of[i] == distinct[q]) ++cnt;
-                        mult[q] = cnt > 0 ? cnt : 1;
-                    }
+                if (skip_d[q] || e < 0 || e >= d.n_expert) continue;
+                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                int cnt = 0;
+                for (int64_t i = distinct[q]; i < n; ++i)
+                    if (first_of[i] == distinct[q]) ++cnt;
+                mult[q] = cnt > 0 ? cnt : 1;
+                // (an unpinned blob cannot be fetched directly on the verify PCIe path: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
+                if (pick_on && !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) && d.src->pinned(d.layers, e)) {
                     mq[nm++] = q;
                 }
             }
-            if (wf_active) {
-                std::stable_sort(mq, mq + nm, [&](int a, int b) {
-                    if (mult[a] != mult[b]) return mult[a] > mult[b];
-                    if (use != nullptr) {
-                        const float ua = use[ids[distinct[a]]], ub = use[ids[distinct[b]]];
-                        if (ua != ub) return ua > ub;
-                    }
-                    return false;
-                });
-                if (waterfill_solve && !d.pcie_model.on && nm > 0) {
+            if (pick_on && nm > 0) {
+                if (wf_active || prio_active) {
+                    std::stable_sort(mq, mq + nm, [&](int a, int b) {
+                        if (mult[a] != mult[b]) return mult[a] > mult[b];
+                        if (use != nullptr) {
+                            const float ua = use[ids[distinct[a]]], ub = use[ids[distinct[b]]];
+                            if (ua != ub) return ua > ub;
+                        }
+                        return false;
+                    });
+                } else if (use != nullptr) {
+                    std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+                }
+                if (wf_active && waterfill_solve && !d.pcie_model.on) {
                     const double w_bytes = lay.blob_bytes(d.layers) > 0 ? (double) lay.blob_bytes(d.layers) : 1048576.0;
                     const double t_pcie = w_bytes / (wf_pcie_gbps * 1e6);
                     const double t_cpu_read = w_bytes / (wf_cpu_gbps * 1e6);
@@ -5735,10 +10057,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                     m = best_m;
                 }
-            } else if (use != nullptr) {
-                std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+                for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
             }
-            for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
@@ -5760,10 +10080,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
-                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {
+                } else if (!P.device_hits_only && d.fs != nullptr && !d.fs->device_hits_shadow &&
+                           d.fs->take(d.layers, e, ptr)) {
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
-                    if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if ((pick_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
@@ -5772,6 +10092,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             pcie_i0[fetches] = i0;
                             ++fetches;
                         }
+                    }
+                    // Only enqueue into ForesightSwap if NOT already fetched via PCIe this layer (avoids duplicate DMA).
+                    if (kd == -1 && d.fs != nullptr && !defer_host_ovh) {
+                        const float usage_boost = use != nullptr ? std::min(1.0f, use[e] * 0.1f) : 0.0f;
+                        const float miss_score = 0.5f * (float) mult[q] + usage_boost;
+                        d.fs->note_miss(d.src, d.layers, e, miss_score);
                     }
                     ++miss_rank;
                 }
@@ -5791,6 +10117,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
+        // Sort PCIe DMA fetches by ascending host source address so adjacent arena blobs land in adjacent
+        // staging slots and coalesce into a single contiguous H2D DMA burst in copy_expert_blobs().
+        if (fetches > 1 && P.pcie_mode == 0) {
+            int ord[64];
+            for (int q = 0; q < fetches; ++q) ord[q] = q;
+            std::sort(ord, ord + fetches, [&](int a, int b) { return dma_src[a] < dma_src[b]; });
+            const uint8_t* tmp_src[64];
+            int64_t tmp_i0[64];
+            for (int q = 0; q < fetches; ++q) {
+                tmp_src[q] = dma_src[ord[q]];
+                tmp_i0[q] = pcie_i0[ord[q]];
+            }
+            for (int q = 0; q < fetches; ++q) {
+                dma_src[q] = tmp_src[q];
+                pcie_i0[q] = tmp_i0[q];
+            }
+        }
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
@@ -5880,12 +10223,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
+    // Wave 24 (w24_07): Default ON for device_hits_only (copy_rows_from_mapped_kernel never reads
+    // m_ymiss_ on VRAM-hit rows); eliminates 15-150 MiB/win of useless mapped-pinned memset(0).
+    // Kill-switch: STRATA_VERIFY_DEVICE_HIT_ZERO=0 restores legacy host zeroing.
     static const bool device_hit_zero = [] {
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_HIT_ZERO");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
-    const bool device_masks_local_hits = device_hit_zero && d.plan != nullptr && d.plan->device_hits_only &&
-        d.peer == nullptr && d.remote_count == 0 && d.fs == nullptr;
+    const bool device_masks_local_hits = strata::core::w27_03::can_elide_hit_zero_w27(
+        d.plan != nullptr && d.plan->device_hits_only, dec_batch,
+        d.peer != nullptr, d.remote_count > 0,
+        d.fs != nullptr, fs_shadow_only, fs_dev_hits_shadow,
+        device_hit_zero, shadow_fs_fix);
     const bool gpu_zeroes_hits = d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap &&
         dec_batch && (!device_plan || device_masks_local_hits);
     bool any_cpu = false;
@@ -5928,24 +10277,63 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0);
         if (!published) ++d.stale_x;
     }
+    // STRATA_MARKOV_EXPERT_PRED=1 (Wave 8 v2 2-hop, opt-in, 100% lossless):
+    // W27-02 (STRATA_DEFER_MARKOV_POST_SIGNAL=1, default ON): defer Markov/fs predict + L3 prefetch +
+    // warm(L+1) until immediately AFTER *host_flag_ptr releases the GPU, using a stack snapshot of ids[].
+    int32_t markov_ids_snap[kMaxWindowEntries];
+    bool markov_deferred = false;
+    if (d.markov != nullptr && d.host_res != nullptr && d.src != nullptr) {
+        const bool can_defer = strata::core::w27_03::should_defer_markov_after_flag(
+            d.markov != nullptr && d.host_res != nullptr && d.src != nullptr,
+            d.plan != nullptr && d.plan->device_hits_only,
+            d.plan != nullptr && d.plan->host_flag_ptr != nullptr && d.plan->host_flag_want > 0 && !d.plan->peer_signals_flag,
+            defer_markov_fix) && n <= kMaxWindowEntries;
+        if (can_defer) {
+            std::memcpy(markov_ids_snap, ids, (size_t) n * sizeof(int32_t));
+            markov_deferred = true;
+        } else {
+            run_markov_predict(ids);
+        }
+    }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
         static const bool quantize_cpu_rows_only = [] {
             const char* v = std::getenv("STRATA_VERIFY_QUANTIZE_CPU_ROWS_ONLY");
-            return v != nullptr && std::atoi(v) != 0;
+            return (v != nullptr && std::atoi(v) != 0) || cpu_expert_batch_dedup_enabled();
         }();
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
-        for (int64_t t = 0; t < n_tok; ++t) {
+        auto quant_tok = [&](int64_t t) {
             if (quantize_cpu_rows_only &&
-                std::find(kind + t * k, kind + (t + 1) * k, -1) == kind + (t + 1) * k) continue;
-            if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
+                std::find(kind + t * k, kind + (t + 1) * k, -1) == kind + (t + 1) * k) return;
+            if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) return;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else
                 act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+        };
+        static const auto w29_cfg = strata::core::w29_02::DecodeSyncCpuOptConfig::from_env();
+        static const auto w30_cfg = strata::core::w30_03::DecodeOptConfig::from_env();
+        int64_t n_cpu_rows = n_tok;
+        if (w30_cfg.act_quant_thresh && (quantize_cpu_rows_only || ep)) {
+            n_cpu_rows = 0;
+            for (int64_t t = 0; t < n_tok; ++t) {
+                const bool need_q = quantize_cpu_rows_only
+                    ? (std::find(kind + t * k, kind + (t + 1) * k, -1) != kind + (t + 1) * k)
+                    : !std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; });
+                if (need_q) ++n_cpu_rows;
+            }
+        }
+        if (w28_cfg.parallel_act_quant &&
+            strata::core::w30_03::should_parallel_act_quant_v2(
+                w30_cfg.act_quant_thresh, w29_cfg.parallel_quant_all, n_cpu_rows,
+                d.pool != nullptr ? d.pool->p_threads() : 0)) {
+            struct ParQuantCtx { decltype(quant_tok)* fn; } pq{&quant_tok};
+            d.pool->run_range((int) n_tok, [](void* vp, int t) { (*static_cast<ParQuantCtx*>(vp)->fn)(t); }, &pq);
+        } else {
+            for (int64_t t = 0; t < n_tok; ++t) quant_tok(t);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
@@ -5960,10 +10348,22 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int64_t npend = 0;
     double cold_r_ms = 0;
     if (any_cpu) {   // CS-T: the experts the CPU computes, fetched together (the GGUF in place reads them on several threads)
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert &&
-                std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
-                miss.push_back(ids[i]);
+        if (w28_cfg.prefetch_scratch && d.n_expert > 0 && d.n_expert <= 1024) {
+            uint8_t miss_seen[1024];
+            std::memset(miss_seen, 0, (size_t) d.n_expert);
+            for (int64_t i = 0; i < n_tok * k; ++i) {
+                const int32_t e = ids[i];
+                if (kind[i] == -1 && e >= 0 && e < d.n_expert && !miss_seen[e]) {
+                    miss_seen[e] = 1;
+                    miss.push_back(e);
+                }
+            }
+        } else {
+            for (int64_t i = 0; i < n_tok * k; ++i)
+                if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert &&
+                    std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
+                    miss.push_back(ids[i]);
+        }
         if (d.cold_mode == 0) {
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
         } else {
@@ -5986,6 +10386,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (miss[q] == e) return mstate[q] == want;
         return want == 0;
     };
+#if defined(__linux__)
+    const bool decode_igpu_on = decode_igpu_any_enabled();
+    static thread_local std::vector<const float*> igpu_job_xptr;
+    static thread_local std::vector<int32_t> igpu_job_eid;
+    static thread_local std::vector<std::array<const uint8_t*, 3>> igpu_job_zc;
+    if (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) {
+        const size_t need_tok = d.jobs_multi.size() * (size_t) MAXT;
+        if (igpu_job_xptr.size() < need_tok) igpu_job_xptr.resize(need_tok);
+        if (igpu_job_eid.size() < d.jobs_multi.size()) igpu_job_eid.resize(d.jobs_multi.size());
+        if (igpu_job_zc.size() < d.jobs_multi.size()) igpu_job_zc.resize(d.jobs_multi.size());
+    }
+#endif
     int njobs = 0, njobs_all = 0;
     bool first_pass = true;
     uint8_t want = 0;
@@ -6055,6 +10467,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     nj.fmt = &f;
                     ++d.cold_zc;
                 }
+#if defined(__linux__)
+                if (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) {
+                    igpu_job_zc[(size_t) jo] = zc ? std::array<const uint8_t*, 3>{zp[0], zp[1], zp[2]}
+                                                  : std::array<const uint8_t*, 3>{nullptr, nullptr, nullptr};
+                }
+#endif
             }
             if (d.jobs_multi[(size_t) jo].nt == MAXT) {
                 // a window of 9..16 rows routes more than MAXT tokens to this expert: the kernels and the pool's scratch
@@ -6066,8 +10484,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
                 nj.nt = 0;
+#if defined(__linux__)
+                if (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) {
+                    igpu_job_zc[(size_t) jo] = igpu_job_zc[(size_t) prev];
+                }
+#endif
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
+#if defined(__linux__)
+            if (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) {
+                igpu_job_xptr[(size_t) jo * (size_t) MAXT + (size_t) jb.nt] = x_f + (size_t) t * (size_t) H;
+                if (jb.nt == 0) igpu_job_eid[(size_t) jo] = (int32_t) e;
+            }
+#endif
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
             jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
             jb.out[jb.nt] = row;
@@ -6079,8 +10508,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     {
         const auto b0 = std::chrono::steady_clock::now();
         if (njobs > 0) {
+#if defined(__linux__)
+            run_igpu_or_cpu_multi(d, lay, d.layers, njobs, native, arithmetic,
+                                  (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) ? igpu_job_xptr.data() : nullptr,
+                                  (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) ? igpu_job_eid.data() : nullptr,
+                                  (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) ? igpu_job_zc.data() : nullptr,
+                                  false);
+#else
             if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
             else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+#endif
             ++d.cold_batches;
         }
         const auto b1 = std::chrono::steady_clock::now();
@@ -6124,8 +10561,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
+#if defined(__linux__)
+        run_igpu_or_cpu_multi(d, lay, d.layers, njobs, native, arithmetic,
+                              (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) ? igpu_job_xptr.data() : nullptr,
+                              (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) ? igpu_job_eid.data() : nullptr,
+                              (decode_igpu_on && native && arithmetic == NativeArithmetic::Default) ? igpu_job_zc.data() : nullptr,
+                              false);
+#else
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+#endif
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
@@ -6145,6 +10590,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     const auto c4 = std::chrono::steady_clock::now();
+    // Wave 20 (w20_08): Immediately signal *host_flag_ptr = host_flag_want the instant CPU/remote/peer
+    // experts finish writing `out` (h_ymiss_), BEFORE job_of cleanup, lookahead->submit, or prefetch_next.
+    if (d.plan != nullptr && d.plan->host_flag_ptr != nullptr && d.plan->host_flag_want > 0 &&
+        !d.plan->peer_signals_flag && !d.plan->host_flag_signaled && d.plan->device_hits_only) {
+        strata::core::signal_host_flag_once(d.plan->host_flag_ptr, d.plan->host_flag_want, d.plan->host_flag_signaled);
+    }
+    if (defer_host_ovh) {
+        update_usage_fn();
+        if (d.fs != nullptr && any_cpu) {
+            const float* use_post = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+            for (int64_t e : miss) {
+                const float usage_boost = use_post != nullptr ? std::min(1.0f, use_post[e] * 0.1f) : 0.0f;
+                d.fs->note_miss(d.src, d.layers, e, 0.5f + usage_boost);
+            }
+        }
+    }
+    if (markov_deferred) {
+        run_markov_predict(markov_ids_snap);
+    }
+    if (d.src != nullptr) {
+        d.src->post_signal_maintenance();
+    }
+    if (d.lookahead != nullptr && njobs > 0) {
+        // Safe to read x_f here because njobs > 0 implies GPU waited on *host_flag_ptr for this layer.
+        d.lookahead->submit(d.layers, x_f, n_tok, d.host_res);   // CS-T: warm layer + 1
+    }
     pt("ran");
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     d.ms_plan += ms(c0, c1);
@@ -6158,6 +10629,603 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;
+}
+
+void expert_pool_dispatch_dual(ExpertDispatch& d, int64_t layer,
+                               GpuPlanSink* plan0, const float* x0, const int32_t* ids0, int64_t n_tok0, int64_t k, float* out0,
+                               GpuPlanSink* plan1, const float* x1, const int32_t* ids1, int64_t n_tok1, float* out1,
+                               strata::kernels::cpu::NativeArithmetic arithmetic) {
+    using namespace strata::kernels::cpu;
+    if (d.failed) return;
+    d.layers = layer;
+    const int64_t n0 = n_tok0 * k, n1 = n_tok1 * k;
+    if (n_tok0 < 1 || n_tok1 < 1 || n_tok0 > strata::kernels::kWindowMaxT || n_tok1 > strata::kernels::kWindowMaxT ||
+        k < 1 || n0 > kMaxWindowEntries || n1 > kMaxWindowEntries) {
+        // Fallback to sequential dispatch if bounds are unusual
+        d.plan = plan0;
+        expert_pool_dispatch_multi(d, x0, ids0, n_tok0, k, out0, arithmetic);
+        d.layers = layer;
+        d.plan = plan1;
+        expert_pool_dispatch_multi(d, x1, ids1, n_tok1, k, out1, arithmetic);
+        return;
+    }
+    const auto c0 = std::chrono::steady_clock::now();
+    const FileExpertSource::DecodeScope decode_scope;
+    d.src->begin_layer(layer, ids0, n0);
+    const ExpertLayout& lay = expert_layout();
+    const bool native = lay.native;
+    const int64_t total_tok = n_tok0 + n_tok1;
+    if ((int64_t) d.act_multi.size() < total_tok) d.act_multi.resize((size_t) total_tok);
+    if (native && d.nact_multi.size() < (size_t) total_tok * kNativeActBytes)
+        d.nact_multi.resize((size_t) total_tok * kNativeActBytes);
+    if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
+    if (d.jobs_multi.size() < (size_t) (n0 + n1)) d.jobs_multi.resize((size_t) (n0 + n1));
+
+    // Step 1: Build and publish GPU plans for BOTH slots immediately so both GPU streams overlap CPU work.
+    int32_t kind0[kMaxWindowEntries], kind1[kMaxWindowEntries];
+    auto plan_slot = [&](GpuPlanSink* plan, const int32_t* ids, int64_t n_tok, int64_t n, int32_t* kind) {
+        if (!d.usage.empty()) {
+            float* u = d.usage.data() + (size_t) layer * (size_t) d.n_expert;
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) u[(size_t) ids[i]] += 1.0f;
+        }
+        if (plan != nullptr && n <= plan->cap) {
+            int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+            int nd = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                if (ids[i] == -2) { first_of[i] = -1; kind[i] = -2; continue; }
+                first_of[i] = i;
+                for (int64_t j = 0; j < i; ++j)
+                    if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
+                if (first_of[i] == i) distinct[nd++] = i;
+            }
+            int groups = 0, entries = 0;
+            GpuPlanSink& P = *plan;
+            for (int q = 0; q < nd; ++q) {
+                const int64_t i0 = distinct[q];
+                const int32_t e = ids[i0];
+                int kd = -1;
+                unsigned long long ptr = 0;
+                if (e >= 0 && e < d.n_expert) {
+                    const int32_t slot = d.host_res != nullptr ? d.host_res[(size_t) layer * (size_t) d.n_expert + (size_t) e] : -1;
+                    if (slot >= 0) {
+                        kd = 0;
+                        ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                     : (size_t) slot * (size_t) d.cache_blob));
+                    } else if (d.fs != nullptr && d.fs->take(layer, e, ptr)) {
+                        kd = 0;   // Dedicated prediction ring / foresight hit -> GPU group (100% lossless)
+                    } else if (d.fs != nullptr) {
+                        d.fs->note_miss(d.src, layer, e);
+                    }
+                }
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) kind[i] = kd;
+                if (kd != 0 || P.device_hits_only) continue;
+                P.ptr[groups] = ptr;
+                P.start[groups] = entries;
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) {
+                        P.dst[entries] = (int32_t) i;
+                        P.tok[entries] = (int32_t) (i / k);
+                        ++entries;
+                    }
+                ++groups;
+            }
+            P.start[groups] = entries;
+            if (!P.device_hits_only) {
+                P.start2[0] = entries;
+                P.counts[0] = groups;
+                P.counts[1] = entries;
+                P.counts[2] = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (P.publish) P.publish(P.ctx);
+                if (P.fetch) P.fetch(P.ctx, nullptr, 0, (size_t) lay.blob_bytes(layer));
+            }
+        } else {
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t e = ids[i];
+                kind[i] = e == -2 ? -2 : (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+                          d.host_res[(size_t) layer * (size_t) d.n_expert + (size_t) e] >= 0) ? 0 : -1;
+            }
+        }
+    };
+    plan_slot(plan0, ids0, n_tok0, n0, kind0);
+    plan_slot(plan1, ids1, n_tok1, n1, kind1);
+
+    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool device_plan = [] {
+        const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
+    }();
+    static const auto w27_dual_cfg = strata::core::w27_03::SoloParityRecoveryW27Config::from_env();
+    static const bool dual_host_fastpath_shadow_fs = [] {
+        const char* v = std::getenv("STRATA_HOST_FASTPATH_SHADOW_FS");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    const bool dual_shadow_fs_fix = dual_host_fastpath_shadow_fs && w27_dual_cfg.shadow_fs_fastpath;
+    static const bool device_hit_zero = [&] {
+        const char* v = std::getenv("STRATA_VERIFY_DEVICE_HIT_ZERO");
+        if (v == nullptr || v[0] == '\0') return dual_shadow_fs_fix;
+        return std::atoi(v) != 0;
+    }();
+    const bool dual_fs_shadow_only = d.fs != nullptr && d.fs->shadow_only;
+    const bool dual_fs_dev_hits_shadow = d.fs != nullptr && d.fs->device_hits_shadow;
+    auto gpu_zeroes = [&](GpuPlanSink* plan, int64_t n) {
+        const bool dev_masks = strata::core::w27_03::can_elide_hit_zero_w27(
+            plan != nullptr && plan->device_hits_only, dec_batch,
+            d.peer != nullptr, d.remote_count > 0,
+            d.fs != nullptr, dual_fs_shadow_only, dual_fs_dev_hits_shadow,
+            device_hit_zero, dual_shadow_fs_fix);
+        return plan != nullptr && n <= plan->cap && dec_batch && (!device_plan || dev_masks);
+    };
+    const bool gz0 = gpu_zeroes(plan0, n0);
+    const bool gz1 = gpu_zeroes(plan1, n1);
+
+    // Step 2: Quantize activations ONLY for token rows that have at least one CPU miss.
+    const auto c1 = std::chrono::steady_clock::now();
+    static const auto w29_cfg = strata::core::w29_02::DecodeSyncCpuOptConfig::from_env();
+    struct DualQuantItem {
+        const float* x_row;
+        size_t act_idx;
+    };
+    DualQuantItem qitems[2 * strata::kernels::kWindowMaxT];
+    int nq = 0;
+    auto collect_qrows = [&](const float* xf, int64_t n_tok, const int32_t* kind, int64_t act_base) {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            if (std::find(kind + t * k, kind + (t + 1) * k, -1) == kind + (t + 1) * k) continue;
+            qitems[nq++] = {xf + (size_t) t * H, (size_t) (act_base + t)};
+        }
+    };
+    collect_qrows(x0, n_tok0, kind0, 0);
+    collect_qrows(x1, n_tok1, kind1, n_tok0);
+    if (nq > 0) {
+        const bool q2_nat = native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) layer].gu_type);
+        auto run_qitem = [&](int qi) {
+            const DualQuantItem& it = qitems[qi];
+            if (q2_nat)
+                act_quant_any(it.x_row, H, d.act_multi[it.act_idx]);
+            else if (native)
+                native_quant_act(lay.fmt[(size_t) layer], it.x_row, d.nact_multi.data() + it.act_idx * kNativeActBytes);
+            else
+                act_quant_q8_1(it.x_row, H, d.act_multi[it.act_idx]);
+        };
+        static const auto w30_cfg = strata::core::w30_03::DecodeOptConfig::from_env();
+        if (strata::core::w30_03::should_parallel_act_quant_v2(
+                w30_cfg.act_quant_thresh, w29_cfg.parallel_quant_all, nq,
+                d.pool != nullptr ? d.pool->p_threads() : 0)) {
+            struct DualQuantCtx { decltype(run_qitem)* fn; } dq{&run_qitem};
+            d.pool->run_range(nq, [](void* vp, int qi) { (*static_cast<DualQuantCtx*>(vp)->fn)(qi); }, &dq);
+        } else {
+            for (int qi = 0; qi < nq; ++qi) run_qitem(qi);
+        }
+    }
+    const auto c2 = std::chrono::steady_clock::now();
+
+    // Step 3: Collect unique CPU-miss experts across BOTH slots and prefetch once.
+    static thread_local std::vector<int64_t> dual_miss;
+    static thread_local std::vector<uint8_t> seen_slot0;
+    dual_miss.clear();
+    if (seen_slot0.size() != (size_t) d.n_expert) seen_slot0.assign((size_t) d.n_expert, 0);
+    for (int64_t i = 0; i < n0; ++i) {
+        if (kind0[i] == -1 && ids0[i] >= 0 && ids0[i] < d.n_expert) {
+            const int32_t e = ids0[i];
+            if (!seen_slot0[(size_t) e]) {
+                seen_slot0[(size_t) e] = 1;
+                dual_miss.push_back(e);
+            }
+        }
+    }
+    int64_t overlap_experts = 0;
+    for (int64_t i = 0; i < n1; ++i) {
+        if (kind1[i] == -1 && ids1[i] >= 0 && ids1[i] < d.n_expert) {
+            const int32_t e = ids1[i];
+            if (seen_slot0[(size_t) e] == 1) {
+                seen_slot0[(size_t) e] = 2;   // shared by both slots -> deduplicated!
+                ++overlap_experts;
+            } else if (seen_slot0[(size_t) e] == 0) {
+                seen_slot0[(size_t) e] = 3;
+                dual_miss.push_back(e);
+            }
+        }
+    }
+    for (int64_t e : dual_miss) seen_slot0[(size_t) e] = 0;
+    if (!dual_miss.empty()) {
+        // Wave 16 (w16_04): Use prefetch_begin/wait_landed in cold_mode>=3 so Ping-Pong dual-dispatch
+        // routes through Wave 15 (w15_07) io_uring batched cold prefetch + LRU-2 DDR5 promotion.
+        if (d.cold_mode >= 3) {
+            static thread_local std::vector<uint8_t> tl_dual_mstate;
+            tl_dual_mstate.assign(dual_miss.size(), 0);
+            const int64_t npend = d.src->prefetch_begin(layer, dual_miss.data(), (int64_t) dual_miss.size(), tl_dual_mstate.data());
+            if (npend > 0) d.src->wait_landed(layer, dual_miss.data(), (int64_t) dual_miss.size(), tl_dual_mstate.data());
+        } else {
+            d.src->prefetch(layer, dual_miss.data(), (int64_t) dual_miss.size());
+        }
+    }
+
+    // Step 4: Merge both slots' CPU-miss entries into shared ExpertJobMulti array by (layer, expert).
+#if defined(__linux__)
+    const bool dual_igpu_on = decode_igpu_any_enabled() && native && arithmetic == NativeArithmetic::Default;
+    static thread_local std::vector<const float*> dual_igpu_xptr;
+    static thread_local std::vector<int32_t> dual_igpu_eid;
+    static thread_local std::vector<std::array<const uint8_t*, 3>> dual_igpu_zc;
+    if (dual_igpu_on) {
+        const size_t need_tok = d.jobs_multi.size() * (size_t) MAXT;
+        if (dual_igpu_xptr.size() < need_tok) dual_igpu_xptr.resize(need_tok);
+        if (dual_igpu_eid.size() < d.jobs_multi.size()) dual_igpu_eid.resize(d.jobs_multi.size());
+        if (dual_igpu_zc.size() < d.jobs_multi.size()) dual_igpu_zc.resize(d.jobs_multi.size());
+    }
+#endif
+    int njobs = 0;
+    auto enqueue_slot = [&](const float* xf, const int32_t* ids, int64_t n_tok, const int32_t* kind, float* out, bool gz, int64_t act_base) -> bool {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t j = 0; j < k; ++j) {
+                const int64_t i = t * k + j;
+                const int64_t e = ids[i];
+                float* row = out + (size_t) i * H;
+                if (kind[i] == -2) {
+                    std::memset(row, 0, (size_t) H * sizeof(float));
+                    if (e == -2) ++d.mass_pruned_entries;
+                    else ++d.tail_skipped;
+                    continue;
+                }
+                if (e < 0 || e >= d.n_expert) {
+                    d.failed = true;
+                    d.fail = "a routed expert id is out of range (dual batch)";
+                    d.fail_layer = layer;
+                    d.fail_expert = e;
+                    return false;
+                }
+                if (kind[i] >= 0) {
+                    if (kind[i] == 0) ++d.cache_hits;
+                    else ++d.offload_entries;
+                    if (!(gz && (kind[i] == 0 || kind[i] == 1)))
+                        std::memset(row, 0, (size_t) H * sizeof(float));
+                    continue;
+                }
+                ++d.cache_refused;
+                int16_t& jo = d.job_of[(size_t) e];
+                if (jo < 0) {
+                    const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
+                    const bool zc = d.cold_mode >= 3 && native && d.src->zc_roles(layer, e, zp);
+                    const uint8_t* b = zc ? zp[0] : d.src->blob(layer, e);
+                    if (b == nullptr) {
+                        d.failed = true;
+                        d.fail = "the expert source could not produce a blob (dual batch)";
+                        d.fail_layer = layer;
+                        d.fail_expert = e;
+                        ++d.missing;
+                        return false;
+                    }
+                    jo = (int16_t) njobs++;
+                    ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
+                    nj.blob = b;
+                    nj.nt = 0;
+                    nj.fmt = nullptr;
+                    if (zc) {
+                        if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
+                        strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
+                        f = lay.fmt[(size_t) layer];
+                        f.up_off = (size_t) ((uintptr_t) zp[1] - (uintptr_t) zp[0]);
+                        f.down_off = (size_t) ((uintptr_t) zp[2] - (uintptr_t) zp[0]);
+                        nj.fmt = &f;
+                        ++d.cold_zc;
+                    }
+#if defined(__linux__)
+                    if (dual_igpu_on) {
+                        dual_igpu_zc[(size_t) jo] = zc ? std::array<const uint8_t*, 3>{zp[0], zp[1], zp[2]}
+                                                       : std::array<const uint8_t*, 3>{nullptr, nullptr, nullptr};
+                    }
+#endif
+                }
+                if (d.jobs_multi[(size_t) jo].nt == MAXT) {
+                    const int16_t prev = jo;
+                    jo = (int16_t) njobs++;
+                    ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
+                    nj.blob = d.jobs_multi[(size_t) prev].blob;
+                    nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+                    nj.nt = 0;
+#if defined(__linux__)
+                    if (dual_igpu_on) dual_igpu_zc[(size_t) jo] = dual_igpu_zc[(size_t) prev];
+#endif
+                }
+                ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
+#if defined(__linux__)
+                if (dual_igpu_on) {
+                    dual_igpu_xptr[(size_t) jo * (size_t) MAXT + (size_t) jb.nt] = xf + (size_t) t * (size_t) H;
+                    if (jb.nt == 0) dual_igpu_eid[(size_t) jo] = (int32_t) e;
+                }
+#endif
+                const size_t aidx = (size_t) (act_base + t);
+                jb.act[jb.nt] = &d.act_multi[aidx];
+                jb.nact[jb.nt] = native ? d.nact_multi.data() + aidx * kNativeActBytes : nullptr;
+                jb.out[jb.nt] = row;
+                ++jb.nt;
+                ++d.multi_entries;
+            }
+        }
+        return true;
+    };
+    const bool ok0 = enqueue_slot(x0, ids0, n_tok0, kind0, out0, gz0, 0);
+    const bool ok1 = ok0 && enqueue_slot(x1, ids1, n_tok1, kind1, out1, gz1, n_tok0);
+    const auto c3 = std::chrono::steady_clock::now();
+
+    // Step 5: Execute ALL deduplicated CPU-miss experts across both slots (780M + AVX-512 cooperative, or LPT CPU-only).
+    if (ok1 && njobs > 0) {
+#if defined(__linux__)
+        run_igpu_or_cpu_multi(d, lay, layer, njobs, native, arithmetic,
+                              dual_igpu_on ? dual_igpu_xptr.data() : nullptr,
+                              dual_igpu_on ? dual_igpu_eid.data() : nullptr,
+                              dual_igpu_on ? dual_igpu_zc.data() : nullptr,
+                              true);
+#else
+        if (njobs > 1) {
+            std::stable_sort(d.jobs_multi.begin(), d.jobs_multi.begin() + njobs,
+                             [](const ExpertJobMulti& a, const ExpertJobMulti& b) { return a.nt > b.nt; });
+        }
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) layer], d.jobs_multi.data(), njobs, arithmetic);
+        else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+#endif
+    }
+    const auto c4 = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    d.ms_plan += ms(c0, c1);
+    d.ms_actq += ms(c1, c2);
+    d.ms_jobs += ms(c2, c3);
+    d.ms_run += ms(c3, c4);
+    for (int64_t e : dual_miss) d.job_of[(size_t) e] = -1;
+    d.multi_misses += njobs;
+    d.multi_dedup_saved += overlap_experts;
+    ++d.dual_batch_layers;
+    d.layers = layer + 1;
+    d.experts += n0 + n1;
+}
+
+BatchGroupStats expert_pool_dispatch_multi_slots(
+    ExpertDispatch& d, const SlotExpertInput* slots, int n_slots, int64_t k,
+    strata::kernels::cpu::NativeArithmetic arithmetic) {
+    BatchGroupStats st;
+    st.total_slots = n_slots;
+    if (d.failed || slots == nullptr || n_slots <= 0 || k <= 0) return st;
+
+    using namespace strata::kernels::cpu;
+    const ExpertLayout& lay = expert_layout();
+    const bool native = lay.native;
+    const bool group_on = [] {
+        const char* v = std::getenv("STRATA_BATCH_EXPERT_GROUP");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool layer_ok = native && d.layers >= 0 && (size_t) d.layers < lay.fmt.size() &&
+                          !q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type) &&
+                          !q2_native_kernels(lay.fmt[(size_t) d.layers].d_type);
+    // Fallback to per-slot dispatch for non-native/Q2_0 packs, single-slot calls, or explicit opt-out.
+    if (!layer_ok || !group_on || n_slots == 1) {
+        const int64_t saved_layer = d.layers;
+        for (int s = 0; s < n_slots; ++s) {
+            if (slots[s].n_tok <= 0) continue;
+            d.layers = saved_layer;
+            expert_pool_dispatch_multi(d, slots[s].x_f, slots[s].ids, slots[s].n_tok, k, slots[s].out, arithmetic);
+            st.total_tokens += slots[s].n_tok;
+        }
+        d.layers = saved_layer + 1;
+        return st;
+    }
+
+    const int64_t layer = d.layers;
+    const int64_t H_l = lay.fmt[(size_t) layer].n_embd;
+    const int32_t* res = d.host_res != nullptr ? d.host_res + layer * d.n_expert : nullptr;
+
+    const auto c0 = std::chrono::steady_clock::now();
+    // 1. Count total tokens across all slots and quantize all layer activations once.
+    thread_local std::vector<int64_t> slot_tok_off;
+    slot_tok_off.resize((size_t) n_slots + 1);
+    for (int s = 0; s < n_slots; ++s) {
+        slot_tok_off[(size_t) s] = st.total_tokens;
+        st.total_tokens += std::max<int64_t>(0, slots[s].n_tok);
+    }
+    slot_tok_off[(size_t) n_slots] = st.total_tokens;
+    if (st.total_tokens <= 0) {
+        ++d.layers;
+        return st;
+    }
+
+    const size_t need_nact = (size_t) st.total_tokens * kNativeActBytes;
+    if (d.nact_multi.size() < need_nact) d.nact_multi.resize(need_nact);
+    static const auto w29_cfg = strata::core::w29_02::DecodeSyncCpuOptConfig::from_env();
+    static const auto w30_cfg = strata::core::w30_03::DecodeOptConfig::from_env();
+    if (strata::core::w30_03::should_parallel_act_quant_v2(
+            w30_cfg.act_quant_thresh, w29_cfg.parallel_quant_all, st.total_tokens,
+            d.pool != nullptr ? d.pool->p_threads() : 0)) {
+        thread_local std::vector<const float*> slot_x_ptrs;
+        slot_x_ptrs.resize((size_t) st.total_tokens);
+        for (int s = 0; s < n_slots; ++s) {
+            const SlotExpertInput& sl = slots[s];
+            const int64_t t_base = slot_tok_off[(size_t) s];
+            for (int64_t t = 0; t < sl.n_tok; ++t) slot_x_ptrs[(size_t) (t_base + t)] = sl.x_f + t * H_l;
+        }
+        struct MultiSlotQuantCtx {
+            const NativeFmt* fmt;
+            const float* const* x_ptrs;
+            uint8_t* nact;
+        } msq{&lay.fmt[(size_t) layer], slot_x_ptrs.data(), d.nact_multi.data()};
+        d.pool->run_range((int) st.total_tokens, [](void* vp, int t) {
+            auto* c = static_cast<MultiSlotQuantCtx*>(vp);
+            native_quant_act(*c->fmt, c->x_ptrs[t], c->nact + (size_t) t * kNativeActBytes);
+        }, &msq);
+    } else {
+        for (int s = 0; s < n_slots; ++s) {
+            const SlotExpertInput& sl = slots[s];
+            const int64_t t_base = slot_tok_off[(size_t) s];
+            for (int64_t t = 0; t < sl.n_tok; ++t) {
+                native_quant_act(lay.fmt[(size_t) layer], sl.x_f + t * H_l,
+                                 d.nact_multi.data() + (size_t) (t_base + t) * kNativeActBytes);
+            }
+        }
+    }
+    const auto c1 = std::chrono::steady_clock::now();
+
+    // 2. Flat zero-per-bucket-alloc two-pass coalescing across Batch 2..8:
+    //    Pass 2a: zero GPU-resident rows, count entries per distinct CPU-missed expert.
+    if ((int64_t) d.job_of.size() < d.n_expert) d.job_of.assign((size_t) d.n_expert, -1);
+    thread_local std::vector<int32_t> slot_seen;
+    slot_seen.assign((size_t) d.n_expert, -1);
+    struct FlatBucket {
+        int32_t expert = -1;
+        const uint8_t* blob = nullptr;
+        int32_t count = 0;
+        int32_t offset = 0;
+        bool is_zc = false;
+        const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
+    };
+    struct PendingEntry {
+        int32_t bucket = 0;
+        const void* act_ptr = nullptr;
+        float* out_row = nullptr;
+    };
+    thread_local std::vector<FlatBucket> buckets;
+    thread_local std::vector<PendingEntry> pending;
+    buckets.clear();
+    pending.clear();
+    static const auto w32_cfg = strata::core::w32_03::CpuMoeFastConfig::from_env();
+
+    for (int s = 0; s < n_slots; ++s) {
+        const SlotExpertInput& sl = slots[s];
+        const int64_t t_base = slot_tok_off[(size_t) s];
+        for (int64_t t = 0; t < sl.n_tok; ++t) {
+            const void* act_ptr = d.nact_multi.data() + (size_t) (t_base + t) * kNativeActBytes;
+            for (int64_t r = 0; r < k; ++r) {
+                const int64_t idx = t * k + r;
+                const int32_t e = sl.ids[idx];
+                float* row = sl.out + idx * H_l;
+                if (e < 0 || e >= d.n_expert) {
+                    std::memset(row, 0, (size_t) H_l * sizeof(float));
+                    continue;
+                }
+                if (res != nullptr && res[e] >= 0) {
+                    std::memset(row, 0, (size_t) H_l * sizeof(float));
+                    continue;
+                }
+                if (slot_seen[(size_t) e] != s) {
+                    slot_seen[(size_t) e] = s;
+                    ++st.per_slot_blobs;
+                }
+                int16_t& jo = d.job_of[(size_t) e];
+                if (jo < 0) {
+                    if (w32_cfg.batch_dedup) {
+                        jo = (int16_t) buckets.size();
+                        buckets.push_back(FlatBucket{e, nullptr, 0, 0, false, {nullptr, nullptr, nullptr}});
+                    } else {
+                        const uint8_t* bp = d.src->blob(layer, e);
+                        if (bp == nullptr) {
+                            std::memset(row, 0, (size_t) H_l * sizeof(float));
+                            continue;
+                        }
+                        jo = (int16_t) buckets.size();
+                        buckets.push_back(FlatBucket{e, bp, 0, 0, false, {nullptr, nullptr, nullptr}});
+                    }
+                }
+                ++buckets[(size_t) jo].count;
+                pending.push_back(PendingEntry{(int32_t) jo, act_ptr, row});
+                ++st.cpu_entries;
+            }
+        }
+    }
+
+    if (w32_cfg.batch_dedup && !buckets.empty() && d.src != nullptr) {
+        thread_local std::vector<int64_t> slot_miss;
+        slot_miss.resize(buckets.size());
+        for (size_t bi = 0; bi < buckets.size(); ++bi) slot_miss[bi] = buckets[bi].expert;
+        if (d.cold_mode >= 3) {
+            thread_local std::vector<uint8_t> slot_mstate;
+            slot_mstate.assign(slot_miss.size(), 0);
+            const int64_t npend = d.src->prefetch_begin(layer, slot_miss.data(), (int64_t) slot_miss.size(), slot_mstate.data());
+            if (npend > 0) d.src->wait_landed(layer, slot_miss.data(), (int64_t) slot_miss.size(), slot_mstate.data());
+        } else {
+            d.src->prefetch(layer, slot_miss.data(), (int64_t) slot_miss.size());
+        }
+        for (FlatBucket& fb : buckets) {
+            const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
+            const bool zc = d.cold_mode >= 3 && native && d.src->zc_roles(layer, fb.expert, zp);
+            if (zc) {
+                fb.is_zc = true;
+                fb.zp[0] = zp[0];
+                fb.zp[1] = zp[1];
+                fb.zp[2] = zp[2];
+                fb.blob = zp[0];
+                ++d.cold_zc;
+            } else {
+                fb.blob = d.src->blob(layer, fb.expert);
+            }
+        }
+    }
+
+    st.grouped_blobs = (int64_t) buckets.size();
+    st.blobs_saved = st.per_slot_blobs - st.grouped_blobs;
+
+    // Pass 2b: scatter into contiguous flat arrays and build BulkExpertJob descriptors.
+    thread_local std::vector<const void*> flat_nact;
+    thread_local std::vector<float*> flat_out;
+    thread_local std::vector<BulkExpertJob> bulk_jobs;
+    thread_local std::vector<NativeFmt> slot_zc_fmts;
+    flat_nact.resize(pending.size());
+    flat_out.resize(pending.size());
+    bulk_jobs.clear();
+    bulk_jobs.reserve(buckets.size());
+    slot_zc_fmts.resize(buckets.size());
+
+    int32_t cur = 0;
+    for (size_t bi = 0; bi < buckets.size(); ++bi) {
+        buckets[bi].offset = cur;
+        cur += buckets[bi].count;
+        buckets[bi].count = 0;  // reuse as write cursor
+    }
+    for (const PendingEntry& pe : pending) {
+        FlatBucket& fb = buckets[(size_t) pe.bucket];
+        if (fb.blob == nullptr) {
+            std::memset(pe.out_row, 0, (size_t) H_l * sizeof(float));
+            continue;
+        }
+        const int32_t pos = fb.offset + fb.count++;
+        flat_nact[(size_t) pos] = pe.act_ptr;
+        flat_out[(size_t) pos] = pe.out_row;
+    }
+    for (size_t bi = 0; bi < buckets.size(); ++bi) {
+        if (buckets[bi].blob == nullptr || buckets[bi].count <= 0) continue;
+        BulkExpertJob bj;
+        bj.blob = buckets[bi].blob;
+        bj.fmt = nullptr;
+        if (buckets[bi].is_zc) {
+            NativeFmt& f = slot_zc_fmts[bi];
+            f = lay.fmt[(size_t) layer];
+            f.up_off = (size_t) ((uintptr_t) buckets[bi].zp[1] - (uintptr_t) buckets[bi].zp[0]);
+            f.down_off = (size_t) ((uintptr_t) buckets[bi].zp[2] - (uintptr_t) buckets[bi].zp[0]);
+            bj.fmt = &f;
+        }
+        bj.nact = flat_nact.data() + buckets[bi].offset;
+        bj.out = flat_out.data() + buckets[bi].offset;
+        bj.nt = buckets[bi].count;
+        bulk_jobs.push_back(bj);
+    }
+    const auto c2 = std::chrono::steady_clock::now();
+
+    // 3. Dispatch all coalesced cross-slot experts in a single bulk pool call (1x DDR5 weight read per expert).
+    if (!bulk_jobs.empty() && d.pool != nullptr) {
+        d.pool->run_split_bulk_native(lay.fmt[(size_t) layer], bulk_jobs.data(), (int) bulk_jobs.size(), arithmetic);
+    }
+    const auto c3 = std::chrono::steady_clock::now();
+
+    // Reset job_of for next layer.
+    for (const FlatBucket& fb : buckets) d.job_of[(size_t) fb.expert] = -1;
+
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    d.ms_actq += ms(c0, c1);
+    d.ms_jobs += ms(c1, c2);
+    d.ms_run += ms(c2, c3);
+    d.multi_misses += st.grouped_blobs;
+    d.multi_entries += st.cpu_entries;
+    ++d.layers;
+    d.experts += st.total_tokens * k;
+    return st;
 }
 
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {
@@ -6225,6 +11293,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // `hit_out` is ZEROED rather than overwritten: the kernel writes only the rows this layer's hits own,
         // so a row that was a hit last layer and a miss this one would still hold last layer's expert and
         // `add_inplace` would sum it in.  Finite, plausible, wrong.
+        const CriticalDmaGuard crit_guard;
         if (cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != cudaSuccess ||
             cudaMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
             cudaMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
@@ -7266,25 +12335,44 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
     layer_dev.resize((size_t) layers);
     card_dev = devices;
     card_stream.assign(devices.size(), nullptr);
+    card_pace_ev.assign(devices.size() * (size_t) kPacingRingMax, nullptr);
     card_mem.assign(devices.size(), nullptr);
     card_round.assign(devices.size(), ~0ull);
     card_used.assign(devices.size(), 0);
+    card_stage.assign(devices.size(), CardStaging{});
+    dma_chunk_bytes = pcie_dma_chunk_bytes();
+    dma_inflight = std::min(pcie_dma_inflight_chunks(), kPacingRingMax);
+    dma_pacing_us = pcie_dma_pacing_us();
     const auto& lay = strata::kernels::cpu::expert_layout();
     for (size_t c = 0; c < devices.size(); ++c) {
         uint64_t bytes = 0;
+        uint64_t max_bb = 0;
         for (int64_t l = 0; l < layers; ++l)
-            if (card_of_layer[(size_t) l] == (int) c) bytes += (uint64_t) slots * (uint64_t) lay.blob_bytes(l);
+            if (card_of_layer[(size_t) l] == (int) c) {
+                const uint64_t bb = (uint64_t) lay.blob_bytes(l);
+                bytes += (uint64_t) slots * bb;
+                if (bb > max_bb) max_bb = bb;
+            }
         if (bytes == 0) continue;
         const OnDevice on(devices[c]);
         cudaStream_t s = nullptr;
         if (cudaMalloc(&card_mem[c], bytes) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            create_qos_stream(&s, StreamQos::Low) != cudaSuccess) {
             cudaGetLastError();
             err = "cannot allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" + std::to_string(devices[c]) +
                   " (raise --vram-reserve-mib by about that much)";
             return false;
         }
         card_stream[c] = s;
+        for (int pe = 0; pe < dma_inflight; ++pe) {
+            cudaEvent_t pev = nullptr;
+            if (cudaEventCreateWithFlags(&pev, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                dma_inflight = pe;
+                break;
+            }
+            card_pace_ev[c * (size_t) kPacingRingMax + (size_t) pe] = pev;
+        }
         uint64_t off = 0;
         for (int64_t l = 0; l < layers; ++l) {
             if (card_of_layer[(size_t) l] != (int) c) continue;
@@ -7304,9 +12392,180 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
                 off += bb;
             }
         }
+        // Double-buffered pinned host staging for unpinned RAM-backed experts (eliminates pageable H2D stalls
+        // and overlaps DDR5 memcpy in half (1 - cur) with active PCIe Gen3 x4 DMA from half (cur)).
+        if (stage_blobs > 0 && max_bb > 0) {
+            const size_t try_bytes[2] = {(size_t) stage_blobs * (size_t) max_bb, (size_t) max_bb};
+            CardStaging& st = card_stage[c];
+            for (size_t sb : try_bytes) {
+                bool ok = true;
+                for (int b = 0; b < kStageBufs; ++b) {
+                    cudaEvent_t bev = nullptr;
+                    if (cudaHostAlloc((void**) &st.buf[b], sb, cudaHostAllocDefault) != cudaSuccess ||
+                        st.buf[b] == nullptr ||
+                        cudaEventCreateWithFlags(&bev, cudaEventDisableTiming) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (bev) cudaEventDestroy(bev);
+                        ok = false;
+                        break;
+                    }
+                    st.ev[b] = bev;
+                }
+                if (ok) {
+                    st.buf_bytes = sb;
+                    break;
+                }
+                for (int b = 0; b < kStageBufs; ++b) {
+                    if (st.ev[b]) { cudaEventDestroy((cudaEvent_t) st.ev[b]); st.ev[b] = nullptr; }
+                    if (st.buf[b]) { cudaFreeHost(st.buf[b]); st.buf[b] = nullptr; }
+                }
+            }
+        }
     }
     filler_ = std::thread([this] { fill_loop(); });
     return true;
+}
+
+bool ForesightSwap::init_budgeted(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
+                                  const std::vector<int>& devices, size_t max_budget_bytes,
+                                  size_t safety_floor_bytes, std::string& err) {
+    (void) card_of_layer;
+    if (devices.empty() || layers <= 0 || experts <= 0) {
+        err = "invalid device or model dimensions for prediction ring";
+        return false;
+    }
+    const int dev0 = devices[0];
+    const OnDevice on(dev0);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cudaMemGetInfo failed; prediction ring degraded to 0 bytes";
+        return false;
+    }
+    const size_t budget_b = free_b > safety_floor_bytes ? std::min(max_budget_bytes, free_b - safety_floor_bytes) : 0;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    uint64_t max_bb = 0;
+    for (int64_t l = 0; l < layers; ++l) max_bb = std::max<uint64_t>(max_bb, (uint64_t) lay.blob_bytes(l));
+    if (max_bb == 0 || budget_b < max_bb) {
+        err = "free VRAM " + std::to_string(free_b >> 20) + " MiB leaves " + std::to_string(budget_b >> 20) +
+              " MiB above the " + std::to_string(safety_floor_bytes >> 20) + " MiB floor (< 1 expert blob); safe degradation to 0";
+        return false;
+    }
+    const int n_ring = (int) std::min<uint64_t>(128, budget_b / max_bb);
+    const size_t alloc_bytes = (size_t) n_ring * (size_t) max_bb;
+    global_ring = true;
+    ring_slots = n_ring;
+    ring_budget_bytes = alloc_bytes;
+    slots = n_ring;
+    n_layers = layers;
+    n_expert = experts;
+    slot.reset(new Slot[(size_t) n_ring]);
+    where.assign((size_t) (layers * experts), -1);
+    miss_cnt.assign((size_t) (layers * experts), 0);
+    miss_at.assign((size_t) (layers * experts), 0);
+    layer_card.assign((size_t) layers, 0);
+    layer_dev.assign((size_t) layers, dev0);
+    card_dev = {dev0};
+    card_stream.assign(1, nullptr);
+    card_pace_ev.assign((size_t) kPacingRingMax, nullptr);
+    card_mem.assign(1, nullptr);
+    card_round.assign(1, ~0ull);
+    card_used.assign(1, 0);
+    dma_chunk_bytes = pcie_dma_chunk_bytes();
+    dma_inflight = std::min(pcie_dma_inflight_chunks(), kPacingRingMax);
+    dma_pacing_us = pcie_dma_pacing_us();
+
+    cudaStream_t s = nullptr;
+    if (cudaMalloc(&card_mem[0], alloc_bytes) != cudaSuccess ||
+        create_dma_qos_stream(&s) != cudaSuccess) {
+        cudaGetLastError();
+        if (card_mem[0]) { cudaFree(card_mem[0]); card_mem[0] = nullptr; }
+        err = "cannot allocate " + std::to_string(alloc_bytes >> 20) + " MiB prediction ring on CUDA" + std::to_string(dev0);
+        return false;
+    }
+    card_stream[0] = s;
+    for (int pe = 0; pe < dma_inflight; ++pe) {
+        cudaEvent_t pev = nullptr;
+        if (cudaEventCreateWithFlags(&pev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            dma_inflight = pe;
+            break;
+        }
+        card_pace_ev[(size_t) pe] = pev;
+    }
+    for (int i = 0; i < n_ring; ++i) {
+        Slot& sl = slot[(size_t) i];
+        sl.layer = -1;
+        sl.expert = -1;
+        sl.dptr = (unsigned long long) ((uint8_t*) card_mem[0] + (size_t) i * (size_t) max_bb);
+        sl.bytes = max_bb;
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot create prediction ring completion events";
+            return false;
+        }
+        sl.ev = ev;
+    }
+    bounce_dev = dev0;
+    cudaEvent_t bev = nullptr;
+    if (cudaHostAlloc((void**) &bounce_buf, (size_t) max_bb, cudaHostAllocDefault) == cudaSuccess &&
+        cudaEventCreateWithFlags(&bev, cudaEventDisableTiming) == cudaSuccess) {
+        bounce_bytes = (size_t) max_bb;
+        bounce_ev = bev;
+    } else {
+        cudaGetLastError();
+        if (bounce_buf) { cudaFreeHost(bounce_buf); bounce_buf = nullptr; }
+        if (bev) cudaEventDestroy(bev);
+        bounce_bytes = 0;
+        bounce_ev = nullptr;
+    }
+    filler_ = std::thread([this] { fill_loop(); });
+    return true;
+}
+
+bool ForesightSwap::init_shadow(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
+                                const std::vector<int>& devices) {
+    if (layers <= 0 || experts <= 0 || (int64_t) card_of_layer.size() != layers || devices.empty()) return false;
+    n_layers = layers;
+    n_expert = experts;
+    slots = 0;
+    ring_slots = 0;
+    global_ring = false;
+    device_hits_shadow = true;
+    shadow_only = true;
+    layer_card = card_of_layer;
+    card_dev = devices;
+    card_stream.assign(devices.size(), nullptr);
+    card_mem.assign(devices.size(), nullptr);
+    layer_dev.resize((size_t) layers, 0);
+    for (int64_t l = 0; l < layers; ++l) {
+        const int c = card_of_layer[(size_t) l];
+        layer_dev[(size_t) l] = (c >= 0 && (size_t) c < devices.size()) ? devices[(size_t) c] : devices[0];
+    }
+    card_round.assign(devices.size(), ~0ull);
+    card_used.assign(devices.size(), 0);
+    where.assign((size_t) (layers * experts), -1);
+    miss_cnt.assign((size_t) (layers * experts), 0);
+    miss_at.assign((size_t) (layers * experts), 0);
+    shadow_queued_.assign((size_t) (layers * experts), 0);
+    return true;
+}
+
+int ForesightSwap::drain_shadow_promotions(std::pair<int64_t, int32_t>* out, int max_n) {
+    if (out == nullptr || max_n <= 0) return 0;
+    std::lock_guard<std::mutex> smu_lk(smu_);
+    int n = 0;
+    while (n < max_n && !shadow_ready_.empty()) {
+        const auto item = shadow_ready_.front();
+        shadow_ready_.pop_front();
+        if (item.first >= 0 && item.first < n_layers && item.second >= 0 && item.second < n_expert) {
+            const size_t key = (size_t) (item.first * n_expert + item.second);
+            if (key < shadow_queued_.size()) shadow_queued_[key] = 0;
+            out[n++] = item;
+        }
+    }
+    return n;
 }
 
 ForesightSwap::~ForesightSwap() {
@@ -7319,46 +12578,278 @@ ForesightSwap::~ForesightSwap() {
     for (size_t c = 0; c < card_dev.size(); ++c) {
         const OnDevice on(card_dev[c]);
         if (card_stream[c]) cudaStreamSynchronize((cudaStream_t) card_stream[c]);
+        if (c < card_stage.size()) {
+            for (int b = 0; b < kStageBufs; ++b) {
+                if (card_stage[c].ev[b]) cudaEventDestroy((cudaEvent_t) card_stage[c].ev[b]);
+                if (card_stage[c].buf[b]) cudaFreeHost(card_stage[c].buf[b]);
+            }
+        }
+        for (int pe = 0; pe < kPacingRingMax; ++pe) {
+            const size_t ei = c * (size_t) kPacingRingMax + (size_t) pe;
+            if (ei < card_pace_ev.size() && card_pace_ev[ei]) cudaEventDestroy((cudaEvent_t) card_pace_ev[ei]);
+        }
         if (card_mem[c]) cudaFree(card_mem[c]);
         if (card_stream[c]) cudaStreamDestroy((cudaStream_t) card_stream[c]);
     }
+    if (bounce_ev || bounce_buf) {
+        const OnDevice on(bounce_dev);
+        if (bounce_ev) cudaEventDestroy((cudaEvent_t) bounce_ev);
+        if (bounce_buf) cudaFreeHost(bounce_buf);
+    }
     if (slot)
-        for (int64_t i = 0; i < n_layers * slots; ++i)
+        for (int64_t i = 0; i < total_slots(); ++i)
             if (slot[(size_t) i].ev) cudaEventDestroy((cudaEvent_t) slot[(size_t) i].ev);
 }
 
 void ForesightSwap::fill_loop() {
     strata::platform::name_this_thread("strata-fill");
     int cur_dev = -1;
+    const int batch_cap = std::max(1, std::min(dma_batch, kMaxDmaBatch));
+    const int batch_mode = dma_batch_mode(1);
+    std::vector<int64_t> popped;
+    popped.reserve((size_t) batch_cap);
+    std::vector<int64_t> pin_list, stage_list, bounce_list;
+    pin_list.reserve((size_t) batch_cap);
+    stage_list.reserve((size_t) batch_cap);
+    bounce_list.reserve((size_t) batch_cap);
+    std::vector<void*> dsts;
+    std::vector<const void*> srcs;
+    std::vector<size_t> sizes;
+    std::vector<int64_t> sub_slots;
+    dsts.reserve((size_t) batch_cap);
+    srcs.reserve((size_t) batch_cap);
+    sizes.reserve((size_t) batch_cap);
+    sub_slots.reserve((size_t) batch_cap);
+
     for (;;) {
-        int64_t idx;
+        popped.clear();
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            cv_.wait(lk, [&] { return stop_ || !pqueue_.empty(); });
             if (stop_) return;
-            idx = queue_.front();
-            queue_.pop_front();
+            // Drain up to `batch_cap` highest-priority items without extra waiting.
+            while (!pqueue_.empty() && (int) popped.size() < batch_cap) {
+                std::pop_heap(pqueue_.begin(), pqueue_.end());
+                const QueueItem item = pqueue_.back();
+                pqueue_.pop_back();
+                Slot& sl = slot[(size_t) item.idx];
+                if (sl.gen.load(std::memory_order_acquire) != item.gen) {
+                    // Slot was dropped by `hold` before DMA started: skip PCIe transfer cleanly.
+                    sl.cancelled.store(true, std::memory_order_release);
+                    cancelled_skips.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                popped.push_back(item.idx);
+            }
         }
-        Slot& sl = slot[(size_t) idx];
-        const int64_t l = idx / slots;
-        const int dev = layer_dev[(size_t) l];
-        if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
-        cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
-        if (cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-            cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
-            cudaGetLastError();
-            if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
-            continue;   // never marked issued: the slot is never used
+        if (popped.empty()) continue;
+
+        for (size_t c = 0; c < card_dev.size(); ++c) {
+            pin_list.clear();
+            stage_list.clear();
+            bounce_list.clear();
+            for (int64_t idx : popped) {
+                const Slot& sl = slot[(size_t) idx];
+                const int64_t l = global_ring ? (int64_t) sl.layer : (idx / slots);
+                if (l < 0 || l >= n_layers) continue;
+                if (layer_card[(size_t) l] != (int) c) continue;
+                if (sl.needs_stage) stage_list.push_back(idx);
+                else if (sl.needs_bounce) bounce_list.push_back(idx);
+                else pin_list.push_back(idx);
+            }
+            if (pin_list.empty() && stage_list.empty() && bounce_list.empty()) continue;
+
+            const int dev = card_dev[c];
+            if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
+            cudaStream_t s = (cudaStream_t) card_stream[c];
+            cudaEvent_t pace_evs[kPacingRingMax] = {};
+            const int inflight = std::min(dma_inflight, kPacingRingMax);
+            if (dma_chunk_bytes > 0) {
+                for (int pe = 0; pe < inflight; ++pe) {
+                    const size_t ei = c * (size_t) kPacingRingMax + (size_t) pe;
+                    if (ei < card_pace_ev.size()) pace_evs[pe] = (cudaEvent_t) card_pace_ev[ei];
+                }
+            }
+
+            // 1) Direct pinned experts: sort by (dptr, src) and submit as one coalesced/batched H2D transfer
+            //    (or micro-paced chunked H2D when STRATA_PCIE_DMA_CHUNK_KB > 0).
+            if (!pin_list.empty()) {
+                std::sort(pin_list.begin(), pin_list.end(), [&](int64_t a, int64_t b) {
+                    const Slot& sa = slot[(size_t) a];
+                    const Slot& sb = slot[(size_t) b];
+                    if (sa.dptr != sb.dptr) return sa.dptr < sb.dptr;
+                    return sa.src < sb.src;
+                });
+                if (dma_chunk_bytes > 0) {
+                    for (int64_t idx : pin_list) {
+                        Slot& sl = slot[(size_t) idx];
+                        if (paced_memcpy_async_with_chunk((void*) sl.dptr, sl.src, (size_t) sl.bytes, cudaMemcpyHostToDevice, s,
+                                                          dma_chunk_bytes, inflight > 0 ? pace_evs : nullptr, inflight,
+                                                          dma_pacing_us, /*yield_critical=*/true) != cudaSuccess ||
+                            cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+                            cudaGetLastError();
+                            if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+                            continue;
+                        }
+                        const uint64_t nch = (sl.bytes > dma_chunk_bytes)
+                            ? (uint64_t) ((sl.bytes + dma_chunk_bytes - 1) / dma_chunk_bytes) : 1ull;
+                        paced_chunks.fetch_add(nch, std::memory_order_relaxed);
+                        sl.issued.store(true, std::memory_order_release);
+                    }
+                } else {
+                    dsts.clear(); srcs.clear(); sizes.clear();
+                    for (int64_t idx : pin_list) {
+                        const Slot& sl = slot[(size_t) idx];
+                        dsts.push_back((void*) sl.dptr);
+                        srcs.push_back(sl.src);
+                        sizes.push_back((size_t) sl.bytes);
+                    }
+                    size_t merged = 0;
+                    if (copy_blobs_coalesced(dsts.data(), srcs.data(), sizes.data(),
+                                             dsts.size(), s, batch_mode, &merged) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+                        continue;
+                    }
+                    if (dsts.size() > 1) batched_submits.fetch_add(1, std::memory_order_relaxed);
+                    if (merged > 0) coalesced_runs.fetch_add((uint64_t) merged, std::memory_order_relaxed);
+                    for (int64_t idx : pin_list) {
+                        Slot& sl = slot[(size_t) idx];
+                        if (cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+                            cudaGetLastError();
+                            if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: event record failed - swap space off\n");
+                            continue;
+                        }
+                        sl.issued.store(true, std::memory_order_release);
+                    }
+                }
+            }
+
+            // 2) Unpinned RAM-backed experts: double-buffered pinned staging + coalesced batched H2D
+            //    (or micro-paced chunked H2D when STRATA_PCIE_DMA_CHUNK_KB > 0).
+            if (!stage_list.empty() && c < card_stage.size() && card_stage[c].buf[0] != nullptr) {
+                CardStaging& st = card_stage[c];
+                std::sort(stage_list.begin(), stage_list.end(), [&](int64_t a, int64_t b) {
+                    return slot[(size_t) a].dptr < slot[(size_t) b].dptr;
+                });
+                size_t pos = 0;
+                while (pos < stage_list.size()) {
+                    const int buf = st.cur;
+                    if (st.busy[buf]) {
+                        if (cudaEventSynchronize((cudaEvent_t) st.ev[buf]) != cudaSuccess) {
+                            cudaGetLastError();
+                            if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: staging sync failed - swap space off\n");
+                            break;
+                        }
+                        st.busy[buf] = false;
+                    }
+                    dsts.clear(); srcs.clear(); sizes.clear(); sub_slots.clear();
+                    size_t off = 0;
+                    while (pos < stage_list.size()) {
+                        const int64_t idx = stage_list[pos];
+                        const Slot& sl = slot[(size_t) idx];
+                        if (sl.bytes > st.buf_bytes) { ++pos; continue; }
+                        if (off + (size_t) sl.bytes > st.buf_bytes) break;
+                        uint8_t* stage_ptr = st.buf[buf] + off;
+                        std::memcpy(stage_ptr, sl.src, (size_t) sl.bytes);
+                        dsts.push_back((void*) sl.dptr);
+                        srcs.push_back(stage_ptr);
+                        sizes.push_back((size_t) sl.bytes);
+                        sub_slots.push_back(idx);
+                        off += (size_t) sl.bytes;
+                        ++pos;
+                    }
+                    if (dsts.empty()) continue;
+                    bool copy_ok = true;
+                    if (dma_chunk_bytes > 0) {
+                        for (size_t k = 0; k < dsts.size(); ++k) {
+                            if (paced_memcpy_async_with_chunk(dsts[k], srcs[k], sizes[k], cudaMemcpyHostToDevice, s,
+                                                              dma_chunk_bytes, inflight > 0 ? pace_evs : nullptr, inflight,
+                                                              dma_pacing_us, /*yield_critical=*/true) != cudaSuccess) {
+                                copy_ok = false;
+                                break;
+                            }
+                            const uint64_t nch = (sizes[k] > dma_chunk_bytes)
+                                ? (uint64_t) ((sizes[k] + dma_chunk_bytes - 1) / dma_chunk_bytes) : 1ull;
+                            paced_chunks.fetch_add(nch, std::memory_order_relaxed);
+                        }
+                    } else {
+                        size_t merged = 0;
+                        if (copy_blobs_coalesced(dsts.data(), srcs.data(), sizes.data(),
+                                                 dsts.size(), s, batch_mode, &merged) != cudaSuccess) {
+                            copy_ok = false;
+                        } else {
+                            if (dsts.size() > 1) batched_submits.fetch_add(1, std::memory_order_relaxed);
+                            if (merged > 0) coalesced_runs.fetch_add((uint64_t) merged, std::memory_order_relaxed);
+                        }
+                    }
+                    if (!copy_ok || cudaEventRecord((cudaEvent_t) st.ev[buf], s) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: staged copy failed - swap space off\n");
+                        break;
+                    }
+                    st.busy[buf] = true;
+                    st.cur ^= 1;
+                    for (int64_t idx : sub_slots) {
+                        Slot& sl = slot[(size_t) idx];
+                        if (cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+                            cudaGetLastError();
+                            if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: staged event failed - swap space off\n");
+                            continue;
+                        }
+                        sl.issued.store(true, std::memory_order_release);
+                    }
+                }
+            }
+
+            // 3) Single-bounce fallback (global_ring when double-buffered staging is disabled)
+            for (int64_t idx : bounce_list) {
+                Slot& sl = slot[(size_t) idx];
+                if (bounce_buf == nullptr || sl.bytes > bounce_bytes) continue;
+                if (bounce_in_use && bounce_ev != nullptr) {
+                    if (cudaEventSynchronize((cudaEvent_t) bounce_ev) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: prediction ring: bounce sync failed - ring off\n");
+                        continue;
+                    }
+                    bounce_in_use = false;
+                }
+                std::memcpy(bounce_buf, sl.src, (size_t) sl.bytes);
+                const cudaError_t cerr = (dma_chunk_bytes > 0)
+                    ? paced_memcpy_async_with_chunk((void*) sl.dptr, bounce_buf, (size_t) sl.bytes, cudaMemcpyHostToDevice, s,
+                                                    dma_chunk_bytes, inflight > 0 ? pace_evs : nullptr, inflight,
+                                                    dma_pacing_us, /*yield_critical=*/true)
+                    : cudaMemcpyAsync((void*) sl.dptr, bounce_buf, sl.bytes, cudaMemcpyHostToDevice, s);
+                if (cerr != cudaSuccess ||
+                    (bounce_ev != nullptr && cudaEventRecord((cudaEvent_t) bounce_ev, s) != cudaSuccess) ||
+                    cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+                    continue;
+                }
+                if (dma_chunk_bytes > 0) {
+                    const uint64_t nch = (sl.bytes > dma_chunk_bytes)
+                        ? (uint64_t) ((sl.bytes + dma_chunk_bytes - 1) / dma_chunk_bytes) : 1ull;
+                    paced_chunks.fetch_add(nch, std::memory_order_relaxed);
+                }
+                bounce_in_use = true;
+                ++bounce_copies;
+                sl.issued.store(true, std::memory_order_release);
+            }
         }
-        sl.issued.store(true, std::memory_order_release);
     }
 }
 
 bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr) {
+    if (shadow_only || device_hits_shadow || !slot || failed.load(std::memory_order_relaxed)) return false;
+    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
     std::lock_guard<std::mutex> smu_lk(smu_);
     const int s = where[(size_t) (layer * n_expert + expert)];
     if (s < 0) return false;
-    Slot& sl = slot[(size_t) (layer * slots + s)];
+    const int64_t sidx = slot_index_for(layer, s);
+    if (sidx < 0 || sidx >= total_slots()) return false;
+    Slot& sl = slot[(size_t) sidx];
+    if (global_ring && (sl.layer != layer || sl.expert != expert)) return false;
     if (!sl.ready) {
         if (!sl.loading || !sl.issued.load(std::memory_order_acquire)) { ++pending; return false; }
         const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
@@ -7395,12 +12886,17 @@ void ForesightSwap::hold(int64_t layer, int32_t expert) {
     if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return;
     std::lock_guard<std::mutex> smu_lk(smu_);
     const size_t key = (size_t) (layer * n_expert + expert);
+    if (key >= where.size()) return;
     const int s = where[key];
     where[key] = kHeld;
-    if (s < 0) return;
-    Slot& sl = slot[(size_t) (layer * slots + s)];
+    if (s < 0 || shadow_only || !slot) return;
+    const int64_t sidx = slot_index_for(layer, s);
+    if (sidx < 0 || sidx >= total_slots()) return;
+    Slot& sl = slot[(size_t) sidx];
+    if (global_ring && (sl.layer != layer || sl.expert != expert)) return;
     sl.expert = kDropped;   // `loading` and `last_ref` stay: a copy in flight and a window that read it are waited for
     sl.ready = false;
+    sl.gen.fetch_add(1, std::memory_order_release);   // cancel if still queued in priority queue (saves PCIe DMA)
     ++dropped;
 }
 
@@ -7411,18 +12907,18 @@ void ForesightSwap::unhold(int64_t layer, int32_t expert) {
     if (w == kHeld) w = -1;
 }
 
-void ForesightSwap::note_miss(ExpertSource* src, int64_t layer, int32_t expert) {
+void ForesightSwap::note_miss(ExpertSource* src, int64_t layer, int32_t expert, float score) {
     std::lock_guard<std::mutex> smu_lk(smu_);
-    request_locked(src, layer, expert, false);
+    request_locked(src, layer, expert, false, score);
 }
 
-void ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert) {
+void ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert, float score) {
     if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return;
     std::lock_guard<std::mutex> smu_lk(smu_);
-    request_locked(src, layer, expert, true);
+    request_locked(src, layer, expert, true, score);
 }
 
-void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted_copy) {
+void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted_copy, float score) {
     if (failed.load(std::memory_order_relaxed)) return;
     const size_t key = (size_t) (layer * n_expert + expert);
     if (where[key] != -1) return;                       // already on its way, or held by an exchange (#2134)
@@ -7433,56 +12929,130 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         if (miss_cnt[key] < 255) ++miss_cnt[key];
         if (miss_cnt[key] < admit) return;
     }
+    // Hit-expectation priority filter: keep low-probability guesses off the 3.2 GB/s PCIe Gen3 x4 bus.
+    // Proactive next-layer predictions receive a 1.5x urgency boost over reactive past-layer misses.
+    const float prio = predicted_copy ? (score * 1.5f) : score;
+    if (min_score > 0.0f && prio < min_score) {
+        ++filtered_low_prio;
+        return;
+    }
     const int c = layer_card[(size_t) layer];
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
-    if (card_used[(size_t) c] >= budget) { ++over_budget; return; }
-    if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
-    const uint8_t* b = src->blob(layer, expert);
+    const int eff_budget = predicted_copy ? std::max(1, (budget * 3) / 4) : budget;
+    if (card_used[(size_t) c] >= eff_budget) { ++over_budget; return; }
+    if (device_hits_shadow) {
+        if (shadow_queued_.size() == (size_t) (n_layers * n_expert) && shadow_queued_[key] == 0 &&
+            shadow_ready_.size() < kMaxShadowQueue) {
+            shadow_queued_[key] = 1;
+            shadow_ready_.emplace_back(layer, expert);
+            ++card_used[(size_t) c];
+            ++shadow_promotions;
+            if (predicted_copy) ++predicted;
+        }
+        if (shadow_only) return;
+    }
+    if (src == nullptr) return;
+    const bool is_pinned = src->pinned(layer, expert);
+    bool needs_stage = false;
+    bool use_bounce = false;
+    const uint8_t* b = nullptr;
+    if (is_pinned) {
+        b = src->blob(layer, expert);
+    } else if ((size_t) c < card_stage.size() && card_stage[(size_t) c].buf[0] != nullptr &&
+               !src->transient(layer, expert)) {
+        // Non-transient RAM-backed unpinned expert: stage through double-buffered pinned host memory.
+        b = src->blob_stable(layer, expert);
+        needs_stage = (b != nullptr);
+    } else if (global_ring && bounce_buf != nullptr && !src->transient(layer, expert)) {
+        // Fallback when double-buffered staging is disabled: single pinned bounce buffer in global_ring mode.
+        b = src->blob_stable(layer, expert);
+        use_bounce = (b != nullptr);
+    } else {
+        return;   // async copies need pinned memory, double-buffered staging, or global_ring bounce support
+    }
     if (b == nullptr) return;
+    const uint64_t bb = (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+    if (needs_stage && bb > card_stage[(size_t) c].buf_bytes) return;
+    if (global_ring && bb > bounce_bytes && use_bounce) return;
     int best = -1;
     uint64_t best_ref = ~0ull;
-    for (int s = 0; s < slots; ++s) {   // an empty slot, else the one used longest ago that no window can still read
-        Slot& sl = slot[(size_t) (layer * slots + s)];
+    const int n_scan = global_ring ? ring_slots : slots;
+    for (int s = 0; s < n_scan; ++s) {   // an empty slot, else the one used longest ago that no window can still read
+        Slot& sl = slot[(size_t) slot_index_for(layer, s)];
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
-            if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
-            const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
-            if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
-            sl.loading = false;
-            sl.ready = true;
+            if (sl.last_ref + (uint64_t) depth > now) continue;
+            if (sl.cancelled.load(std::memory_order_acquire)) {
+                sl.loading = false;
+                sl.ready = false;
+            } else {
+                if (!sl.issued.load(std::memory_order_acquire)) continue;
+                const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
+                if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
+                sl.loading = false;
+                sl.ready = true;
+            }
         }
         if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
-        if (sl.last_ref + (uint64_t) depth > now) continue;
+        const uint64_t min_age = (uint64_t) depth + (predicted_copy ? 1ull : 0ull);
+        if (sl.last_ref + min_age > now) continue;
         if (sl.last_ref < best_ref) { best_ref = sl.last_ref; best = s; }
     }
     if (best < 0) { ++busy; return; }
-    Slot& sl = slot[(size_t) (layer * slots + best)];
-    if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
+    const int64_t sidx = slot_index_for(layer, best);
+    Slot& sl = slot[(size_t) sidx];
+    if (sl.expert >= 0) {
+        const int64_t old_l = global_ring ? (int64_t) sl.layer : layer;
+        if (old_l >= 0 && old_l < n_layers) where[(size_t) (old_l * n_expert + sl.expert)] = -1;
+    }
+    sl.layer = (int32_t) layer;
     sl.expert = expert;
     sl.ready = false;
     sl.loading = true;
     sl.issued.store(false, std::memory_order_relaxed);
+    sl.cancelled.store(false, std::memory_order_relaxed);
+    const uint64_t g = sl.gen.fetch_add(1, std::memory_order_release) + 1;
     sl.src = b;
+    sl.bytes = bb;
+    sl.needs_bounce = use_bounce;
+    sl.score = prio;
+    sl.needs_stage = needs_stage;
     sl.last_ref = now;
     where[key] = (int16_t) best;
     ++card_used[(size_t) c];
     ++copies;
     if (predicted_copy) ++predicted;
+    if (needs_stage) ++staged_copies;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        queue_.push_back(layer * slots + best);
+        pqueue_.push_back(QueueItem{sidx, g, prio, ++queue_seq_});
+        std::push_heap(pqueue_.begin(), pqueue_.end());
     }
     cv_.notify_one();
 }
 
 std::string ForesightSwap::report() const {
     std::lock_guard<std::mutex> smu_lk(const_cast<std::mutex&>(smu_));
-    char buf[320];
+    char buf[420];
     std::snprintf(buf, sizeof buf, "foresight swap: %llu experts served from the swap space, %llu copies (%llu from the "
-                                   "router look-ahead), %llu not landed yet, %llu no free slot, %llu over budget%s",
+                                   "router look-ahead, %llu staged), %llu not landed yet, %llu no free slot, %llu over budget, "
+                                   "%llu filtered low-prio, %llu batched, %llu coalesced%s",
                   (unsigned long long) hits, (unsigned long long) copies, (unsigned long long) predicted,
-                  (unsigned long long) pending, (unsigned long long) busy, (unsigned long long) over_budget, verify ? "" : "");
+                  (unsigned long long) staged_copies, (unsigned long long) pending, (unsigned long long) busy,
+                  (unsigned long long) over_budget, (unsigned long long) filtered_low_prio,
+                  (unsigned long long) batched_submits.load(std::memory_order_relaxed),
+                  (unsigned long long) coalesced_runs.load(std::memory_order_relaxed), verify ? "" : "");
     std::string r = buf;
+    if (device_hits_shadow)
+        r += ", device_hits shadow mode (" + std::to_string(shadow_promotions) + " promotions queued to ExpertCache/d_res)";
+    if (global_ring)
+        r += ", global ring " + std::to_string(ring_slots) + " slots (" + std::to_string(ring_budget_bytes >> 20) +
+             " MiB VRAM, " + std::to_string(bounce_copies) + " bounced)";
     if (dropped > 0) r += ", " + std::to_string(dropped) + " dropped by exchanges";
+    const uint64_t csk = cancelled_skips.load(std::memory_order_relaxed);
+    if (csk > 0) r += ", " + std::to_string(csk) + " cancelled before DMA";
+    if (dma_chunk_bytes > 0) r += ", paced " + std::to_string(paced_chunks.load(std::memory_order_relaxed)) +
+                                  " chunks (" + std::to_string(dma_chunk_bytes / 1024u) + " KiB, W=" +
+                                  std::to_string(dma_inflight) + ")";
     if (verify) r += ", verified " + std::to_string(verify_ok) + " ok / " + std::to_string(verify_bad) + " BAD";
     return r;
 }
@@ -7491,29 +13061,83 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
                                        const std::vector<int>& devices) {
     const char* v = std::getenv("STRATA_FS_SLOTS");
     const int slots = v ? std::atoi(v) : 0;
-    if (slots <= 0) return nullptr;
+    const bool async_telem_shadow = device_hits_shadow_fs_enabled();
+    const bool kv_ring = slots <= 0 && kv_echo_ring_enabled();
+    const bool markov_ring = slots <= 0 && !kv_ring && (markov_expert_pred_enabled() || async_telem_shadow);
+    const bool ring_mode = kv_ring || markov_ring;
+    if (slots <= 0 && !ring_mode) return nullptr;
     const char* dp = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
     const char* dh = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-    if ((dp && std::atoi(dp) != 0) || (dh && std::atoi(dh) != 0)) {
+    const bool dp_on = (dp && std::atoi(dp) != 0);
+    const bool dh_on = (dh && std::atoi(dh) != 0);
+    if (dp_on || dh_on) {
+        if ((dh_on || dp_on) && async_telem_shadow) {
+            auto* f = new ForesightSwap();
+            auto env_int = [](const char* name, int def, int lo) { const char* e = std::getenv(name); const int x = e ? std::atoi(e) : def; return x < lo ? lo : x; };
+            f->budget = env_int("STRATA_MARKOV_RING_BUDGET", env_int("STRATA_FS_BUDGET", 32, 1), 1);
+            f->admit = env_int("STRATA_MARKOV_RING_ADMIT", env_int("STRATA_FS_ADMIT", 1, 1), 1);
+            f->depth = env_int("STRATA_MARKOV_RING_DEPTH", env_int("STRATA_FS_DEPTH", 3, 2), 2);
+            if (!f->init_shadow(layers, experts, card_of_layer, devices)) {
+                delete f;
+                return nullptr;
+            }
+            std::fprintf(stderr, "strata serve: foresight swap: active in STRATA_DEVICE_HITS_ASYNC_TELEMETRY=1 "
+                                 "shadow-promotion mode beside STRATA_VERIFY_DEVICE_PLAN/HITS (0 B extra VRAM, "
+                                 "up to %d promotions/window -> ExpertCache/d_res, 100%% lossless)\n",
+                         f->budget);
+            return f;
+        }
         std::fprintf(stderr, "strata serve: foresight swap: off beside STRATA_VERIFY_DEVICE_PLAN/HITS (the device would plan "
-                             "resident layers without the host)\n");
+                             "resident layers without the host; set STRATA_DEVICE_HITS_ASYNC_TELEMETRY=1 to enable lossless shadow promotion)\n");
         return nullptr;
     }
     auto* f = new ForesightSwap();
     auto env_int = [](const char* name, int def, int lo) { const char* e = std::getenv(name); const int x = e ? std::atoi(e) : def; return x < lo ? lo : x; };
+    auto env_float = [](const char* name, float def, float lo) { const char* e = std::getenv(name); const float x = (e && e[0] != '\0') ? (float) std::atof(e) : def; return x < lo ? lo : x; };
     f->budget = env_int("STRATA_FS_BUDGET", 32, 1);
     f->admit = env_int("STRATA_FS_ADMIT", 1, 1);
     f->depth = env_int("STRATA_FS_DEPTH", 4, 2);
+    f->min_score = env_float("STRATA_FS_MIN_SCORE", 0.35f, 0.0f);
+    f->dma_batch = std::min(ForesightSwap::kMaxDmaBatch, env_int("STRATA_FS_BATCH", 8, 1));
+    f->stage_blobs = env_int("STRATA_FS_STAGE_SLOTS", 4, 0);
     f->verify = env_int("STRATA_FS_VERIFY", 0, 0) != 0;
     std::string err;
+    if (ring_mode) {
+        const size_t max_mib = kv_ring
+            ? (size_t) std::min(128, env_int("STRATA_KV_ECHO_RING_MAX_MIB", 128, 1))
+            : (size_t) std::min(128, env_int("STRATA_MARKOV_RING_MAX_MIB", 128, 1));
+        const size_t floor_mib = kv_ring
+            ? (size_t) env_int("STRATA_KV_ECHO_RING_FLOOR_MIB", 512, 512)
+            : (size_t) env_int("STRATA_MARKOV_RING_FLOOR_MIB", 512, 512);
+        f->budget = kv_ring
+            ? env_int("STRATA_KV_ECHO_RING_BUDGET", 16, 1)
+            : env_int("STRATA_MARKOV_RING_BUDGET", 24, 1);
+        f->admit = kv_ring
+            ? env_int("STRATA_KV_ECHO_RING_ADMIT", 1, 1)
+            : env_int("STRATA_MARKOV_RING_ADMIT", 1, 1);
+        f->depth = kv_ring
+            ? env_int("STRATA_KV_ECHO_RING_DEPTH", 3, 2)
+            : env_int("STRATA_MARKOV_RING_DEPTH", 3, 2);
+        const char* ring_tag = kv_ring ? "STRATA_KV_ECHO_RING=1" : "STRATA_MARKOV_EXPERT_PRED=1";
+        if (!f->init_budgeted(layers, experts, card_of_layer, devices, max_mib << 20, floor_mib << 20, err)) {
+            std::fprintf(stderr, "strata serve: %s: VRAM ring off (%s)\n", ring_tag, err.c_str());
+            delete f;
+            return nullptr;
+        }
+        std::fprintf(stderr, "strata serve: %s: %d global ring slots (%.1f MiB VRAM, bounce %.1f MiB pinned), "
+                             "floor %zu MiB, up to %d async copies/window, reuse after %d windows\n",
+                     ring_tag, f->ring_slots, (double) f->ring_budget_bytes / 1048576.0,
+                     (double) f->bounce_bytes / 1048576.0, floor_mib, f->budget, f->depth);
+        return f;
+    }
     if (!f->init(std::min(slots, 64), layers, experts, card_of_layer, devices, err)) {
         std::fprintf(stderr, "strata serve: foresight swap: %s - swap space off\n", err.c_str());
         delete f;
         return nullptr;
     }
     std::fprintf(stderr, "strata serve: foresight swap: %d slots per layer on %zu card(s), up to %d copies per card and "
-                         "window, admit after %d miss(es), reuse after %d windows\n",
-                 f->slots, devices.size(), f->budget, f->admit, f->depth);
+                         "window, admit after %d miss(es), reuse after %d windows, min_score %.2f, dma_batch %d, stage %d blobs/half\n",
+                 f->slots, devices.size(), f->budget, f->admit, f->depth, f->min_score, f->dma_batch, f->stage_blobs);
     return f;
 }
 

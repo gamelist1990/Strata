@@ -2,6 +2,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/pcie_qos.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/home_cpus.hpp"
 
@@ -102,7 +103,7 @@ inline cudaError_t private_stream(cudaStream_t& s) {
             streams[(size_t) dev] = p.streams[(size_t) dev].back();
             p.streams[(size_t) dev].pop_back();
         } else {
-            e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
+            e = strata::core::create_qos_stream(&streams[(size_t) dev], strata::core::StreamQos::Low);
             if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
             ++p.streams_created;
         }

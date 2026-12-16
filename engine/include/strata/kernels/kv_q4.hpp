@@ -13,6 +13,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
 
@@ -61,5 +62,29 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                        uint16_t* v_scratch, void* stream);
+
+/// W11-04: Fused K RMS-norm + RoPE + FWHT-256 + Q4_0 K-write AND V FWHT-256 + Q4_0 V-write across up to
+/// kKvAppendQ4MaxGroups (16) slot groups in a SINGLE launch (`3 + B` launches -> 1 launch, zero kcur/vcur
+/// intermediate round-trips, 0-ULP bit-identical to unfused norm_rope + fwht256 + kv_append_q4_steps).
+inline constexpr int kKvAppendQ4MaxGroups = 16;
+struct KvAppendQ4Group {
+    uint8_t* k_q4 = nullptr;
+    uint8_t* v_q4 = nullptr;
+    const int32_t* page_table = nullptr;
+    uint8_t* host_k_q4 = nullptr;
+    uint8_t* host_v_q4 = nullptr;
+    int first = 0;
+    int ntok = 0;
+};
+struct KvAppendQ4Groups {
+    KvAppendQ4Group group[kKvAppendQ4MaxGroups];
+    int ng = 0;
+};
+static_assert(sizeof(KvAppendQ4Groups) <= 1024, "sm_75/sm_86 4KB kernel param limit");
+
+void kv_norm_rope_fwht_append_q4_groups(const KvAppendQ4Groups& groups, const int32_t* step, int step_stride,
+                                        const float* k_raw, const float* v_raw, const float* k_gamma,
+                                        float epsilon, const RopeScaling& scaling, const int* positions,
+                                        int n_tokens, const QsaShapes& s, void* stream);
 
 }  // namespace strata::kernels

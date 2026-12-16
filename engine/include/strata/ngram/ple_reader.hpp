@@ -91,6 +91,11 @@ public:
     void reset_stats();
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
+    /// Losslessly reclaims cached PLE row pages via MADV_DONTNEED (when backed by STRATA_PLE_MMAP)
+    /// or clears and shrinks heap vectors. Subsequent reads re-fetch identical bytes from storage (0-ULP).
+    /// Returns bytes reclaimed.
+    uint64_t trim_cache();
+    bool cache_is_mmap() const;
 
 private:
     struct Impl;

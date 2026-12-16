@@ -18,20 +18,24 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
 namespace strata::kernels {
 
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
-/// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).
+/// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= kQsaScoreRowsMax).
+inline constexpr int kQsaScoreRowsMax = 32;
 struct QsaScoreRows {
-    const float* pooled[8] = {};
-    const float* dead[8] = {};
+    const float* pooled[kQsaScoreRowsMax] = {};
+    const float* dead[kQsaScoreRowsMax] = {};
     int n = 0;
+    int64_t shared_prefix_blocks = 0;   ///< Wave 13: verified shared prefix blocks [0..shared_prefix_blocks) read ONCE
 };
-/// qsa_block_scores for up to 8 queries of DIFFERENT sequences in one launch (the multi kernel, per query its own
-/// keys; the same arithmetic in the same order: bit-identical scores).
+static_assert(sizeof(QsaScoreRows) <= 1024, "sm_75/sm_86 4KB kernel param limit");
+/// qsa_block_scores for up to kQsaScoreRowsMax (32) queries of DIFFERENT sequences in one launch (tiled MQ = 8/16/32
+/// with per-tile same-key register reuse and 4-head reduce-scatter: bit-identical scores to per-query qsa_block_scores).
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -49,7 +53,7 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
 /// Slot-grouped block scores: contiguous queries of the same slot share one read of that slot's
 /// `pooled`/`dead` keys across all `ntok[g]` rows in a single launch (`grid = (256, ng)`), bitwise identical to
 /// per-query `qsa_block_scores`. Sized well under Ampere sm_86's 4 KB pass-by-value kernel parameter limit.
-inline constexpr int kScoreMaxGroups = 8;
+inline constexpr int kScoreMaxGroups = kWindowMaxT;
 struct QsaScoreGroups {
     const float* pooled[kScoreMaxGroups] = {};
     const float* dead[kScoreMaxGroups] = {};
@@ -81,7 +85,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                     int64_t active_blocks = -1);   ///< > 0: no query of the call has more than this many blocks (n_bid + 1;
                                                    ///< the same contract as qsa_block_scores's). The register kernel is
                                                    ///< chosen by this, not by the capacity max_blocks (a long
-                                                   ///< --max-context otherwise sends every short prompt to the slow one).
+                                                    ///< --max-context otherwise sends every short prompt to the slow one).
+/// Shrink a selection using the indexer's block scores, preserving the mandatory incomplete tail.
+void qsa_adaptive_width(const float* scores, int32_t* steps, int64_t nq, int64_t max_blocks,
+                        int64_t active_blocks, int64_t idx_block, int64_t min_k, float eps, void* stream);
                                                    ///< CUDA uses the bound only on sm_75; HIP keeps its existing policy.
                                                    ///< Omit it for captured graphs whose context can grow after capture.
 /// The same ids on a thread-block cluster of 8 CTAs per query (sm_90+, CUDA; S19). qsa_block_topk takes it for calls

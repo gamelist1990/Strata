@@ -10,9 +10,11 @@
 #include "strata/core/conversation_cache.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -161,7 +163,25 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    const std::atomic<bool>* cancel = nullptr;
+    // For a cancellable background write, the caller holds this lock around access
+    // to the image. File I/O releases it so the caller can take a cancelled image.
+    std::unique_lock<std::mutex>* image_lock = nullptr;
 };
+
+namespace session_detail {
+class UnlockImageForIo {
+public:
+    explicit UnlockImageForIo(std::unique_lock<std::mutex>* lock) : lock_(lock) {
+        if (lock_) lock_->unlock();
+    }
+    ~UnlockImageForIo() { if (lock_) lock_->lock(); }
+    UnlockImageForIo(const UnlockImageForIo&) = delete;
+    UnlockImageForIo& operator=(const UnlockImageForIo&) = delete;
+private:
+    std::unique_lock<std::mutex>* lock_;
+};
+}
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
 // mode 0600 on POSIX), flushes it, renames it over `path` and, on POSIX, flushes the folder (Windows has no folder

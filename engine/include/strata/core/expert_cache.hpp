@@ -166,6 +166,29 @@ public:
         old = kNotResident;
     }
 
+    /// Wave 5/8 (STRATA_NONUNIFORM_EXPERT_BUDGET=1): returns true if `slot` is live and has enough byte
+    /// capacity to hold a blob of `need_bytes` (safe for both uniform and open_sized arenas).
+    bool can_move_slot(int32_t slot, int64_t need_bytes) const {
+        if (slot < 0 || slot >= live_slots_ || need_bytes <= 0) return false;
+        return slot_capacity(slot) >= (size_t) need_bytes;
+    }
+
+    /// Wave 5/8 (STRATA_NONUNIFORM_EXPERT_BUDGET=1): publish a cross-layer replacement (+0 B VRAM)
+    /// transferring the physical slot owned by `(out_layer, out_expert)` to `(in_layer, in_expert)`.
+    bool replace_cross_layer(int64_t out_layer, int32_t out_expert, int64_t in_layer, int32_t in_expert,
+                             int64_t in_blob_bytes = 0) {
+        if (out_layer < 0 || out_layer >= n_layers_ || in_layer < 0 || in_layer >= n_layers_ ||
+            out_expert < 0 || out_expert >= n_expert_ || in_expert < 0 || in_expert >= n_expert_)
+            return false;
+        auto& old = residency_[(size_t) out_layer * n_expert_ + out_expert];
+        const int32_t slot = old;
+        if (slot < 0 || slot >= live_slots_) return false;
+        if (in_blob_bytes > 0 && slot_capacity(slot) < (size_t) in_blob_bytes) return false;
+        residency_[(size_t) in_layer * n_expert_ + in_expert] = slot;
+        old = kNotResident;
+        return true;
+    }
+
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
     /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer
@@ -235,6 +258,36 @@ public:
     /// The elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V can take
     /// single chunks of it and give them back. Applies to the next `open`; ignored where VMM is not available.
     static void set_vmm(bool enabled);
+    /// Wave 16 (w16_05): Reserve extra VA-only headroom (0 B physical VRAM) at the tail of the VMM range so
+    /// VmmSurplusController can dynamically map surplus 2 MiB VRAM chunks into live ExpertCache slots post-load.
+    static void set_vmm_va_headroom_bytes(uint64_t extra_bytes);
+    /// Initial base slot count mapped at open() (surplus yield-back never shrinks below base_slots_).
+    int64_t base_slots() const { return base_slots_; }
+    /// Wave 18 (w18_03): Read-only VMM chunk accounting for VmmSurplusController & pre-graph yield hooks.
+    int64_t base_vmm_chunks() const noexcept { return base_vmm_chunks_; }
+    int64_t mapped_vmm_chunks() const noexcept { return mapped_vmm_chunks_; }
+    int64_t surplus_vmm_chunks() const noexcept {
+        return mapped_vmm_chunks_ > base_vmm_chunks_ ? (mapped_vmm_chunks_ - base_vmm_chunks_) : 0;
+    }
+    /// Map `extra_chunks` additional 2 MiB VMM chunks at the surplus tail; returns newly added slot count (>= 0).
+    int64_t vmm_surplus_grow_chunks(int64_t extra_chunks, int64_t slot_stride_bytes, std::string& err);
+    /// Unmap up to `release_chunks` surplus tail VMM chunks (never touching base_slots_); fills `evicted` with
+    /// residency indices evicted from the released slots and returns chunks actually unmapped.
+    int64_t vmm_surplus_shrink_chunks(int64_t release_chunks, std::vector<int32_t>& evicted, std::string& err);
+    /// Wave 29 (W29-01) / Wave 30 (W30-01): Temporarily unmap up to `release_chunks` VMM chunks strictly within
+    /// `[min_slot, max_slot)` (never touching `borrow` or `kvg`-owned slots) during large prefill, then restore post-prefill.
+    int64_t vmm_prefill_yield_chunks(int64_t release_chunks, int64_t min_slot, int64_t max_slot,
+                                     std::vector<int32_t>& evicted, std::string& err);
+    int64_t vmm_prefill_yield_chunks(int64_t release_chunks, std::vector<int32_t>& evicted, std::string& err);
+    int64_t vmm_prefill_restore_chunks(std::string& err, int64_t max_slot = -1);
+    int64_t vmm_prefill_restore_from_slot(std::string& err, int64_t min_slot, int64_t max_slot = -1);
+    int64_t prefill_yielded_vmm_chunks() const noexcept { return prefill_yielded_chunks_; }
+    int64_t prefill_yielded_c_lo() const noexcept { return prefill_yielded_c_lo_; }
+    int64_t prefill_yielded_c_hi() const noexcept { return prefill_yielded_c_hi_; }
+    /// Wave 32 (W32-01): Evict from an external live `host_res` table every entry whose slot overlaps
+    /// any currently unmapped VMM chunk (or is out of range). Prevents stale `residency_` drift after
+    /// dynamic adaptive/kvg slot moves from leaving unmapped VMM slot pointers in `host_res`/`d_res`.
+    int64_t evict_unmapped_from_residency(int32_t* host_res, size_t n) const noexcept;
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
@@ -268,6 +321,12 @@ private:
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
+    int64_t base_slots_ = 0;           ///< Wave 16 (w16_05): initial slot count before surplus VMM growth
+    int64_t base_vmm_chunks_ = 0;      ///< Wave 16 (w16_05): VMM chunks backing base_slots_
+    int64_t mapped_vmm_chunks_ = 0;    ///< Wave 16 (w16_05): total mapped VMM chunks (base + surplus tail)
+    int64_t prefill_yielded_chunks_ = 0;
+    int64_t prefill_yielded_c_lo_ = 0;
+    int64_t prefill_yielded_c_hi_ = 0;
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;

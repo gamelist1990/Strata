@@ -34,6 +34,8 @@ inline constexpr int kResidentPlanMax =
 /// head, commit) take more.  A build whose windows already hold 16 rows runs the 16 as one group.
 /// Batch and pipelined windows stay at kVerifyMaxT.
 inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT : 2 * kVerifyMaxT;
+/// W37-SPEC-64 compile-time safety check: kResidentPlanMax scales cleanly up to kVerifyMaxT == 64.
+static_assert(kVerifyMaxT <= kW37Spec64MaxT, "kVerifyMaxT must not exceed W37-SPEC-64 limit 64");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
@@ -59,6 +61,11 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
                        int h_v, void* stream);
+/// Batch-groups version of gdn_conv_ab_multi: gdn_conv_l2_groups and gdn_ab_multi in one launch (0-ULP bit-exact).
+void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, bool commit, const float* x, const uint16_t* w_alpha,
+                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta,
+                        int n_embd, int h_v, int n_tok, void* stream);
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
@@ -112,6 +119,20 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// Wave 6 SM 7.5: 7-in-1 GDN megakernel fusing conv1d + SiLU + Q/K L2-norm + state_update + output RMSNorm +
+/// Sigmoid(z) + Q8_1 quantization directly from raw `qkv` and read-only `hist` (zero h_L_ GDDR6 round-trip,
+/// 1-warp BV=8 grid for 48-SM saturation, 0-ULP bitwise identical). `done_cnt` holds `h_v * kVerifyMaxT` zeroed u32s.
+bool gdn_conv_silu_step_norm_q8_fused_multi(float* state, const float* hist, const float* qkv, const float* conv_w,
+                                            int conv_channels, const float* gate, const float* beta, const float* z,
+                                            const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                                            const int32_t* n_keep, unsigned* done_cnt, void* stream,
+                                            int t_out_begin = 0, void* xq_out = nullptr, bool write_y = true);
+bool gdn_conv_silu_step_norm_q8_fused_groups(const GdnGroups& groups, const GdnConvGroups& conv_groups,
+                                             const float* qkv, const float* conv_w, int conv_channels,
+                                             const float* gate, const float* beta, const float* z, const float* gamma,
+                                             float eps, float* y, int h_k, int h_v, bool commit, unsigned* done_cnt,
+                                             void* stream, bool state_only = false, void* xq_out = nullptr,
+                                             bool write_y = true);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -121,11 +142,90 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// Wave 11 (sm_75 GDN 3ms->1.5ms): 4-warp BV=32 sliding-window 7-in-1 fused GDN kernel
+/// (conv1d + SiLU + L2-norm + recurrence + last-CTA 4-warp RMSNorm + Sigmoid(z) + Q8_1, zero h_L_ round-trips,
+/// optional y_ dead-store elimination, zero register spills on sm_75). Default ON on sm_75 (STRATA_SM75_GDN_FUSED_V2=0|1).
+struct GdnConvWeights {
+    static constexpr int kMaxLayers = 64;
+    const float* w[kMaxLayers] = {};
+};
+/// Wave 21 (w21_04): Device-side control block for 0-ULP Single-Pass GDN Verify+Commit ping-pong state fusion.
+/// Stored per session/slot so CUDA Graphs read/flip active_buf and spec_ntok without host sync or re-capture.
+struct alignas(16) GdnSinglePassCtrl {
+    int32_t active_buf = 0;   ///< 0 = gdn_state, 1 = gdn_state_alt
+    int32_t spec_ntok = 0;    ///< >0 when alt buffer holds exact 0-ULP post-verify state+conv for `spec_ntok` tokens
+    int32_t spec_enable = 0;  ///< host-updated adaptive gate (1 = write speculative state during verify, 0 = RO verify)
+    int32_t _pad = 0;
+};
+struct GdnSinglePassVerifyGroups {
+    float* state_alt[kVerifyMaxT] = {};         ///< layer-offset alt state ptr (nullptr = read-only verify)
+    GdnSinglePassCtrl* ctrl[kVerifyMaxT] = {};  ///< per-slot device control block (nullptr = standard verify)
+    int64_t conv_off = 0;                       ///< float offset from state base to conv history
+    int is_last_layer = 0;                      ///< 1 on final GDN layer -> publishes ctrl->spec_ntok
+    int n = 0;
+};
+bool gdn_sm75_fused_v2_on();
+/// Wave 21 (w21_04): Fused 1-launch conv+state commit with warp-cooperative float4 state R/W (0 extra VRAM).
+/// Default ON on sm_75 (STRATA_GDN_COMMIT_FUSE=0|1).
+bool gdn_sm75_commit_fuse_on();
+/// Wave 21 (w21_04): Ping-pong single-pass verify+commit (acc==nd -> 0 MB commit replay).
+/// Controlled by STRATA_GDN_SINGLE_PASS=0|1 (default OFF until VRAM budget confirmed).
+bool gdn_sm75_single_pass_on();
+/// Materialize alt state back into canonical `gdn_state` on device if `ctrl->active_buf == 1`, then reset ctrl.
+void gdn_single_pass_materialize(float* state, const float* state_alt, GdnSinglePassCtrl* ctrl,
+                                 int64_t total_floats, void* stream);
+void gdn_conv_commit_groups(const GdnConvGroups& groups, const float* qkv, int channels,
+                            const int32_t* const* n_keep, void* stream);
+void gdn_conv_step_norm_sm75_groups(const GdnGroups& groups, const GdnConvGroups& cgroups, const float* qkv,
+                                    const float* conv_w, int conv_channels, const float* gate, const float* beta,
+                                    const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                                    bool commit, bool state_only, bool write_y, void* xq_out, void* stream);
+void gdn_conv_step_norm_sm75_groups_sp(const GdnGroups& groups, const GdnConvGroups& cgroups,
+                                       const GdnSinglePassVerifyGroups& sp, const float* qkv,
+                                       const float* conv_w, int conv_channels, const float* gate, const float* beta,
+                                       const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                                       bool write_y, void* xq_out, void* stream);
+void gdn_conv_step_norm_sm75_multi(float* state, const float* history, const float* qkv, const float* conv_w,
+                                   int conv_channels, const float* gate, const float* beta, const float* z,
+                                   const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                                   const int32_t* n_keep, int t_out_begin, bool write_y, void* xq_out, void* stream);
+void gdn_conv_step_norm_sm75_multi_sp(float* state, float* state_alt, int64_t conv_off, GdnSinglePassCtrl* ctrl,
+                                      bool is_last_layer, const float* qkv, const float* conv_w,
+                                      int conv_channels, const float* gate, const float* beta, const float* z,
+                                      const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                                      int t_out_begin, bool write_y, void* xq_out, void* stream);
+bool gdn_conv_step_commit_layers_sm75(float* state, int64_t state_stride, int64_t conv_off, const float* qkv,
+                                      int64_t qkv_stride, const GdnConvWeights& conv_w, const float* gate,
+                                      const float* beta, int64_t gb_stride, int conv_channels, int h_k, int h_v,
+                                      int n_max, int n_layers, float eps, const int32_t* n_keep, void* stream);
+bool gdn_conv_step_commit_layers_sm75_sp(float* state, float* state_alt, GdnSinglePassCtrl* ctrl,
+                                         int64_t state_stride, int64_t conv_off, const float* qkv,
+                                         int64_t qkv_stride, const GdnConvWeights& conv_w, const float* gate,
+                                         const float* beta, int64_t gb_stride, int conv_channels, int h_k, int h_v,
+                                         int n_max, int n_layers, float eps, const int32_t* n_keep, void* stream);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// Wave 16 (w16_03) + Wave 21 (w21_04): Batched multi-layer, multi-slot GDN commit in 1 fused launch total
+/// (replaces 2*n_layers serial per-layer group commits + separate conv_commit launch; supports optional ping-pong
+/// single-pass fast-path when state_alt0/ctrl are populated).
+struct GdnCommitBatchGroups {
+    float* state0[kVerifyMaxT] = {};
+    float* state_alt0[kVerifyMaxT] = {};        ///< Wave 21 (w21_04): optional alt state base (nullptr = in-place)
+    GdnSinglePassCtrl* ctrl[kVerifyMaxT] = {};  ///< Wave 21 (w21_04): optional single-pass ctrl (nullptr = in-place)
+    const int32_t* keep[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnCommitBatchGroups) < 3800, "CUDA kernel argument limit");
+bool gdn_conv_step_commit_groups_layers_sm75(const GdnCommitBatchGroups& groups, int64_t state_stride, int64_t conv_off,
+                                             const float* qkv0, int64_t qkv_stride, const GdnConvWeights& conv_w,
+                                             const float* gate0, const float* beta0, int64_t gb_stride,
+                                             int conv_channels, int h_k, int h_v, int n_layers, float eps,
+                                             void* stream);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
 /// value the window computes is unchanged.  A no-op on HIP.
@@ -321,5 +421,31 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 /// selects exactly what window_ids selects.  CUDA / HIP only.
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
+
+// ---- Wave 17 Agent 05 (w17_05): sm_75 cross-stage fused kernels (100% lossless, 0-ULP bit-exact) ----
+
+/// Fused [optional residual add] + FP32 RMSNorm + [optional FP32 mixed_out store] + Q8_1 block quantization.
+/// Single CTA per token row (256 threads = 8 warps, 32 B SMEM). Eliminates standalone RMSNorm + quantize_q8_1
+/// launch pairs and intermediate global FP32 activation round-trips. 0-ULP bit-exact to separate
+/// rms_norm_weighted + native_quantize_q8_1.
+bool fused_rmsnorm_q8_1_sm75(const float* x, const float* resid, const float* gamma, float* mixed_out,
+                             void* x_q8_1, int n_embd, int n_tok, float eps, void* stream);
+
+/// Fused BF16 Router Gate GEMV + optional Shared-Expert Gate Aux + Top-K(8) + Softmax + xcache slot lookup
+/// and MoE plan_ construction in 1 single CUDA Graph node per layer for n_tok = 1..32 (both dev_hits
+/// `hits_only=true` and all-resident `hits_only=false`). Uses a self-resetting atomic arrival counter
+/// (`done_cnt`, zero-initialized once at init, reset to 0 by the winning CTA -> 0 cudaMemsetAsync nodes).
+/// 0-ULP bit-exact to bf16_gemv_fp32_mmvf_multi[_aux] + native_router_topk_logits + resident_[hits_]plan.
+bool fused_router_topk_lookup_sm75(const float* x, int64_t ldx, const uint16_t* w_router, float* logits_out,
+                                   int64_t ldy, int n_in, int n_out, int top_k, int n_tok,
+                                   const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                   int32_t* ids, float* weights,
+                                   const int32_t* res_layer, const uint8_t* cache_base,
+                                   const unsigned long long* slot_off, long long blob,
+                                   int32_t* plan, long long capx, unsigned* done_cnt,
+                                   bool hits_only, void* stream, int32_t* plan_err = nullptr,
+                                   float* db_x_out = nullptr, int32_t* db_ids_out = nullptr,
+                                   uint32_t* db_seq = nullptr, uint32_t db_ring_val = 0,
+                                   int db_fence_after = 0);
 
 }  // namespace strata::kernels

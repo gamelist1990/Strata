@@ -32,6 +32,27 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
+/// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
+/// fused write / MoE-combine+write path is enabled on the current CUDA device.
+bool pf_fuse_combine_write_on();
+/// CUDA (STRATA_PF_FUSE_INJECT): gr_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
+/// Deterministic 1-block-per-token (0 atomics, 0 memsets). Falls back cleanly if alignment / backend unsupported.
+bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                             const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
+                             int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
+                             bool f16img = false);
+/// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip,
+/// 100% bit-exact vs moe_combine4_kernel + gr_write_norm_rs_kernel). Returns false if alignment / backend unsupported.
+bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                  float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+/// CUDA: gr_combine_f32_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
+bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                         const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                         uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                         uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -99,6 +120,9 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+/// CUDA (STRATA_PF_SG_DOT, opt-in =1, default 0): y[t] = sum_{d=0..N-1} bf16(x16[t, d]) * bf16(w16[d])
+/// in FP32 accumulate (vectorized BF16 GEMV for the shared-expert scalar gate, replacing N=1 cublasGemmEx). Returns false elsewhere.
+bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
@@ -124,6 +148,10 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream);
+/// Element-wise acc[i] += src[i] for n FP32 elements (used by hetero combo prefill).
+void add_inplace_f32(float* dst, const float* src, int64_t n, void* stream);
+void add_inplace_f16_to_f32(float* dst, const uint16_t* src, int64_t n, void* stream);
+void scatter_add_f16_rows_to_f32(float* dst, const uint16_t* src_rows, const int32_t* tok_idx, int64_t n_rows, int64_t N, void* stream);
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *
 /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
 /// may be mapped host memory.
@@ -145,7 +173,6 @@ void moe_combine_peer16(const float* D, const int32_t* slot, const float* w, con
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 /// dst[0, n) = FP32 of the FP16 src[0, n) (n a multiple of 8, 16-byte aligned; src may be mapped host memory)
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream);
-void bf16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
@@ -164,6 +191,11 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
+/// Fused inverse FWHT-256 + sigmoid gate + FP16 conversion (0-ULP bit-identical to
+/// `fwht256_inplace_cuda(attn, T * 16)` followed by `gate_attn(attn, q_full, out16, T, stream, ld16)`).
+/// Does not write back `attn` (eliminates 64 MiB/sub-chunk/QSA-layer VRAM round-trip on Q4_0 / hybrid-KV).
+void fwht256_gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream,
+                       int64_t ld16 = 0);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.
@@ -176,6 +208,10 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo = nullptr);
+/// bf16 bits -> fp32, n elements (layer-major BF16 residual staging).
+void from_bf16(const uint16_t* src, float* dst, int64_t n, void* stream);
+void to_rhost_q8(const float* src, uint8_t* dst, int64_t n, void* stream);
+void from_rhost_q8(const uint8_t* src, float* dst, int64_t n, void* stream);
 /// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).

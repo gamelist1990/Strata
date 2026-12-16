@@ -446,6 +446,14 @@ public:
         return it == meta_.end() ? nullptr : &it->second;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    uint64_t tensor_file_offset(const TensorInfo& t) const { return data_start_ + t.offset; }
+    int fd() const {
+#ifdef _WIN32
+        return -1;
+#else
+        return fd_;
+#endif
+    }
 
     // On POSIX read into the owning pool without faulting the model mapping into RSS.
     bool pread_at(uint64_t offset, void* dst, std::size_t bytes) const {

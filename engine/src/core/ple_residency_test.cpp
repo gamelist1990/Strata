@@ -213,6 +213,56 @@ int main() {
         check(verdict(54ull * GiB, 8 * GiB, head4, true) == ArenaRamVerdict::FallBack, "54 GiB limit, 8 GiB to keep: the copy");
         check(verdict(std::numeric_limits<uint64_t>::max(), 0, head4, true) == ArenaRamVerdict::Load, "no limit: the arena");
     }
+    // Wave 5: Zero-Swap dynamic RAM clamp & Prefill 280+ MiB VRAM guard checks
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        // zeroswap_floor_bytes & zeroswap_high_bytes
+        check(zeroswap_floor_bytes(nullptr) == 1536ull * MiB, "zeroswap floor default 1536 MiB");
+        check(zeroswap_floor_bytes("") == 1536ull * MiB, "zeroswap floor empty -> default");
+        check(zeroswap_floor_bytes("100") == 256ull * MiB, "zeroswap floor clamps low at 256 MiB");
+        check(zeroswap_floor_bytes("2048") == 2048ull * MiB, "zeroswap floor explicit 2048 MiB");
+        check(zeroswap_floor_bytes("99999") == 8192ull * MiB, "zeroswap floor clamps high at 8192 MiB");
+        check(zeroswap_high_bytes(1536ull * MiB, nullptr) == 2048ull * MiB, "zeroswap high default floor+512 MiB");
+        check(zeroswap_high_bytes(1536ull * MiB, "1600") == 1792ull * MiB, "zeroswap high clamps at least floor+256 MiB");
+        check(zeroswap_high_bytes(1536ull * MiB, "3072") == 3072ull * MiB, "zeroswap high explicit 3072 MiB");
+
+        // zeroswap_warm_budget
+        check(zeroswap_warm_budget(1536ull * MiB, 1536ull * MiB, 256ull * MiB) == 0, "warm budget 0 at floor");
+        check(zeroswap_warm_budget(1024ull * MiB, 1536ull * MiB, 256ull * MiB) == 0, "warm budget 0 below floor");
+        check(zeroswap_warm_budget(2560ull * MiB, 1536ull * MiB, 512ull * MiB) == 256ull * MiB, "warm budget (2560-1536)/4 = 256 MiB");
+        check(zeroswap_warm_budget(4096ull * MiB, 1536ull * MiB, 256ull * MiB) == 256ull * MiB, "warm budget capped by requested 256 MiB");
+
+        // dynamic_resident_headroom: a8 W3-A scenarios
+        const uint64_t post_demand = 2800ull * MiB; // ~2.73 GiB post-complement + 1.5 GiB zeroswap floor
+        // W3-A pre-drop: 7.13 GiB avail, --ram-keep-gib 5 -> dynamically clamped to post_demand so residency jumps 1.88 -> >4 GiB
+        const uint64_t hr_w3a = dynamic_resident_headroom(5ull * GiB, 7300ull * MiB, post_demand, false, true);
+        check(hr_w3a == post_demand, "a8 7.13 GiB avail clamps headroom to safe post_demand floor");
+        check(7300ull * MiB - hr_w3a >= 4ull * GiB, "a8 7.13 GiB avail achieves >= 4 GiB resident");
+        // a8 post-drop: 8.80 GiB avail, --ram-keep-gib 5 -> dynamically clamped to leave ~6 GiB resident
+        const uint64_t hr_drop = dynamic_resident_headroom(5ull * GiB, 9011ull * MiB, post_demand, false, true);
+        check(hr_drop >= post_demand, "a8 8.80 GiB avail never breaches safe floor");
+        check(9011ull * MiB - hr_drop == 6ull * GiB, "a8 8.80 GiB avail targets 6 GiB resident");
+        // High-RAM host: 48 GiB avail, --ram-keep-gib 5 -> leaves 43 GiB (>= 4 GiB), keeps 5 GiB untouched
+        check(dynamic_resident_headroom(5ull * GiB, 48ull * GiB, post_demand, false, true) == 5ull * GiB, "high-RAM host preserves base headroom");
+        // Under-specified base headroom (1 GiB < post_demand) -> raised to safe_floor
+        check(dynamic_resident_headroom(1ull * GiB, 10ull * GiB, post_demand, false, true) == post_demand, "low base headroom raised to safe floor");
+        // Explicit STRATA_RESIDENT_HEADROOM_GIB or clamp disabled -> untouched
+        check(dynamic_resident_headroom(5ull * GiB, 7300ull * MiB, post_demand, true, true) == 5ull * GiB, "explicit env headroom respected");
+        check(dynamic_resident_headroom(5ull * GiB, 7300ull * MiB, post_demand, false, false) == 5ull * GiB, "clamp disabled respected");
+        check(dynamic_resident_headroom(2ull * GiB, 0, post_demand, false, true) == post_demand, "unknown telemetry falls back safely");
+
+        // Prefill VRAM 280+ MiB hard floor & room calculation
+        check(prefill_vram_floor_bytes(nullptr) == 280ull * MiB, "prefill VRAM floor default 280 MiB");
+        check(prefill_vram_floor_bytes("50") == 96ull * MiB, "prefill VRAM floor clamps min 96 MiB");
+        check(prefill_vram_floor_bytes("320") == 320ull * MiB, "prefill VRAM floor explicit 320 MiB");
+        // Even if lm_margin_bytes were 96 MiB, floor 280 MiB wins
+        check(prefill_vram_room_bytes(800ull * MiB, 96ull * MiB, 280ull * MiB, 16ull * MiB) == 504ull * MiB, "VRAM room enforces 280+16 MiB over 96 MiB");
+        check(prefill_vram_room_bytes(290ull * MiB, 96ull * MiB, 280ull * MiB, 16ull * MiB) == 0, "VRAM room 0 when free < floor+extra");
+        check(prefill_vram_post_alloc_ok(280ull * MiB, 280ull * MiB, 0), "post-alloc exactly 280 MiB ok");
+        check(!prefill_vram_post_alloc_ok(226ull * MiB, 280ull * MiB, 0), "post-alloc 226 MiB (W3-A cliff) rejected");
+        check(!prefill_vram_post_alloc_ok(300ull * MiB, 280ull * MiB, 40ull * MiB), "post-alloc 300 MiB rejected when 40 MiB tap pending");
+        check(prefill_vram_post_alloc_ok(320ull * MiB, 280ull * MiB, 40ull * MiB), "post-alloc 320 MiB accepted with 40 MiB tap pending");
+    }
     std::printf("ple_residency_test: %d checks passed\n", checks);
     return 0;
 }

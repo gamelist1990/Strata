@@ -16,12 +16,14 @@
 
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +36,35 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    std::unique_ptr<VmmRange> gdn_vmm; ///< Wave 17 (w17_09): optional VMM backing for idle solo GDN unmap (+62 MiB)
+    bool gdn_vmm_mapped = false;    ///< true while gdn_vmm physical chunks are mapped
+    // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
+    void* gdn_defer = nullptr;
+    std::shared_ptr<void> gdn_defer_owner;
+    int gdn_defer_heads = 0;
+    int gdn_defer_device = -1;
+    int64_t gdn_defer_layers = 0;
+    uint64_t gdn_defer_state_stride = 0;
+    // Caller selects the owning device; subsequent state consumers must be ordered on the supplied stream.
+    // Nonblocking cross-stream copies must synchronize before and after flush/reset.
+    bool init_gdn_deferred(const ModelGeometry& g, int device, std::string& error);
+    void flush_gdn_deferred(void* stream) const;
+    void flush_gdn_deferred_layer(int64_t ordinal, void* stream) const;
+    bool reset_gdn_deferred(void* stream) const;
+
+    // Wave 21 (w21_04): Optional ping-pong single-pass GDN verify+commit state buffer + device control block.
+    // Owned via shared_ptr so session copies share lifetime safely; zero extra VRAM when disabled/unallocated.
+    float* gdn_state_alt = nullptr;
+    strata::kernels::GdnSinglePassCtrl* gdn_sp_ctrl = nullptr;
+    std::shared_ptr<void> gdn_sp_owner;
+    int gdn_sp_device = -1;
+    int64_t gdn_sp_layers = 0;
+    uint64_t gdn_sp_state_stride = 0;
+    int32_t gdn_sp_host_enable = 0;   ///< cached host mirror of gdn_sp_ctrl->spec_enable
+    bool init_gdn_single_pass(const ModelGeometry& g, int device, std::string& error);
+    void flush_gdn_single_pass(void* stream) const;
+    bool reset_gdn_single_pass(void* stream) const;
+    bool set_gdn_single_pass_enable(bool enable, void* stream);
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
@@ -56,10 +87,12 @@ struct SessionState {
     // (the shared RoPE table, the prefill staging identity, the MTP rope borrow) reads `qsa_states[primary]`.
     // A range with no QSA layer still carves ONE primary state so those model-level uses stay valid.
     int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
+    bool owns_scratch = true;             ///< false when batch slots borrow the stage's single-token decode scratch
     int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
+    bool has_scratch = true;              ///< false for batch slots: skips unused single-token scratch buffers
     int qsa_primary() const { return (int) qsa_ord0; }
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
@@ -97,12 +130,14 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1, bool with_rope = true);
+                       int64_t layer_hi = -1, bool with_rope = true, bool with_scratch = true);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// When `share_rope` is non-null, every QSA layer borrows that state's read-only RoPE table (saving 64 MiB per
-/// batch slot at 256K context).
+/// batch slot at 256K context).  When `share_scratch` is non-null, single-token decode scratch buffers (GDN/QSA/
+/// MoE/Block, ~7.2 MiB per batch slot) are borrowed from the stage's primary session instead of duplicated.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr,
+                      const SessionState* share_scratch = nullptr);
 /// Per-session elastic K/V wrappers (operate only on `s`'s QSA pools).
 inline int64_t session_kv_elastic_cells(const SessionState& s) {
     return s.qsa_states != nullptr && s.qsa_alloc > 0
@@ -125,9 +160,29 @@ inline int64_t session_kv_elastic_shrink(const SessionState& s, int64_t cells,
                ? qsa_kv_elastic_shrink_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc, cells, give)
                : 0;
 }
+inline int64_t session_kv_elastic_mapped_chunks(const SessionState& s) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0
+               ? qsa_kv_elastic_mapped_chunks_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc)
+               : 0;
+}
+inline int64_t session_kv_elastic_ro_chunks(const SessionState& s) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0
+               ? qsa_kv_elastic_ro_chunks_states(s.qsa_states + s.qsa_ord0, s.qsa_alloc)
+               : 0;
+}
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// Wave 17/23 (w17_09 / w23_03): Unmap idle solo session GDN VMM chunks (+62.8125 MiB raw / 64 MiB VMM)
+/// when --serve --batch >= 2 is decoding; returns number of 2 MiB VMM chunks released (0 if not VMM-backed or
+/// already unmapped). Optional `give` callback receives released physical chunks (defaults to `vmm_chunk_release`).
+int64_t session_gdn_vmm_unmap(SessionState& s, const std::function<void(VmmChunk)>& give);
+int64_t session_gdn_vmm_unmap(SessionState& s);
+/// Wave 17/23 (w17_09 / w23_03): Ensure VMM-backed GDN state is mapped, zeroed, and single-pass/deferred controls
+/// are reset before prefill, restore, copy, or decode. Optional `take` callback supplies spare physical chunks.
+bool session_gdn_vmm_ensure(SessionState& s, const ModelGeometry& g, void* stream,
+                            const std::function<VmmChunk()>& take);
+bool session_gdn_vmm_ensure(SessionState& s, const ModelGeometry& g, void* stream);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

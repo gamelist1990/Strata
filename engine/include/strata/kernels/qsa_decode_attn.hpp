@@ -16,10 +16,16 @@
 
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
 namespace strata::kernels {
+
+struct QsaAttnPointer {
+    int32_t pos;
+    float mass;
+};
 
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
@@ -48,7 +54,7 @@ STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {
 }
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
-inline constexpr int kAttnRowsMax = 8;
+inline constexpr int kAttnRowsMax = kWindowMaxT < 16 ? kWindowMaxT : 16;
 struct QsaAttnPoolsRows {
     QsaAttnPools p[kAttnRowsMax];
     int n = 0;
@@ -64,23 +70,57 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                           const float* q_full = nullptr, void* xq_out = nullptr);
 
-/// Up to this many queries of different slots in one qsa_decode_attn_slots call.
-constexpr int kQsaAttnMaxSlots = 8;
+/// Optional pointer capture: strongest nonlocal attention probability across heads of each row.
+/// `ptr_scratch` is device storage; `out_ptr` can be mapped, one result per `out_stride` elements.
+uint64_t qsa_decode_attn_pointer_scratch(int64_t cap, const QsaShapes& s);
+void qsa_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                     int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                     QsaAttnPointer* out_ptr = nullptr, int out_stride = 1, QsaAttnPointer* ptr_scratch = nullptr);
+void qsa_decode_attn(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
+                     int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                     QsaAttnPointer* out_ptr, int out_stride, QsaAttnPointer* ptr_scratch);
 
-/// One KV pool set per query of a qsa_decode_attn_slots call (passed by value as a kernel argument).
+/// Host-side descriptor capacity; individual device kernels use compact or smaller by-value descriptors.
+constexpr int kQsaAttnMaxSlots = 64;
+
+/// One KV pool set per query of a qsa_decode_attn_slots call (host-side descriptor).
 struct QsaAttnSlotPools {
     QsaAttnPools p[kQsaAttnMaxSlots];
 };
-static_assert(sizeof(QsaAttnSlotPools) <= 2048, "sm_86 4KB kernel param limit");
 
 /// qsa_decode_attn_batch for `n_q` queries that each attend over their OWN pools (`pools.p[i]`, one KV cache per batch
-/// slot): one launch instead of one call per query, every block computing exactly what the per-query call computes.
-/// The pools must all have one KV format. False (nothing launched) where the per-query call would run another kernel
-/// (n_q > kQsaAttnMaxSlots, mixed formats, the pre-sm_75 / gfx103x or gfx906 variants): the caller loops instead.
+/// slot): the same per-query arithmetic. STRATA_QSA_ATTN_BATCH64=1 enables up to 64 homogeneous slots;
+/// otherwise calls split into groups of at most 8. Unsupported combinations return false for caller fallback.
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                           const float* q_full = nullptr, void* xq_out = nullptr);
+
+/// Wave 9 + Wave 13 (`sm_75` Shared-Prefix Flash QSA Decode): when `n_q >= 2` slots share a verified RO VMM Q4_0
+/// prefix of length `shared_prefix_cells` (aligned to CHUNK=64), stages each shared Q4_0 K/V chunk ONCE via coalesced
+/// `uint4` loads into dual SMEM (`s_k_q4` + `s_v_q4`, 20.5 KB at G=8) and computes all matching rows (up to 64 rows,
+/// B=8 x T=8) per equivalence class simultaneously, then merges with each slot's unique suffix via `attn_merge_v2_kernel`
+/// (100% 0-ULP bit-exact vs independent per-slot QSA).
+/// Controlled by `STRATA_ATTN_SHARED_PREFIX_SM75=0|1` (default ON on `sm_75`). Returns false for caller fallback.
+bool qsa_decode_attn_shared_prefix(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids,
+                                   const int32_t* steps, int64_t cap, int64_t shared_prefix_cells,
+                                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                   const float* q_full = nullptr, void* xq_out = nullptr);
+
+/// Wave 13 (`sm_75` Sparse Union-Page CoW Block-Table QSA Decode): when `n_q >= 2` rows at SP16K x 6 or SP8K x 8
+/// select overlapping but shifted sparse top-k blocks from `[0 .. shared_prefix_cells)`, reads each unique 4-cell
+/// prefix page in `union_blocks[0..n_union_blocks)` ONCE from `pools.p[0]` into dual SMEM and accumulates masked
+/// `Q[r] * K^T` and `P[r] * V` for all rows with bit `r` set in `union_cell_masks`, using fixed split-K buckets so
+/// scratch never exceeds `n_chunks` (0 B extra scratch VRAM). Suffix cells `>= shared_prefix_cells` run per-slot.
+bool qsa_decode_attn_shared_prefix_union(const float* q, const QsaAttnSlotPools& pools,
+                                         const int32_t* d_union_blocks, const uint64_t* d_union_cell_masks,
+                                         const uint64_t* d_chunk_or_mask, int n_union_blocks,
+                                         const int32_t* d_suffix_ids, const int32_t* d_suffix_steps,
+                                         int max_suffix_cells, int64_t cap, const QsaShapes& s, float* scratch,
+                                         float* attn, int64_t n_q, void* stream,
+                                         const float* q_full = nullptr, void* xq_out = nullptr);
 /// For src/kernels/qsa_merge_daily_parity.cpp only: qsa_decode_attn_batch's two passes apart, whatever the environment
 /// says.  `chunks_only` runs the chunk pass into `scratch` with `daily_chunk` 0: attn_chunk_kernel (upstream's default),
 /// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA).  `merge_only` merges those
@@ -95,6 +135,12 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 /// qsa_decode_attn_batch for up to kAttnRowsMax queries of DIFFERENT sequences (batch slots), query z attending
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
-                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                const float* q_full = nullptr, void* xq_out = nullptr);
+
+/// RX 6700 XT (gfx1031) single-pass LDS-grouped GQA prompt attention (`n_q >= 16`, fp16 or non-fp8 int8 KV).
+/// Returns false on other devices/modes so the caller keeps the standard decode fallback.
+bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                  int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
 }  // namespace strata::kernels

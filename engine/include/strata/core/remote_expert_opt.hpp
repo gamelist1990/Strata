@@ -35,18 +35,29 @@ public:
 
 private:
     friend class RemoteExperts;
+    static constexpr int kAdaptStageBufs = 2;
+    static constexpr int kAdaptStageBlobs = 4;
     static size_t metadata_bytes();
     bool active() const { return weights_ != nullptr; }
     void prepare(const RemoteExperts& remote, void* metadata) const;
     bool reduce(RemoteExperts& remote, const void* metadata, std::string& err);
     void accumulate(const RemoteExperts& remote);
+    bool ensure_adapt_staging(size_t max_blob_bytes);
 
-    struct Peer { RemoteExperts* remote; float* sum = nullptr; };
+    struct Peer {
+        RemoteExperts* remote;
+        float* sum = nullptr;
+        void* stage_ev[kAdaptStageBufs] = {nullptr, nullptr};
+        bool stage_busy[kAdaptStageBufs] = {false, false};
+    };
     std::vector<Peer> peers_;
     float* h_sum_ = nullptr;
     float* m_sum_ = nullptr;
     int32_t* h_mask_ = nullptr;
     int32_t* m_mask_ = nullptr;
+    uint8_t* h_stage_[kAdaptStageBufs] = {nullptr, nullptr};
+    size_t stage_buf_bytes_ = 0;
+    bool stage_failed_ = false;
     const float* weights_ = nullptr;
     int token_begin_ = 0, tokens_ = 0;
 };

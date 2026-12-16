@@ -36,7 +36,7 @@ struct FusedGrArgs {
     float eps = 1e-6f;
     float* lo = nullptr;               ///< workspace, hc_lr floats
     float* rs = nullptr;               ///< workspace, hc floats
-    float* inject_out = nullptr;       ///< hc floats (when w_inject)
+    float* inject_out = nullptr;       ///< hc floats (when w_inject or q8_inject)
     float* mixed = nullptr;            ///< n_embd
     /// S23 experiment (STRATA_HC_Q8=1): the GGUF's Q8_0 projections (null: the BF16 ones above); fused_gr_read_multi
     /// only
@@ -51,7 +51,43 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// Wave 4 SM75 (STRATA_GR_Q32_IL): optional interleaved Q8_1 destination (xil_) for 2..8 tokens written
+    /// directly by gr_up_q32_kernel (eliminating the separate native_q8_1_interleave launch). Token 0's
+    /// `q8_il_out` (if non-null) is set to true iff this call populated `q8_mixed_il`.
+    void* q8_mixed_il = nullptr;
+    bool* q8_il_out = nullptr;
+    /// Wave 6 SM 7.5: pre-norm already materialized by combine_resid_rmsnorm_q8_fused (skip gr_norm_split*).
+    bool skip_norm = false;
+    /// Wave 6 SM 7.5: materialize R_out inside gr_norm_split_fast_kernel so gr_up_* runs with apply=false.
+    bool write_r_in_norm = false;
 };
+
+/// Wave 6 SM 7.5 layer-boundary megakernel fusion: layer L MoE combine + residual add (R_out in-place) +
+/// layer L+1 per-stream Input RMSNorm (rs, xn) + optional Q8_1 quantization in a single kernel launch.
+enum class CombineBoundaryKind : int {
+    kPlain = 0,
+    kHitsAdded = 1,
+    kHitsGated = 2,
+};
+
+struct CombineResidRmsNormQ8Args {
+    const float* parts = nullptr;       ///< [n_tok, k, n_embd]
+    const float* hits = nullptr;        ///< [n_tok, k, n_embd] (kHitsAdded only)
+    const int32_t* dst = nullptr;       ///< hit destination indices (kHitsAdded only)
+    const int32_t* count = nullptr;     ///< device hit count pointer (kHitsAdded only)
+    const float* weights = nullptr;     ///< [n_tok, k]
+    const float* shared = nullptr;      ///< [n_tok, n_embd]
+    const float* sh_g = nullptr;        ///< [n_tok] (kHitsGated only)
+    float* bo_out = nullptr;            ///< optional [n_tok, n_embd] write-back (nullptr skips GDDR6 write)
+    uint8_t* q8_out = nullptr;          ///< optional [n_tok, n_embd/32 * 36] direct Q8_1 output
+    int k = 0;                          ///< active experts per token (must match kCompiledGeometry.n_expert_used)
+    CombineBoundaryKind kind = CombineBoundaryKind::kPlain;
+};
+
+/// Returns true when the fused boundary kernel launched (0-ULP bitwise identical to native_moe_combine_multi* +
+/// gr_norm_split_fast_kernel [+ native_quantize_q8_1]); returns false to fall back cleanly.
+bool combine_resid_rmsnorm_q8_fused(const CombineResidRmsNormQ8Args& c, const FusedGrArgs* a, int n_tok,
+                                    float* xn_scratch, void* stream);
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).

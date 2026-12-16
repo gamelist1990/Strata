@@ -1,5 +1,6 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/dma_batch.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -7,6 +8,7 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
@@ -73,10 +75,50 @@ RemoteExpertOpt::~RemoteExpertOpt() {
     for (auto& p : peers_) {
         const OnDevice on(p.remote->device_);
         if (p.remote->stream_) cudaStreamSynchronize(p.remote->stream_);
+        for (int b = 0; b < kAdaptStageBufs; ++b) {
+            if (p.stage_ev[b]) cudaEventDestroy((cudaEvent_t) p.stage_ev[b]);
+            p.stage_ev[b] = nullptr;
+            p.stage_busy[b] = false;
+        }
         if (p.sum) cudaFree(p.sum);
         p.remote->remote_opt_ = nullptr;
     }
+    for (int b = 0; b < kAdaptStageBufs; ++b) {
+        if (h_stage_[b]) cudaFreeHost(h_stage_[b]);
+        h_stage_[b] = nullptr;
+    }
+    stage_buf_bytes_ = 0;
     if (h_sum_) cudaFreeHost(h_sum_);
+}
+
+bool RemoteExpertOpt::ensure_adapt_staging(size_t max_blob_bytes) {
+    if (stage_failed_ || max_blob_bytes == 0) return false;
+    if (h_stage_[0] != nullptr && h_stage_[1] != nullptr && stage_buf_bytes_ >= max_blob_bytes) return true;
+    for (int b = 0; b < kAdaptStageBufs; ++b) {
+        if (h_stage_[b]) { cudaFreeHost(h_stage_[b]); h_stage_[b] = nullptr; }
+    }
+    stage_buf_bytes_ = 0;
+    const size_t want_bytes = max_blob_bytes * (size_t) kAdaptStageBlobs;
+    const size_t try_sizes[2] = {want_bytes, max_blob_bytes};
+    for (size_t bytes : try_sizes) {
+        bool ok = true;
+        for (int b = 0; b < kAdaptStageBufs; ++b) {
+            if (cudaHostAlloc((void**) &h_stage_[b], bytes, cudaHostAllocPortable) != cudaSuccess || !h_stage_[b]) {
+                cudaGetLastError();
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            stage_buf_bytes_ = bytes;
+            return true;
+        }
+        for (int b = 0; b < kAdaptStageBufs; ++b) {
+            if (h_stage_[b]) { cudaFreeHost(h_stage_[b]); h_stage_[b] = nullptr; }
+        }
+    }
+    stage_failed_ = true;
+    return false;
 }
 
 size_t RemoteExpertOpt::metadata_bytes() { return sizeof(ReduceMeta); }
@@ -152,7 +194,18 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
             for (int32_t e = 0; e < r.n_expert_; ++e)
                 if (r.cache_.slot_of(l, e) >= 0) resident[(size_t) l * r.n_expert_ + e] = 1;
     }
-    struct Swap { float gain; int32_t layer, in, out; };
+    static const float min_gain = [] {
+        const char* v = std::getenv("STRATA_REMOTE_ADAPT_MIN_GAIN");
+        const float x = (v != nullptr && v[0] != '\0') ? (float) std::atof(v) : 1.5f;
+        return x > 0.0f ? x : 1.5f;
+    }();
+    struct Swap {
+        float score;      // expected hit gain per MiB of PCIe/USB4 bandwidth
+        float gain;
+        int32_t layer, in, out;
+        size_t bytes;
+        bool pinned;
+    };
     std::string err;
     for (auto& p : peers_) {
         auto& r = *p.remote;
@@ -161,6 +214,8 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         for (int32_t l = 0; l < (int32_t) r.layers_present_.size(); ++l) {
             candidates.clear(); victims.clear();
             const size_t base = (size_t) l * r.n_expert_;
+            const size_t bb = (size_t) lay.blob_bytes(l);
+            const float mb = std::max(1.0f, (float) bb / 1048576.0f);
             float primary_cold = 1.0e30f;
             for (int32_t e = 0; e < r.n_expert_; ++e) {
                 const float u = usage[base + e];
@@ -175,21 +230,131 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
                               [](auto& a, auto& b) { return a.first < b.first; });
             for (size_t i = 0; i < n; ++i) {
                 if (victims[i].first > primary_cold) break;
-                if (candidates[i].first < victims[i].first + 1.5f) break;
-                swaps.push_back({candidates[i].first - victims[i].first, l, candidates[i].second, victims[i].second});
+                const float gain = candidates[i].first - victims[i].first;
+                if (gain < min_gain) break;
+                const bool is_pinned = source.pinned(l, candidates[i].second);
+                swaps.push_back({gain / mb, gain, l, candidates[i].second, victims[i].second, bb, is_pinned});
             }
         }
-        std::sort(swaps.begin(), swaps.end(), [](auto& a, auto& b) { return a.gain > b.gain; });
+        // Prioritize highest expected hit gain per MiB transferred over USB4 / PCIe Gen3 x4.
+        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.gain != b.gain) return a.gain > b.gain;
+            return a.pinned && !b.pinned;
+        });
         if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
         if (swaps.empty()) continue;
+
         const OnDevice on(r.device_);
+        struct PinnedXfer { void* dst; const uint8_t* src; size_t bytes; };
+        struct StagedXfer { void* dst; int32_t layer; int32_t expert; size_t bytes; int32_t slot; };
+        std::vector<PinnedXfer> pinned_xfers;
+        std::vector<StagedXfer> unpinned_xfers;
+        pinned_xfers.reserve(swaps.size());
+        unpinned_xfers.reserve(swaps.size());
+        size_t max_unpinned_bytes = 0;
         for (const auto& s : swaps) {
-            const uint8_t* in_blob = source.blob(s.layer, s.in);
-            if (!r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
-                                    r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) return false;
-            source.note_async_read(in_blob, r.stream_);   // #1237
+            const int32_t slot = r.cache_.slot_of(s.layer, s.out);
+            void* dst = slot >= 0 ? r.cache_.device_slot(slot) : nullptr;
+            if (!dst || s.bytes == 0) return false;
+            if (s.pinned) {
+                const uint8_t* in_blob = source.blob(s.layer, s.in);
+                if (!in_blob) return false;
+                pinned_xfers.push_back({dst, in_blob, s.bytes});
+            } else {
+                unpinned_xfers.push_back({dst, s.layer, s.in, s.bytes, slot});
+                if (s.bytes > max_unpinned_bytes) max_unpinned_bytes = s.bytes;
+            }
         }
+
+        const int batch_mode = dma_batch_mode(1);
+
+        // 1) Batched + contiguous-run coalesced H2D for pinned sources (zero CPU staging copy).
+        if (!pinned_xfers.empty()) {
+            std::sort(pinned_xfers.begin(), pinned_xfers.end(), [](const PinnedXfer& a, const PinnedXfer& b) {
+                if (a.dst != b.dst) return a.dst < b.dst;
+                return a.src < b.src;
+            });
+            std::vector<void*> dsts;
+            std::vector<const void*> srcs;
+            std::vector<size_t> sizes;
+            dsts.reserve(pinned_xfers.size());
+            srcs.reserve(pinned_xfers.size());
+            sizes.reserve(pinned_xfers.size());
+            for (const auto& x : pinned_xfers) {
+                dsts.push_back(x.dst);
+                srcs.push_back(x.src);
+                sizes.push_back(x.bytes);
+            }
+            if (!check(copy_blobs_coalesced(dsts.data(), srcs.data(), sizes.data(),
+                                            dsts.size(), r.stream_, batch_mode), err)) return false;
+            for (const auto& x : pinned_xfers) source.note_async_read(x.src, r.stream_);   // #1237
+        }
+
+        // 2) Double-buffered pinned staging + coalesced batched H2D for unpinned/pageable sources.
+        //    Eliminates synchronous CUDA driver pageable bounce copies and overlaps DDR5 copy_blob
+        //    into staging half (1 - buf) with active USB4/PCIe Gen3 x4 DMA from staging half (buf).
+        if (!unpinned_xfers.empty()) {
+            std::sort(unpinned_xfers.begin(), unpinned_xfers.end(), [](const StagedXfer& a, const StagedXfer& b) {
+                return a.dst < b.dst;
+            });
+            bool staging_ok = ensure_adapt_staging(max_unpinned_bytes);
+            if (staging_ok) {
+                for (int b = 0; b < kAdaptStageBufs; ++b) {
+                    if (!p.stage_ev[b]) {
+                        cudaEvent_t ev = nullptr;
+                        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                            cudaGetLastError();
+                            staging_ok = false;
+                            break;
+                        }
+                        p.stage_ev[b] = ev;
+                    }
+                }
+            }
+            if (staging_ok) {
+                size_t idx = 0;
+                int buf = 0;
+                std::vector<void*> dsts;
+                std::vector<const void*> srcs;
+                std::vector<size_t> sizes;
+                while (idx < unpinned_xfers.size()) {
+                    if (p.stage_busy[buf]) {
+                        if (!check(cudaEventSynchronize((cudaEvent_t) p.stage_ev[buf]), err)) return false;
+                        p.stage_busy[buf] = false;
+                    }
+                    dsts.clear(); srcs.clear(); sizes.clear();
+                    size_t off = 0;
+                    while (idx < unpinned_xfers.size() && off + unpinned_xfers[idx].bytes <= stage_buf_bytes_) {
+                        const auto& x = unpinned_xfers[idx];
+                        uint8_t* stage_ptr = h_stage_[buf] + off;
+                        if (!source.copy_blob(x.layer, x.expert, stage_ptr)) return false;
+                        dsts.push_back(x.dst);
+                        srcs.push_back(stage_ptr);
+                        sizes.push_back(x.bytes);
+                        off += x.bytes;
+                        ++idx;
+                    }
+                    // Adjacent destination slots now have adjacent staged pointers -> single burst DMA.
+                    if (!check(copy_blobs_coalesced(dsts.data(), srcs.data(), sizes.data(),
+                                                    dsts.size(), r.stream_, batch_mode), err)) return false;
+                    if (!check(cudaEventRecord((cudaEvent_t) p.stage_ev[buf], r.stream_), err)) return false;
+                    p.stage_busy[buf] = true;
+                    buf ^= 1;
+                }
+            } else {
+                // Safe lossless fallback when host pin budget is exhausted.
+                for (const auto& x : unpinned_xfers) {
+                    const uint8_t* in_blob = source.blob(x.layer, x.expert);
+                    if (!in_blob || !r.cache_.fill_slot(x.slot, in_blob, r.stream_, err, (int64_t) x.bytes)) return false;
+                    source.note_async_read(in_blob, r.stream_);   // #1237
+                }
+            }
+        }
+
         if (!check(cudaStreamSynchronize(r.stream_), err)) return false;
+        p.stage_busy[0] = false;
+        p.stage_busy[1] = false;
         for (const auto& s : swaps) {
             r.cache_.replace(s.layer, s.out, s.in);
             const size_t base = (size_t) s.layer * r.n_expert_;

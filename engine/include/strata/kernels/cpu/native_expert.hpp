@@ -68,6 +68,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
+/// Wave 19: Quantize a qblk-aligned sub-range `[r0, r1)` of `h` directly into its byte offset in `dst`.
+/// Caller must ensure `native_gu_quant_fused_qblk(f, 1) > 0` (no Hadamard down-rotation, no act_dump) and both
+/// `r0` and `r1` are multiples of that block size (`qblk`). Produces 0-ULP bit-identical bytes to `native_quant_h`.
+void native_quant_h_range(const NativeFmt& f, const float* h, void* dst, int r0, int r1);
+
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
 int native_gu_mt_min(int gu_type);
@@ -84,5 +89,30 @@ void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const voi
                               float* const* ff, int r0, int r1);
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1);
+
+/// Wave 5: chunked L1-hot Gate/Up -> SiLU*Mul -> immediate Q8 quantization directly into `hq[t]`,
+/// avoiding FP32 intermediate L2/L3 round-trips when Hadamard down-rotation and act_dump are inactive.
+void native_gu_quant_fused(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                           void* const* hq, NativeArithmetic arithmetic = NativeArithmetic::Default);
+
+/// Wave 14: returns the quantization block size (e.g. 256 for Q8_K, 32 for Q8_0/Q8_1) if `native_gu_quant_fused_range`
+/// can execute an L1-hot fused Gate/Up -> SiLU*Mul -> Q8 slice directly into `hq[t]` for `nt` tokens, else 0.
+int native_gu_quant_fused_qblk(const NativeFmt& f, int nt);
+
+/// Wave 14: L1-hot fused Gate/Up -> SiLU*Mul -> Q8 quantization for a qblk-aligned row sub-range `[r0, r1)`.
+/// Caller must ensure `native_gu_quant_fused_qblk(f, nt) > 0` and both `r0`, `r1` are multiples of that block size.
+void native_gu_quant_fused_range(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                                 void* const* hq, int r0, int r1,
+                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
+
+/// Wave 8: bulk multi-token execution for arbitrary `nt >= 1` (including `nt > MAXT`, e.g., Batch 2..8
+/// cross-slot coalesced experts).  Tiles rows to stay L2-resident (~64 KiB of weights per tile, 4-row aligned)
+/// and steps through `MAXT` (=8) token chunks per tile so DDR5 weights are read once while preserving 0-ULP parity.
+void native_gu_rows_bulk(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                         float* const* ff, int r0, int r1,
+                         NativeArithmetic arithmetic = NativeArithmetic::Default);
+void native_down_rows_bulk(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
+                           float* const* out, int r0, int r1,
+                           NativeArithmetic arithmetic = NativeArithmetic::Default);
 
 }  // namespace strata::kernels::cpu

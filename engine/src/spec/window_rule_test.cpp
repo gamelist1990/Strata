@@ -103,6 +103,59 @@ int main() {
         check(!mtp_q_applies(true, false, false, false, false, 4), "greedy / mode off: no q");
         check(!mtp_q_applies(false, false, true, false, false, 4), "no MTP: no q");
     }
+    {   // 4. Shadow-only DFlash2 lookup skip (STRATA_DF2_SHADOW_SKIP): preserves raw suffix (source==1) veto on edit_w64
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 12, 1), "shadow skip: raw suffix source=1 does not skip");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 12, 2), "shadow skip: source=2 does not skip");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 24, 8, 3), "shadow skip: json shadow source=3 match=8 skips");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 24, 16, 4), "shadow skip: diff shadow source=4 match=16 skips");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 7, 3), "shadow skip: match=7 below threshold does not skip");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 0, 12, 3), "shadow skip: lookup_k=0 does not skip");
+        check(!skip_draft_for_shadow_lookup(true, 0, 0, 24, 12, 3), "shadow skip: threshold 0 disables shadow skip");
+        check(!skip_draft_for_shadow_lookup(false, 0, 8, 24, 12, 4), "shadow skip: df2_active=false does not skip");
+        check(skip_draft_for_shadow_lookup(true, 8, 0, 24, 8, 1), "shadow skip: explicit global=8 still skips source=1");
+        check(skip_draft_for_shadow_lookup(true, 0, -8, 24, 8, 3), "shadow skip: negative -8 skips json source=3");
+        check(!skip_draft_for_shadow_lookup(true, 0, -8, 24, 16, 4), "shadow skip: negative -8 does not skip diff source=4");
+    }
+    {
+        DraftVerifyCost cost;
+        DraftAcceptance acceptance;
+        cost.observe(10, 68.4, 35.6, 787, 1000);
+        check(cost.extra_cap(31, acceptance.rate) == 5, "cold expert tier bounds the initial probe");
+        acceptance.observe(17, 3);
+        check(cost.extra_cap(31, acceptance.rate) == 2, "low acceptance and 78.7% hits: at most three rows");
+        check(cost.row_cost_ratio(0.06) > 0.15, "measured CPU work raises the marginal row price");
+        acceptance.observe(5, 5);
+        check(cost.extra_cap(31, acceptance.rate) == 5, "moderate acceptance and a cold tier: at most six rows");
+        for (int i = 0; i < 20; ++i) cost.observe(10, 22.0, 1.0, 949, 1000);
+        check(cost.extra_cap(31, acceptance.rate) == 31, "recovered expert tier removes the cold-tier cap");
+    }
+    {   // 6. Wave-2 DFlash2 dynamic confidence controller (STRATA_DF2_DYN_CONF=1)
+        DynamicConfState st;
+        check(st.calibration() == 1.0, "dyn_conf: initial calibration is 1.0");
+        const float hi13[13] = {0.96f, 0.95f, 0.95f, 0.94f, 0.94f, 0.93f, 0.93f,
+                                0.92f, 0.91f, 0.90f, 0.89f, 0.88f, 0.87f};
+        WindowRuleIn in;
+        in.draft_on = in.df2_active = true;
+        in.cap = 14; in.start = 14;
+        in.dprob = hi13;
+        in.dyn_conf = true;
+        in.dyn_cal = st.calibration();
+        in.dyn_min_conf = 0.12;
+        in.step_cost_ratio = 0.06;
+        check(choose_window(in) >= 12, "dyn_conf: high-confidence 2-step chain expands to T>=12");
+
+        const float lo7[7] = {0.42f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f, 0.10f};
+        in.cap = 8; in.start = 8; in.dprob = lo7;
+        check(choose_window(in) <= 3, "dyn_conf: low-confidence chain contracts to T<=3");
+
+        for (int i = 0; i < 10; ++i) st.observe(1, 5.0);
+        check(st.calibration() < 0.55, "dyn_conf: calibration drops when actual << predicted");
+        in.cap = 14; in.start = 14; in.dprob = hi13; in.dyn_cal = st.calibration();
+        const int t_cal = choose_window(in);
+        in.dyn_cal = 1.0;
+        const int t_uncal = choose_window(in);
+        check(t_cal <= t_uncal, "dyn_conf: degraded calibration does not widen window");
+    }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

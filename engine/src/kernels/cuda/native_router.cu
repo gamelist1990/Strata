@@ -21,11 +21,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -52,7 +54,6 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     float values[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
-    __syncthreads();
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
@@ -258,6 +259,72 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     selected_sum = max(selected_sum, 6.103515625e-5f);
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
+
+// Wave 8 (sm_75 sub-4ms): 1-warp/CTA (grid=n_tok, block=32) vectorized float4 Top-8 router + 3-stage K=8 warp softmax.
+// Eliminates SM under-occupancy (8..32 CTAs vs 1..2 CTAs), replaces 8 strided scalar loads with 2 coalesced LDG.E.128
+// float4 loads, and replaces 8 serialized 1-lane ids stores with 1 coalesced 32B store. 0-ULP bit-identical.
+__launch_bounds__(32, 16)
+__global__ void route_topk_logits_sm75_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                              float* __restrict__ weights, int n_tok) {
+    const int tk = (int) blockIdx.x;
+    if (tk >= n_tok) return;
+    const int lane = (int) threadIdx.x;
+    logits += (size_t) tk * 256;
+    ids += (size_t) tk * 8;
+    weights += (size_t) tk * 8;
+
+    const float4 v0 = *reinterpret_cast<const float4*>(logits + lane * 4);
+    const float4 v1 = *reinterpret_cast<const float4*>(logits + 128 + lane * 4);
+    float values[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    const int base0 = lane * 4;
+    const int base1 = 128 + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+
+    int32_t sel_id = 0;
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+        float best = values[0];
+        int expert = base0;
+#pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (values[i] > best) { best = values[i]; expert = base0 + i; }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (values[4 + i] > best) { best = values[4 + i]; expert = base1 + i; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if (rank == 0) top0_logit = best;
+        if (((expert & 127) >> 2) == lane) {
+            const int slot = (expert >= 128 ? 4 : 0) + (expert & 3);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == slot) values[i] = -INFINITY;
+            }
+        }
+        if (rank == lane) { sel_id = expert; sel_logit = best; }
+    }
+
+    const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 4; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+    selected_sum = max(selected_sum, 6.103515625e-5f);
+    if (lane < 8) {
+        ids[lane] = sel_id;
+        weights[lane] = w_raw / selected_sum;
+    }
+}
 #endif
 // Fused cache-aware top-K router on logits (256 / 8): ranks 0..r_lock-1 pick unbiased experts; ranks >= r_lock either
 // restrict to resident experts (`resident_only`) or add `lambda` to resident experts (`res[e] >= 0`). Output weights are
@@ -289,7 +356,9 @@ __global__ void route_topk_logits_prior(const float* __restrict__ logits, const 
     for (int rank = 0; rank < K; ++rank) {
         const bool apply_prior = (rank >= r_lock);
         const bool res_only = apply_prior && resident_only;
-        const float bias = (apply_prior && !resident_only) ? lambda : 0.0f;
+        // When resident_only is active with r_lock > 0 and lambda > 0, apply margin-guarded residency bias
+        // on locked ranks (< r_lock) so replaceable misses stay in VRAM while irreplaceable (> lambda) stay exact!
+        const float bias = (apply_prior && !resident_only) ? lambda : ((!apply_prior && resident_only && lambda > 0.0f) ? lambda : 0.0f);
         float best_score = -INFINITY;
         float best_orig = -FLT_MAX;
         int expert = -1;
@@ -354,6 +423,131 @@ __global__ void route_topk_logits_prior(const float* __restrict__ logits, const 
     const float w_raw = (lane < K) ? expf(sel_orig - max_orig) : 0.0f;
     const float selected_sum = fmaxf(warp_sum(w_raw), 6.103515625e-5f);
     if (lane < K) weights[lane] = w_raw / selected_sum;
+}
+
+__launch_bounds__(32, 16)
+__global__ void route_topk_logits_prior_sm75_kernel(const float* __restrict__ logits, const int32_t* __restrict__ res,
+                                                    float lambda, int r_lock, bool resident_only,
+                                                    int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok) {
+    const int tk = (int) blockIdx.x;
+    if (tk >= n_tok) return;
+    const int lane = (int) threadIdx.x;
+    logits += (size_t) tk * 256;
+    ids += (size_t) tk * 8;
+    weights += (size_t) tk * 8;
+
+    const float4 v0 = *reinterpret_cast<const float4*>(logits + lane * 4);
+    const float4 v1 = *reinterpret_cast<const float4*>(logits + 128 + lane * 4);
+    const int4 r0 = *reinterpret_cast<const int4*>(res + lane * 4);
+    const int4 r1 = *reinterpret_cast<const int4*>(res + 128 + lane * 4);
+    float orig[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    const int rval[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+    uint32_t res_mask = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (__isnanf(orig[i])) orig[i] = -FLT_MAX;
+        if (rval[i] >= 0) res_mask |= (1u << i);
+    }
+    const int base0 = lane * 4;
+    const int base1 = 128 + lane * 4;
+
+    int32_t sel_id = 0;
+    float sel_orig = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+        const bool apply_prior = (rank >= r_lock);
+        const bool res_only = apply_prior && resident_only;
+        const float bias = (apply_prior && !resident_only) ? lambda : ((!apply_prior && resident_only && lambda > 0.0f) ? lambda : 0.0f);
+        float best_score = -INFINITY;
+        float best_orig = -FLT_MAX;
+        int expert = -1;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (orig[i] == -INFINITY) continue;
+            const bool is_res = ((res_mask >> i) & 1u) != 0u;
+            if (res_only && !is_res) continue;
+            const float sc = orig[i] + (is_res ? bias : 0.0f);
+            if (sc > best_score) {
+                best_score = sc;
+                best_orig = orig[i];
+                expert = (i < 4) ? (base0 + i) : (base1 + (i - 4));
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, best_score, mask, 32);
+            const float oo = __shfl_xor_sync(0xffffffffu, best_orig, mask, 32);
+            const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (os > best_score || (os == best_score && oi >= 0 && (expert < 0 || oi < expert))) {
+                best_score = os;
+                best_orig = oo;
+                expert = oi;
+            }
+        }
+        if (expert < 0) {
+            best_score = -INFINITY;
+            best_orig = -FLT_MAX;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (orig[i] == -INFINITY) continue;
+                if (orig[i] > best_score) {
+                    best_score = orig[i];
+                    best_orig = orig[i];
+                    expert = (i < 4) ? (base0 + i) : (base1 + (i - 4));
+                }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float os = __shfl_xor_sync(0xffffffffu, best_score, mask, 32);
+                const float oo = __shfl_xor_sync(0xffffffffu, best_orig, mask, 32);
+                const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (os > best_score || (os == best_score && oi >= 0 && (expert < 0 || oi < expert))) {
+                    best_score = os;
+                    best_orig = oo;
+                    expert = oi;
+                }
+            }
+        }
+        if (((expert & 127) >> 2) == lane) {
+            const int slot = (expert >= 128 ? 4 : 0) + (expert & 3);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == slot) orig[i] = -INFINITY;
+            }
+        }
+        if (rank == lane) { sel_id = expert; sel_orig = best_orig; }
+    }
+    float max_orig = (lane < 8) ? sel_orig : -INFINITY;
+#pragma unroll
+    for (int mask = 4; mask; mask >>= 1) max_orig = fmaxf(max_orig, __shfl_xor_sync(0xffffffffu, max_orig, mask, 32));
+    const float w_raw = (lane < 8) ? expf(sel_orig - max_orig) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 4; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+    selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
+    if (lane < 8) {
+        ids[lane] = sel_id;
+        weights[lane] = w_raw / selected_sum;
+    }
+}
+
+bool sm75_router_fast_on() {
+    static int on[64] = {};   // 0 unknown, 1 yes, -1 no
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_SM75_ROUTER_FAST");
+        return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env == 1;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (on[dev] == 0) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;
+    }
+    return on[dev] > 0;
 }
 template <int NE, int K>
 __launch_bounds__(1024, 1)
@@ -439,7 +633,6 @@ __global__ void route_topk_logits_coop(const float* __restrict__ logits, const i
     // Phase 2: quality-protected cooperative selection for tail ranks >= r_lock_eff
 #pragma unroll
     for (int i = 0; i < V; ++i) work[i] = orig[i];
-    const float inv_n = 1.0f / (float) n_tok;
     const float inv_tau = 1.0f / fmaxf(tau, 1e-3f);
     float sel_orig = -FLT_MAX;
 #pragma unroll
@@ -452,23 +645,42 @@ __global__ void route_topk_logits_coop(const float* __restrict__ logits, const i
         for (int i = 0; i < V; ++i) {
             if (work[i] == -INFINITY) continue;
             float sc = orig[i];
-            if (apply_coop) {
+            if (alpha_miss >= 50.0f) {
+                // Hybrid mode: locked ranks (< r_lock_eff) get margin-guarded VRAM residency + batch sharing;
+                // tail ranks (>= r_lock_eff) are strictly VRAM-resident with strong cross-slot expert sharing!
+                const int e = lane + i * 32;
+                const bool is_res = ((res_mask >> i) & 1u) != 0u;
+                const int cnt = s_cnt[e];
+                if (apply_coop) {
+                    if (!is_res) continue;
+                    const float share = (cnt >= 2) ? fminf(1.0f, (float) (cnt - 1) / 3.0f) : 0.0f;
+                    sc = orig[i] + alpha_batch * share;
+                } else if (is_res) {
+                    const float share = (cnt >= 2) ? fminf(1.0f, (float) (cnt - 1) / 3.0f) : 0.0f;
+                    sc = orig[i] + alpha_res + 0.25f * alpha_batch * share;
+                }
+            } else if (apply_coop) {
                 const int e = lane + i * 32;
                 const bool is_res = ((res_mask >> i) & 1u) != 0u;
                 const int cnt = s_cnt[e];
                 float gamma = 0.0f;
                 if (is_res) {
-                    gamma = alpha_res;
-                } else if (cnt >= 2) {
-                    gamma = alpha_batch * ((float) cnt * inv_n);
-                } else if (cnt == 1) {
-                    gamma = -alpha_miss;
-                }
-                if (gamma != 0.0f) {
-                    const float d = fminf(40.0f, fmaxf(-40.0f, (z_K - orig[i]) * inv_tau));
-                    const float env = delta_max / (1.0f + expf(-d));   // delta_max * sigma((z_K - z_e) / tau)
-                    const float eff = (gamma > 0.0f) ? fminf(gamma, env) : fmaxf(gamma, -env);
-                    sc = orig[i] + eff;
+                    const float share = (cnt >= 2) ? fminf(1.0f, (float) (cnt - 1) / 3.0f) : 0.0f;
+                    gamma = fminf(delta_max, alpha_res + 0.25f * alpha_batch * share);
+                    sc = orig[i] + gamma;
+                } else {
+                    if (cnt >= 2) {
+                        const float share = fminf(1.0f, (float) (cnt - 1) / 3.0f);
+                        gamma = fminf(alpha_batch * share, alpha_res * 0.75f);
+                    } else if (cnt == 1) {
+                        gamma = -alpha_miss;
+                    }
+                    if (gamma != 0.0f) {
+                        const float d = fminf(40.0f, fmaxf(-40.0f, (z_K - orig[i]) * inv_tau));
+                        const float env = delta_max / (1.0f + expf(-d));
+                        const float eff = (gamma > 0.0f) ? fminf(gamma, env) : fmaxf(gamma, -env);
+                        sc = orig[i] + eff;
+                    }
                 }
             }
             if (sc > best_score) {
@@ -488,12 +700,41 @@ __global__ void route_topk_logits_coop(const float* __restrict__ logits, const i
                 expert = oi;
             }
         }
-        if ((expert & 31) == lane) {
+        if (expert < 0) {
+            // Fallback when fewer than K experts are VRAM-resident: pick best remaining expert.
+            best_score = -INFINITY;
+            best_orig = -FLT_MAX;
 #pragma unroll
             for (int i = 0; i < V; ++i) {
-                if (lane + i * 32 == expert) work[i] = -INFINITY;
+                if (work[i] == -INFINITY) continue;
+                if (orig[i] > best_score) {
+                    best_score = orig[i];
+                    best_orig = orig[i];
+                    expert = lane + i * 32;
+                }
             }
-            ids[rank] = expert;
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float os = __shfl_xor_sync(0xffffffffu, best_score, mask, 32);
+                const float oo = __shfl_xor_sync(0xffffffffu, best_orig, mask, 32);
+                const int oi = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (os > best_score || (os == best_score && oi >= 0 && (expert < 0 || oi < expert))) {
+                    best_score = os;
+                    best_orig = oo;
+                    expert = oi;
+                }
+            }
+        }
+        if (expert >= 0) {
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < V; ++i) {
+                    if (lane + i * 32 == expert) work[i] = -INFINITY;
+                }
+                ids[rank] = expert;
+            }
+        } else if (lane == 0) {
+            ids[rank] = rank;
         }
         if (rank == lane) sel_orig = best_orig;
     }
@@ -551,8 +792,13 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
         !valid(weights, (size_t) n_tok * 8 * 4))
         throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
-    route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok);
+    if (sm75_router_fast_on() && (((uintptr_t) logits) & 15u) == 0) {
+        route_topk_logits_sm75_kernel<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok);
+    } else {
+        route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -562,9 +808,14 @@ void native_router_topk_logits_prior(const float* logits, const int32_t* res, fl
     if (!stream || n_tok < 1 || !res || !valid(logits, (size_t) n_tok * 256 * 4) ||
         !valid(ids, (size_t) n_tok * 8 * 4) || !valid(weights, (size_t) n_tok * 8 * 4))
         throw std::invalid_argument("native_router_topk_logits_prior: stream, res, and aligned [n,256] / [n,8] buffers required");
-    route_topk_logits_prior<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0,
-                                      static_cast<cudaStream_t>(stream)>>>(
-        logits, res, lambda, r_lock, resident_only, ids, weights, n_tok);
+    if (sm75_router_fast_on() && ((((uintptr_t) logits) | ((uintptr_t) res)) & 15u) == 0) {
+        route_topk_logits_prior_sm75_kernel<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, res, lambda, r_lock, resident_only, ids, weights, n_tok);
+    } else {
+        route_topk_logits_prior<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0,
+                                          static_cast<cudaStream_t>(stream)>>>(
+            logits, res, lambda, r_lock, resident_only, ids, weights, n_tok);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

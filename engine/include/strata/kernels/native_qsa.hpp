@@ -32,4 +32,17 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream);
 
+// Fused gate + q8_1 quantization (0-ULP bit-exact to native_qsa_gate_apply + native_quantize_q8_1):
+// writes q8_1 blocks (36B per 32 channels) directly to xq_out without materializing FP32 attn32.
+// Requires head_dim % 32 == 0 and head_dim <= 256.
+void native_qsa_gate_q8_apply(const float* attn, const float* q_full, void* xq_out,
+                              int n_head, int head_dim, void* stream);
+
+// Wave 22 (W22-05): Fused inverse FWHT-256 + gate(sigmoid) + q8_1 quantization for Q4_0 rotated KV
+// (0-ULP bit-exact to fwht256_inplace_cuda + native_qsa_gate_q8_apply): reads attn once, keeps
+// all 8 Q8_1 blocks per head in warp registers (0 B SMEM), and writes q8_1 directly to xq_out.
+// Requires head_dim == 256.
+void native_qsa_fwht256_gate_q8_apply(const float* attn, const float* q_full, void* xq_out,
+                                      int n_head, int head_dim, void* stream);
+
 } // namespace strata::kernels

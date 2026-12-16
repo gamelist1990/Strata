@@ -24,7 +24,15 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
+#include "strata/core/adapt_exchange_guard.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/prefill_decode_coop.hpp"
+#include "strata/core/zeroswap_guard_v2.hpp"
+#include "strata/core/pagecache_resident_lock.hpp"
+#include "strata/core/nvme_zero_read_decode.hpp"
+#include "strata/core/ram_complement_tuner.hpp"
+#include "strata/core/cold_prefetch_pipeline.hpp"
+#include "strata/core/complement_fast_loader.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -297,6 +305,9 @@ public:
         return got;
     }
     virtual void prefetch_end() {}
+    /// W27-02: Deferred post-signal maintenance (e.g., LRU-2 cold->DDR5 hot-miss promotion)
+    /// called immediately AFTER `*host_flag_ptr` releases the GPU so 1.15 MiB copies never stall Host-Sync.
+    virtual void post_signal_maintenance() {}
     /// 149 STRATA_IO_PF_GATE: whether the decode's read-ahead runs now (the look-ahead then predicts one layer, not two)
     virtual bool read_ahead_open() const { return true; }
     /// 0.2.0: the source the Linux file-tier defaults apply to (the GGUF read in place); STRATA_COLD_OVERLAP's default
@@ -316,6 +327,23 @@ public:
     virtual bool wants_scores() const { return false; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
+    /// Wave 6 Agent 08: Prefill finished reading/computing `layer`; file-backed sources may evict cold
+    /// (non-Decode-hot) pages of that layer immediately while keeping Decode hot-tail pages intact.
+    virtual void note_prefill_layer_done(int64_t layer) { (void) layer; }
+    /// Wave 6 Agent 08: Prefill reached the final lead layers (e.g. Layer 38-39 on a 40-layer model);
+    /// file-backed sources asynchronously pre-warm Decode hot-tail & lent-slot pages under Zero-Swap gating.
+    virtual void prefill_handoff_warm(int64_t layer, int64_t total_layers) { (void) layer; (void) total_layers; }
+    /// Wave 17 Agent 03: Prefill-aware dynamic DDR5 complement water-level controller hook.
+    /// Monitors /proc/meminfo MemAvailable & /proc/vmstat pswpout before prefill super-chunks and
+    /// proactively MADV_DONTNEEDs coldest DDR5 cold_pool pages (keeping hot_shield untouched).
+    virtual uint64_t ensure_prefill_water_level(int64_t super_tokens, int32_t active_batch) {
+        (void) super_tokens; (void) active_batch; return 0;
+    }
+    /// Wave 21 Agent 05: Proactively ensures headroom before a large anonymous host allocation
+    /// (e.g. 165-275 MiB conversation-cache park) by shedding coldest DDR5 cold_pool pages if needed.
+    virtual uint64_t ensure_anon_alloc_water_level(uint64_t alloc_bytes, const char* reason_tag = "anon-alloc") {
+        (void) alloc_bytes; (void) reason_tag; return 0;
+    }
 protected:
     /// What model_inputs() returns; set by a source's open().
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
@@ -425,8 +453,14 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    bool bounded_miss_tail = false;  ///< the router already enforced the per-token skip budget
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    /// Wave 20 (w20_08): immediate post-compute host flag signaling (raises *host_flag_ptr = host_flag_want
+    /// as soon as CPU experts finish writing h_ymiss_, before job_of cleanup / lookahead / prefetch_next).
+    volatile uint32_t* host_flag_ptr = nullptr;
+    uint32_t host_flag_want = 0;
+    bool host_flag_signaled = false;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -521,9 +555,11 @@ struct PcieModel {
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
 struct ForesightSwap;
+class MarkovExpertPredictor;
 
 struct ExpertDispatch {
     ForesightSwap* fs = nullptr;   ///< Foresight swap space (STRATA_FS_SLOTS; null = off)
+    MarkovExpertPredictor* markov = nullptr; ///< STRATA_MARKOV_EXPERT_PRED=1: <=128KB 2-hop inter-layer Markov predictor
     strata::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     RouterLookahead* lookahead = nullptr;   ///< CS-T: warms the next layer's predicted file-tier experts
@@ -651,6 +687,7 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
+    int64_t mass_pruned_entries = 0;  ///< -2 router sentinels, separate from host rank skips
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// 149-cold STRATA_COLD_OVERLAP: 0 off (the CPU starts once every blob of the layer is read), 1 the blobs that
     /// must be read are read in the background while the pool computes the ready experts, each landed one computed
@@ -701,6 +738,21 @@ struct ExpertDispatch {
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
+    int64_t multi_dedup_saved = 0; ///< distinct (layer, expert) weight loads avoided by 2-slot batch dedup
+    int64_t dual_batch_layers = 0; ///< layers executed via merged 2-slot CPU expert batch evaluation
+    // Wave 12: Live Radeon 780M iGPU decode telemetry & silent-fallback diagnostics
+    int64_t igpu_experts = 0;      ///< distinct missed experts executed on Radeon 780M iGPU
+    int64_t igpu_layers = 0;       ///< layer-windows where Radeon 780M executed >= 1 expert
+    int64_t igpu_zc_experts = 0;   ///< mmap zero-copy (zc_roles) experts packed & executed on Radeon 780M
+    int64_t igpu_skip_gate = 0;    ///< layers bypassed by O(1) quick_reject gate (micro-misses)
+    int64_t igpu_skip_lb = 0;      ///< layers where online EMA load balancer chose CPU-only
+    int64_t igpu_skip_dtype = 0;   ///< layers where batched native dequant rejected dtype
+    int64_t igpu_skip_init = 0;    ///< layers where Igpu780mHelper::ready() was false
+    int64_t igpu_skip_other = 0;   ///< layers rejected by lock contention / task bounds / launch error
+    int64_t igpu_skip_nonres = 0;  ///< layers where all candidate blobs had non-resident/swapped DDR5 pages
+    int64_t igpu_skip_breaker = 0; ///< layers bypassed by runtime 780M latency circuit-breaker
+    int64_t igpu_async_retires = 0;///< Wave 15: zero-sync UmaRing async ring retirements (0 hipStreamSynchronize)
+    double ms_igpu = 0.0;          ///< effective 780M ms (launch + GPU compute/wait, excluding unrelated CPU work)
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
@@ -729,8 +781,45 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
 
+/// Opt-in CPU expert batch dedup & LPT scheduling (STRATA_CPU_EXPERT_BATCH_DEDUP=1, lossless).
+bool cpu_expert_batch_dedup_enabled();
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);
+
+/// Merged 2-slot CPU expert dispatch for the same layer: publishes both GPU plans immediately so both GPU streams
+/// overlap, then deduplicates (layer, expert) CPU misses across both slots and all tree/draft rows into one
+/// batched ExpertPool::run_split_multi_native call (single RAM weight load per distinct expert).
+void expert_pool_dispatch_dual(ExpertDispatch& d, int64_t layer,
+                               GpuPlanSink* plan0, const float* x0, const int32_t* ids0, int64_t n_tok0, int64_t k, float* out0,
+                               GpuPlanSink* plan1, const float* x1, const int32_t* ids1, int64_t n_tok1, float* out1,
+                               strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);
+
+/// Wave 8: Per-slot input for cross-slot batch expert coalescing (Batch 2..8, zero MADV_HUGEPAGE).
+struct SlotExpertInput {
+    const float* x_f = nullptr;     ///< (n_tok, n_embd) FP32 layer activations
+    const int32_t* ids = nullptr;   ///< (n_tok, k) router expert IDs
+    int64_t n_tok = 0;              ///< tokens in this slot's window
+    float* out = nullptr;           ///< (n_tok * k, n_embd) output buffer
+};
+
+/// Diagnostic counters returned by `expert_pool_dispatch_multi_slots`.
+struct BatchGroupStats {
+    int64_t total_slots = 0;
+    int64_t total_tokens = 0;
+    int64_t cpu_entries = 0;        ///< total (slot, tok, r) CPU-missed evaluations
+    int64_t per_slot_blobs = 0;     ///< sum of distinct experts each slot would read independently
+    int64_t grouped_blobs = 0;      ///< distinct experts actually read after cross-slot coalescing
+    int64_t blobs_saved = 0;        ///< per_slot_blobs - grouped_blobs (DDR5 weight reads eliminated)
+};
+
+/// Wave 8: Multi-slot cross-batch expert coalescing (100% lossless, 0-ULP identical to per-slot
+/// `expert_pool_dispatch_multi`).  Unifies every CPU-missed `(layer, expert)` across all `n_slots`
+/// into one `BulkExpertJob` so DDR5 expert weights are streamed ONCE per layer into 4-row/8-row
+/// AVX-512 VNNI microkernels without any MADV_HUGEPAGE dependency.
+BatchGroupStats expert_pool_dispatch_multi_slots(
+    ExpertDispatch& d, const SlotExpertInput* slots, int n_slots, int64_t k,
+    strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);
 
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the
 /// same reason: `session_loop` owns the ORDER and this owns the work, so the loop needs to know nothing about
@@ -824,8 +913,17 @@ public:
     int64_t blobs() const { return blobs_; }
     uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
+    uint64_t complement_total_bytes() const { return complement_total_bytes_; }
+    bool is_partial_complement() const { return complement_ready_ && complement_total_bytes_ > complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
+    /// Wave 18 Agent 06: True while the background cold_pool streamer is still populating non-hot complement slots.
+    bool complement_async_streaming() const { return complement_readiness_.async_active(); }
+    /// Wait for any in-flight background cold_pool complement streaming to finish.
+    void wait_complement_async();
+    /// Cancel and join any in-flight background cold_pool complement streaming (safe before close/unmap).
+    void stop_complement_async();
+    bool complement_thp_active() const { return complement_thp_; }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -839,6 +937,9 @@ public:
     // differ in block size keeps spares per size).
     /// Whether the compact copy holds `(layer, expert)`.
     bool has_resident(int64_t layer, int64_t expert) const;
+    /// True if (layer, expert) is currently in the RAM complement OR assigned a slot in the
+    /// complement table (including async cold_pool still streaming or temporarily water-shed).
+    bool has_resident_or_planned(int64_t layer, int64_t expert) const;
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
     /// `bounce`: how many of the last buffers are only staged through and never hold an exchange (STRATA_EXCHANGE_ROTATE
     /// keeps those in the largest block size alone).
@@ -851,6 +952,26 @@ public:
     uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;
     /// Requires `has_resident(layer, in)`, `!has_resident(layer, out)` and `exchange_buffer(q)` holding out's blob.
     bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q);
+    /// Wave 5/8 (STRATA_NONUNIFORM_EXPERT_BUDGET=1): cross-layer exchange (requires equal blob_bytes when in_layer != out_layer).
+    bool stage_exchange_cross(int64_t in_layer, int64_t in, int64_t out_layer, int64_t out, int64_t q);
+    /// W25-03: Pre-flight eligibility check & refusal reason diagnostic matching stage_exchange_cross invariants.
+    ExchangeRefusalReason diagnose_stage_exchange_cross(int64_t in_layer, int64_t in,
+                                                        int64_t out_layer, int64_t out, int64_t q = 0) const;
+    bool can_stage_exchange_cross(int64_t in_layer, int64_t in,
+                                  int64_t out_layer, int64_t out, int64_t q = 0) const {
+        return diagnose_stage_exchange_cross(in_layer, in, out_layer, out, q) == ExchangeRefusalReason::None;
+    }
+    /// W25-03: Marks an async adaptive exchange round active (Pick/CopyBack/SwapIn/RamFence/Commit)
+    /// so concurrent cold_pipe_/ram_install/water_level cannot mutate complement_offsets_ before stage_exchange_cross.
+    void set_exchange_round_active(bool active) noexcept {
+        exchange_round_active_.store(active, std::memory_order_release);
+    }
+    bool exchange_round_active() const noexcept {
+        return exchange_round_active_.load(std::memory_order_acquire);
+    }
+    uint64_t exchange_refusals() const noexcept {
+        return exchange_refusals_.load(std::memory_order_relaxed);
+    }
     /// --pipeline-windows: size the exchange table now, so a `stage_exchange` on the adaptive tier's thread never
     /// reallocates it under a concurrent `blob` (the pool reads it while windows are in flight).
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
@@ -884,8 +1005,6 @@ public:
     /// STRATA_RAM_ADAPT: the same move as replace_resident, but `in` is copied out of the finished stage buffer
     /// a demand read left it in (no file read).  False, nothing changed, when `in` is not staged or still filling.
     bool replace_resident_staged(int64_t layer, int64_t in, int64_t out);
-    /// Demote/install an expert blob already in host memory (`src`) into `out`'s resident RAM slot (zero disk I/O).
-    bool install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src);
     int64_t ram_adapts() const { return ram_adapts_; }
     int64_t ram_staged() const { return ram_staged_; }   ///< of ram_adapts(): copied out of a stage buffer
     // ---- 149-prefetch (STRATA_RAM_ADAPT2): the same promotion, staged.  `ram_stage` queues the read of `in` on an I/O thread
@@ -898,6 +1017,29 @@ public:
     int64_t ram_staged_reads() const { return ram_staged_reads_.load(std::memory_order_relaxed); }
     int64_t ram_install_skips() const { return ram_install_skips_.load(std::memory_order_relaxed); }
     int64_t ram_install_gpu() const { return ram_install_gpu_.load(std::memory_order_relaxed); }   ///< skipped: the GPU tier took in or out
+    /// Wave 14 Agent 02: Hard MemAvailable >= 1.8 GiB + latched pswpout circuit-breaker gate for RAM_ADAPT2.
+    bool ram_adapt_guard_allows(uint64_t next_bytes = 0) const;
+    bool ram_swap_circuit_tripped() const;
+    struct PrefillTrimStats {
+        uint64_t ram_jobs_canceled = 0;
+        uint64_t ram_job_bytes_freed = 0;
+        uint64_t cold_pages_dropped = 0;
+        bool heap_trimmed = false;
+    };
+    /// Auto-trims non-essential anonymous caches (queued/uninstalled RAM_ADAPT2 staging buffers,
+    /// cold page cache, and glibc heap arenas) before 32K/16K prefill spikes.
+    PrefillTrimStats trim_non_essential_caches_for_prefill(uint64_t target_reclaim_bytes = 0);
+    /// Wave 17 Agent 03: Prefill-aware dynamic DDR5 complement water-level controller.
+    /// Sheds coldest DDR5 cold_pool pages via strictly-inner MADV_DONTNEED when MemAvailable < 1,280 MiB
+    /// (keeping hot_shield untouched) and lazily re-populates during Decode when MemAvailable >= 1,792 MiB.
+    uint64_t ensure_prefill_water_level(int64_t super_tokens, int32_t active_batch) override;
+    uint64_t ensure_anon_alloc_water_level(uint64_t alloc_bytes, const char* reason_tag = "anon-alloc") override;
+    /// Periodic Decode water-level check: sheds if MemAvailable < prefill_safe_floor / pswpout > 0, or
+    /// lazily re-populates up to `repop_batch_experts` shed cold_pool experts when MemAvailable >= decode_repop_floor.
+    uint64_t decode_water_level_tick(int32_t active_batch = 1);
+    uint64_t water_level_shed_count() const { return water_shed_count_.load(std::memory_order_relaxed); }
+    uint64_t water_level_shed_bytes() const { return water_shed_bytes_.load(std::memory_order_relaxed); }
+    ram_tuner::WaterLevelTelemetry water_level_telemetry() const { return water_ctrl_.telemetry(); }
     /// Where an expert outside the GPU is now: 0 the RAM copy, 1 the files with its pages in the page cache, 2 the files, cold
     /// (Linux: four sampled pages; elsewhere 2).
     int tier_of(int64_t layer, int64_t expert) const;
@@ -955,6 +1097,85 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
+    /// Fast whole-shard Linux page-cache release for mmap'd expert files (1 madvise + 1 posix_fadvise per shard).
+    uint64_t drop_mapped_page_cache() const;
+    /// Fast lock-free /proc/meminfo MemAvailable reader (bytes; 0 if unavailable or non-Linux).
+    static uint64_t read_mem_available_fast();
+    /// Two-stage Zero-Swap guard (w5_02 x w6_08) with emergency-floor & adaptive cooldown:
+    /// trims cold pages first to preserve Decode hot-tail, escalates to tail-end hot trim only below the
+    /// emergency floor, and applies post-trim cooldown to eliminate Wave 5 trim storms.
+    bool enforce_zeroswap_guard(bool force_check, const char* context = nullptr) const;
+    /// True when real-time MemAvailable is safely above STRATA_ZEROSWAP_HIGH_MIB (default 2048 MiB).
+    bool zeroswap_allow_prefetch() const;
+    uint64_t zeroswap_trim_count() const { return zs_trim_count_.load(std::memory_order_relaxed); }
+    /// Non-blocking async warm-up (POSIX_FADV_WILLNEED / MADV_WILLNEED) of the hottest non-resident experts.
+    uint64_t warm_hot_tail(const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t max_bytes);
+    /// Bytes of experts outside both GPU VRAM cache and host RAM complement (the actual decode file-tier set).
+    uint64_t file_tier_bytes() const;
+    /// Wave 6 Agent 08: Configure the Decode hot-set protection & Layer 38-39 handoff plan.
+    void configure_decode_hot_plan(DecodeHotPlan plan);
+    bool decode_hot_plan_ready() const { return !hot_plan_.hot_mask.empty(); }
+    bool is_decode_hot(int64_t layer, int64_t expert) const { return hot_plan_.is_hot(layer, expert); }
+    uint64_t drop_cold_expert_pages(int64_t layer, int64_t expert) const;
+    uint64_t drop_cold_layer_pages(int64_t layer) const;
+    uint64_t drop_cold_page_cache() const;
+    void note_prefill_layer_done(int64_t layer) override;
+    void prefill_handoff_warm(int64_t layer, int64_t total_layers) override;
+    void wait_prefill_handoff() const;
+    uint64_t coop_cold_dropped_bytes() const { return coop_cold_dropped_bytes_.load(std::memory_order_relaxed); }
+    uint64_t coop_cold_odirect_blobs() const { return coop_cold_odirect_blobs_.load(std::memory_order_relaxed); }
+    uint64_t coop_hot_protected_skips() const { return coop_hot_protected_skips_.load(std::memory_order_relaxed); }
+    uint64_t coop_handoff_warmed_blobs() const { return coop_handoff_warmed_blobs_.load(std::memory_order_relaxed); }
+    uint64_t coop_handoff_warmed_bytes() const { return coop_handoff_warmed_bytes_.load(std::memory_order_relaxed); }
+    /// Wave 7 Agent 02 + Wave 9 Agent 04: Register a per-(layer, expert) hot/protected mask (1 = hot/active,
+    /// covers the top 2.5-3.5 GiB warm Decode expert working set + lent slots; never evicted by Zero-Swap v2).
+    void set_zeroswap_hot_mask(std::vector<uint8_t> mask);
+    /// Wave 9 Agent 04: Register strictly coldest-first (lowest-frequency, non-decode) eviction order for
+    /// bounded incremental cold-trim passes (<= 1,024 MiB/pass).
+    void set_zeroswap_cold_order(std::vector<std::pair<int32_t, int32_t>> cold_order);
+    /// Wave 9 Agent 04: Mark Prefill phase active/inactive so Decode expert hits are shielded separately
+    /// from transient Prefill expert reads.
+    void set_zeroswap_prefill_active(bool active) const;
+    /// Wave 9 Agent 04: Bounded incremental cold-only page-cache eviction (capped at <= 1,024 MiB/pass,
+    /// strictly coldest lowest-frequency non-decode pages via mincore(); never touches the 2.5-3.5 GiB
+    /// warm Decode working set, dynamically-hit Decode experts, RAM-resident experts, or active layer).
+    uint64_t drop_cold_pages_v2(uint64_t* hot_protected_out = nullptr,
+                                uint64_t max_bytes_cap = zeroswap_v2::kHardMaxTrimPerPassBytes,
+                                bool allow_shielded_fallback = false) const;
+    /// Wave 7 Agent 02: Two-tier hysteresis Zero-Swap v2 emergency guard. Triggers ONLY when SwapFree actively
+    /// decreases OR MemAvailable < STRATA_ZEROSWAP_EMERGENCY_MIB (default 450 MiB), gated by >= 3000 ms cooldown
+    /// with exponential backoff. Never performs full-file MADV_DONTNEED.
+    bool enforce_zeroswap_guard_v2(bool force_check, const char* context = nullptr) const;
+    /// Wave 7 Agent 02: True when MemAvailable is safely above STRATA_ZEROSWAP_HIGH_MIB for speculative prefetch.
+    bool zeroswap_v2_allow_prefetch() const;
+    /// Wave 7 Agent 02: Snapshot of Zero-Swap v2 telemetry (trim counts, bytes trimmed, avoided-storm counters).
+    zeroswap_v2::ZeroSwapV2Telemetry zeroswap_v2_telemetry() const;
+    void log_zeroswap_v2_summary(const char* reason = "close") const;
+    /// Wave 8 Agent 03: Configure the Zero-Swap Hot-Expert Page-Cache Residency Manager plan.
+    void configure_pc_lock_plan(pc_lock::HotResidencyPlan plan);
+    bool pc_lock_ready() const;
+    bool is_pc_lock_hot(int64_t layer, int64_t expert) const;
+    /// Wave 8 Agent 03: Evict strictly cold Prefill pages (inner full pages via MADV_DONTNEED +
+    /// POSIX_FADV_DONTNEED), preserving all hot non-VRAM Decode experts and RAM-resident experts.
+    uint64_t evict_cold_prefill_pages(uint64_t* hot_protected_out = nullptr) const;
+    /// Wave 8 Agent 03: Evict cold Prefill pages and launch asynchronous MADV_WILLNEED background
+    /// re-warming of hot non-VRAM Decode experts sized dynamically to `MemTotal - RSS - 1.5 GiB`
+    /// under strict Zero-Swap gating (`pswpout delta == 0`).
+    void start_post_prefill_rewarm_async(const char* context = nullptr) const;
+    /// Wave 8 Agent 03: Cancel and join any in-flight background re-warming thread (safe before unmap/close).
+    void stop_pc_lock_rewarm() const;
+    /// Wave 8 Agent 03: Query Linux `mincore()` residency across all hot non-VRAM Decode experts.
+    pc_lock::MincoreResidency measure_hot_pagecache_residency() const;
+    pc_lock::ResidencyTelemetry pc_lock_telemetry() const;
+    void log_pc_lock_summary(const char* reason = "close") const;
+    /// Wave 12 Agent 06: Immediately drop host mmap PTEs (MADV_DONTNEED) and OS file page cache
+    /// (POSIX_FADV_DONTNEED) for a single VRAM-resident expert right after H2D upload.
+    uint64_t drop_expert_pages(int64_t layer, int64_t expert) const;
+    /// Wave 12 Agent 06: Warm the non-VRAM active working set of experts into host RAM via
+    /// MADV_WILLNEED + POSIX_FADV_WILLNEED strictly within `MemAvailable - 1.5 GiB` under `pswpout == 0`.
+    nvme_zero_read::WorkingSetWarmOutcome warm_non_vram_working_set(
+        const std::vector<std::pair<int32_t, int32_t>>& ranked_pairs,
+        const std::function<bool(int64_t, int64_t)>& in_vram) const;
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
@@ -968,6 +1189,24 @@ public:
     /// The stage-pool step of end_startup_unbuffered (public so a test runs it on any platform): experts.bin lets go of the
     /// startup's stage buffers; the GGUF in place keeps its pool, because blob() assembles into it for the rest of the run.
     void release_startup_stage();
+    /// Wave 15 (STRATA_HEAP_COMPACT): losslessly shrinks idle GGUF staging buffers (`stage_buf_`) down to
+    /// `keep_cap` slots (e.g. 0 right after GPU profile fill, or STRATA_STAGE_BUF_POST_CAP after RAM complement),
+    /// reclaiming up to ~659 MiB of [heap] RSS while keeping `stage_blob_` intact so `claim_stage()` can re-grow on demand.
+    uint64_t trim_stage_buffers(size_t keep_cap);
+    size_t stage_buffer_count() const;
+#if defined(__linux__)
+    /// W23-06: Open reusable O_DIRECT + buffered fd set for coalesced startup xcache profile fill.
+    bool open_fast_batch_fds(fast_complement::ScopedFdSet& out_fds, std::string& err, bool try_odirect = true) const;
+    /// W23-06: Read a batch of (layer, expert) blobs directly into caller-provided buffers via
+    /// coalesced O_DIRECT Linux AIO (QD=32) with buffered pread fallback (0 B page-cache / stage_buf_ growth).
+    bool read_batch_direct_coalesced(
+        const fast_complement::ScopedFdSet& fds,
+        const std::pair<int32_t, int32_t>* pairs,
+        uint8_t* const* dst_ptrs,
+        size_t count,
+        bool* used_odirect_out,
+        std::string& err) const;
+#endif
     bool startup_unbuffered() const { return startup_ub_; }
     /// Every expert's bytes (n_layers x n_expert blobs).
     uint64_t expert_bytes() const;
@@ -1001,6 +1240,7 @@ public:
     int64_t prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) override;
     int64_t wait_landed(int64_t layer, const int64_t* experts, int64_t n, uint8_t* state) override;
     void prefetch_end() override;
+    void post_signal_maintenance() override;
     bool zc_roles(int64_t layer, int64_t expert, const uint8_t** p) override;
     /// 149-cold: the wall time of the last background read batch (prefetch_begin -> its last blob published), us
     double async_fill_us() const { return async_fill_us_; }
@@ -1077,6 +1317,8 @@ private:
     void claim_todo(int64_t layer, const int64_t* experts, int64_t n, std::vector<Fill>& todo, uint8_t* pending,
                     bool zc = false);
     std::vector<int64_t> zc_keys_;   ///< 149-cold mode 3: the keys the last prefetch_begin left in the mapping
+    int64_t zc_layer_ = -1;          ///< W29-02: layer corresponding to zc_bitset_
+    uint64_t zc_bitset_[16]{};       ///< W29-02: O(1) resident-mmap bitset for n_expert <= 1024
 public:
     /// 149 STRATA_IO_PF_GATE=1 (with STRATA_IO_PREFETCH=1): the decode's read-ahead and its pread demand reads run only
     /// while the page cache can hold enough of the file tier: (the memory available, cgroup limits included, + the
@@ -1085,9 +1327,6 @@ public:
     /// prefetch; the prompt path is not gated.  (A held share at demand would not do: the read-ahead itself raises it.)
     /// `DecodeScope` marks the decode thread (and the fetch threads it starts).
     double gate_ratio() const { return gate_ratio_; }
-    // Optional decode-only denominator: count weights absent from both resident tiers.
-    // Set at a quiet point; zero preserves the upstream startup/unknown behavior.
-    void set_decode_file_working_set(uint64_t bytes) { decode_file_working_set_.store(bytes, std::memory_order_relaxed); }
     struct DecodeScope {
         bool prev;
         DecodeScope();
@@ -1121,7 +1360,6 @@ private:
     void gate_tick();
     void gate_capacity();
     bool gate_on_ = false;
-    std::atomic<uint64_t> decode_file_working_set_{0};
     double gate_lo_ = 0.55, gate_hi_ = 0.65, gate_ewma_ = -1.0, gate_ratio_ = -1.0;
     int64_t gate_win_ = 0, gate_useless_since_ = 0;
     uint64_t gate_prev_pf_ = 0, gate_prev_used_ = 0;
@@ -1219,9 +1457,16 @@ private:
     mutable std::mutex ram_mu_;
     std::condition_variable ram_cv_;
     std::deque<std::unique_ptr<RamJob>> ram_jobs_;
+    std::vector<std::vector<uint8_t>> ram_buf_pool_;  ///< W26-04: bounded staging buffer reuse (0 minflt steady-state)
     std::thread ram_thread_;
     bool ram_quit_ = false;
     std::atomic<int64_t> ram_staged_reads_{0}, ram_install_skips_{0}, ram_install_gpu_{0};
+    mutable std::mutex ram_guard_mu_;
+    mutable ram_tuner::LiveSwapGuard ram_adapt_guard_;
+    mutable bool ram_adapt_guard_armed_ = false;
+  public:
+    bool install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src);   ///< the second half of replace_resident
+  private:
     void ram_worker();
     void ram_stop();
     uint64_t epoch_ = 0;
@@ -1247,6 +1492,21 @@ private:
     std::mutex io_mu_;
     std::condition_variable io_cv_;
     std::deque<std::pair<int32_t, int32_t>> io_q_;   ///< (layer, expert) to read ahead
+    std::deque<Fill> io_demand_;                      ///< (under io_mu_) high-priority demand fills from prefetch_begin
+    size_t io_demand_inflight_ = 0;                   ///< (under io_mu_) queued + in-progress io_demand_ fills
+    std::condition_variable io_demand_cv_;            ///< notified when io_demand_inflight_ reaches 0
+    // W32-03: Zero-page-fault PTE populate tracking & io_workers_ parallel prefault queue
+    std::deque<std::pair<int32_t, int32_t>> io_zc_pf_; ///< (under io_mu_) high-priority zc_keys_ PTE populate tasks
+    size_t io_zc_pf_inflight_ = 0;                     ///< (under io_mu_) queued + in-progress zc PTE populate tasks
+    std::condition_variable io_zc_pf_cv_;              ///< notified when io_zc_pf_inflight_ reaches 0
+    mutable std::atomic<uint64_t> zc_evict_epoch_{1};  ///< incremented when cold mmap pages are evicted via MADV_DONTNEED
+    mutable std::mutex zc_pf_epoch_mu_;
+    mutable std::unique_ptr<std::atomic<uint64_t>[]> zc_pf_epoch_;
+    mutable std::atomic<size_t> zc_pf_epoch_n_{0};
+    bool zc_is_prefaulted_current(int64_t layer, int64_t expert) const noexcept;
+    void zc_prefault_expert_roles(int64_t layer, int64_t expert) const;
+    void zc_prefault_batch(int64_t layer, const int64_t* experts, size_t count);
+    std::atomic<int64_t> io_cur_layer_{-1};           ///< latest begin_layer() layer for stale-prediction eviction
     bool io_quit_ = false;
     // ---- 149-prefetch: the scheduled read-ahead (STRATA_IO_PF_SCHED=1)
     struct IoJob { int32_t layer, expert; float conf; uint64_t deadline; uint64_t bytes; };
@@ -1283,15 +1543,20 @@ private:
     void io_worker();
     void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
     static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
-    // Opt-in synthetic profiling only. Counters in the existing decode zero-copy residency query.
-    struct DecodePageBin {
-        std::atomic<uint64_t> samples{0}, cached{0}, missing{0};
-    };
-    std::unique_ptr<DecodePageBin[]> decode_page_bins_;
-    size_t decode_page_bins_n_ = 0;
-    void init_decode_page_bins(uint64_t count);
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
+    // Wave 15 Agent 07: Zero-Stall Cold-Expert Pipeline (L+1/L+2 io_uring/preadv lookahead
+    // into bounded <= 64 MiB ring buffer + LRU-2 hot-miss direct DDR5 promotion + Zero-Swap Guard).
+    std::unique_ptr<cold_prefetch::ColdPrefetchPipeline> cold_pipe_;
+    std::vector<cold_prefetch::BoundedColdRing::SlotHandle> cold_layer_handles_;
+    std::vector<std::pair<int64_t, const uint8_t*>> cold_layer_ptrs_;
+    bool cold_pipe_async_active_ = false;
+    const uint8_t* lookup_cold_ring_ptr(int64_t layer, int64_t expert) const {
+        const int64_t key = layer * n_expert_ + expert;
+        for (const auto& kv : cold_layer_ptrs_)
+            if (kv.first == key) return kv.second;
+        return nullptr;
+    }
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;
     int64_t n_layers_ = 0;
@@ -1302,6 +1567,7 @@ private:
     const uint8_t* complement_host_ = nullptr;
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;
+    uint64_t complement_total_bytes_ = 0;     ///< full complement size before RAM budget truncation
     std::vector<uint64_t> complement_offsets_;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
     bool complement_pinned_ = false;
@@ -1310,6 +1576,17 @@ private:
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
+    // Wave 18 Agent 06: Lock-free per-slot readiness table & background cold_pool streamer.
+    fast_complement::SlotReadinessTable complement_readiness_;
+#if defined(__linux__)
+    std::unique_ptr<fast_complement::AsyncColdPoolStreamer> complement_streamer_;
+#endif
+    uint64_t gpu_covered_bytes_ = 0;          ///< bytes of GPU-resident experts not already in complement_
+    std::vector<uint8_t> gpu_covered_mask_;   ///< per (layer, expert): 1 if held in GPU cache at complement build
+
+    bool complement_mmap_ = false;            ///< STRATA_EXPERT_THP: allocated via 2 MiB-aligned anonymous mmap (>=24 GiB RAM)
+    uint64_t complement_mmap_bytes_ = 0;      ///< length passed to munmap when complement_mmap_ is true
+    bool complement_thp_ = false;             ///< madvise(MADV_HUGEPAGE) succeeded on the complement slab
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
@@ -1337,6 +1614,77 @@ private:
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
+    // Wave 5 + Wave 6 Agent 08: Selective page-cache protection, Two-Stage Zero-Swap guard (with cooldown) & Layer 38-39 handoff
+    DecodeHotPlan hot_plan_;
+    mutable std::mutex handoff_mu_;
+    mutable std::thread handoff_thread_;
+    mutable std::atomic<uint64_t> zs_last_check_ns_{0};
+    mutable std::atomic<uint64_t> zs_last_trim_ns_{0};
+    mutable std::atomic<uint64_t> zs_last_reclaim_bytes_{~uint64_t{0}};
+    mutable std::atomic<uint64_t> zs_read_since_check_{0};
+    mutable std::atomic<uint64_t> zs_last_avail_{0};
+    mutable std::atomic<uint64_t> zs_trim_count_{0};
+    mutable std::atomic<uint64_t> zs_min_avail_mib_{~uint64_t{0}};
+    mutable std::mutex zs_trim_mu_;
+    mutable std::atomic<uint64_t> coop_cold_dropped_bytes_{0};
+    mutable std::atomic<uint64_t> coop_cold_odirect_blobs_{0};
+    mutable std::atomic<uint64_t> coop_hot_protected_skips_{0};
+    mutable std::atomic<uint64_t> coop_handoff_warmed_blobs_{0};
+    mutable std::atomic<uint64_t> coop_handoff_warmed_bytes_{0};
+    uint64_t advise_expert_willneed(int64_t layer, int64_t expert) const;
+    // Wave 7 Agent 02: Two-tier hysteresis Zero-Swap v2 emergency guard state & active/hot tracking
+    mutable std::mutex zs_v2_mu_;
+    mutable zeroswap_v2::ZeroSwapGuardV2 zs_v2_guard_{zeroswap_v2::ZeroSwapV2Config::from_env()};
+    mutable zeroswap_v2::MeminfoSnapshot zs_v2_last_snap_{};
+    mutable std::atomic<uint64_t> zs_v2_last_check_ns_{0};
+    mutable std::atomic<uint64_t> zs_v2_read_bytes_{0};
+    mutable std::atomic<int64_t> zs_v2_active_layer_{-1};
+    mutable std::atomic<bool> zs_v2_in_prefill_{false};
+    std::vector<uint8_t> zs_v2_hot_mask_;
+    std::vector<std::pair<int32_t, int32_t>> zs_v2_cold_order_;
+    bool zs_v2_cold_order_configured_ = false;
+    mutable size_t zs_v2_cold_cursor_ = 0;
+    mutable size_t zs_v2_fallback_cursor_ = 0;
+    std::unique_ptr<std::atomic<uint64_t>[]> zs_v2_recent_epoch_;
+    std::unique_ptr<std::atomic<uint32_t>[]> zs_v2_decode_hits_;
+    size_t zs_v2_recent_n_ = 0;
+    void note_expert_active_v2(int64_t layer, int64_t expert) const;
+    // Wave 8 Agent 03: Zero-Swap Hot-Expert Page-Cache Residency Manager state
+    mutable std::mutex pc_lock_mu_;
+    pc_lock::ResidencyConfig pc_lock_cfg_{pc_lock::ResidencyConfig::from_env()};
+    pc_lock::HotResidencyPlan pc_lock_plan_;
+    mutable pc_lock::ResidencyTelemetry pc_lock_tel_{};
+    mutable std::atomic<uint64_t> pc_lock_last_pswpout_{0};
+    mutable std::atomic<bool> pc_lock_has_pswpout_{false};
+    // W36: last prefill soft trim acknowledged by the strict guard; consumed once.
+    mutable std::atomic<uint64_t> pc_lock_trim_ack_{0};
+    // Wave 17 Agent 03: Prefill-Aware Dynamic DDR5 Complement Water-Level Controller state
+    mutable std::mutex water_mu_;
+    mutable ram_tuner::ComplementWaterLevelController water_ctrl_;
+    std::vector<uint8_t> water_hot_shield_;      ///< 1 = protected hot_shield, 0 = elastic cold_pool
+    std::vector<size_t> water_cold_order_;       ///< strictly coldest-first flat indices of DDR5 cold_pool slots
+    std::unique_ptr<std::atomic<uint8_t>[]> water_slot_state_;  ///< 0=resident, 1=shed(MADV_DONTNEED), 2=repopulating
+    size_t water_slot_state_n_ = 0;
+    uint64_t water_cold_total_bytes_ = 0;
+    std::atomic<uint64_t> water_shed_count_{0};
+    std::atomic<uint64_t> water_shed_bytes_{0};
+    std::atomic<uint64_t> water_decode_ticks_{0};
+    // W25-03: Guard against concurrent complement mutation during Pick/CopyBack + refusal telemetry.
+    std::atomic<bool> exchange_round_active_{false};
+    mutable std::atomic<uint64_t> exchange_refusals_{0};
+    void init_complement_water_level_pool(const std::vector<std::pair<int32_t, int32_t>>* rank,
+                                          const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
+                                          const std::vector<int32_t>& pair_slot,
+                                          int64_t lend_from_slot);
+    uint64_t shed_cold_complement_bytes(uint64_t target_bytes);
+    bool repop_shed_expert(size_t index);
+    bool try_lazy_repop_on_demand(int64_t layer, int64_t expert);
+    mutable std::mutex pc_lock_thread_mu_;
+    mutable std::thread pc_lock_thread_;
+    mutable std::atomic<bool> pc_lock_cancel_{false};
+    mutable std::atomic<bool> pc_lock_active_{false};
+    uint64_t pc_lock_advise_willneed(int64_t layer, int64_t expert) const;
+    pc_lock::MincoreResidency pc_lock_expert_residency(int64_t layer, int64_t expert) const;
 };
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================

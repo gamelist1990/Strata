@@ -103,23 +103,75 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
     return cudaSuccess;
 }
 
+/// Coalesces adjacent contiguous (dst, src) runs before issuing batched H2D DMA.
+/// When consecutive entries satisfy dst[i] == dst[i-1] + bytes[i-1] and src[i] == src[i-1] + bytes[i-1]
+/// (e.g., sorted pinned-arena slices or experts packed into a contiguous pinned staging buffer),
+/// they are merged into a single larger H2D transfer to saturate PCIe Gen3 x4 / USB4 burst bandwidth.
+/// 100% lossless: every byte lands at the exact same destination address on `stream`.
+inline cudaError_t copy_blobs_coalesced(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                                        cudaStream_t stream, int batch_mode, size_t* merged_count = nullptr) {
+    if (merged_count) *merged_count = 0;
+    if (n == 0) return cudaSuccess;
+    constexpr size_t cap = 128;
+    size_t offset = 0;
+    size_t total_merged = 0;
+    while (offset < n) {
+        const size_t chunk = (n - offset) <= cap ? (n - offset) : cap;
+        void* run_dst[cap] = {};
+        const void* run_src[cap] = {};
+        size_t run_bytes[cap] = {};
+        size_t m = 0;
+        for (size_t i = 0; i < chunk; ++i) {
+            const size_t idx = offset + i;
+            if (bytes[idx] == 0) continue;
+            if (m > 0 &&
+                static_cast<const uint8_t*>(dst[idx]) ==
+                    static_cast<const uint8_t*>(run_dst[m - 1]) + run_bytes[m - 1] &&
+                static_cast<const uint8_t*>(src[idx]) ==
+                    static_cast<const uint8_t*>(run_src[m - 1]) + run_bytes[m - 1]) {
+                run_bytes[m - 1] += bytes[idx];
+                ++total_merged;
+            } else {
+                run_dst[m] = dst[idx];
+                run_src[m] = src[idx];
+                run_bytes[m] = bytes[idx];
+                ++m;
+            }
+        }
+        if (m == 1) {
+            const cudaError_t e = cudaMemcpyAsync(run_dst[0], run_src[0], run_bytes[0], cudaMemcpyHostToDevice, stream);
+            if (e != cudaSuccess) return e;
+        } else if (m > 1) {
+            const cudaError_t e = copy_blobs(run_dst, run_src, run_bytes, m, stream, batch_mode);
+            if (e != cudaSuccess) return e;
+        }
+        offset += chunk;
+    }
+    if (merged_count) *merged_count = total_merged;
+    return cudaSuccess;
+}
+
 /// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`.
 inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
                                      cudaStream_t stream, int batch_mode) {
-    if (n <= 0) return cudaSuccess;
+    if (n <= 0 || bytes == 0) return cudaSuccess;
     constexpr size_t cap = 128;
-    if (batch_mode == 0 || (size_t) n > cap) {   // the old loop, with no staging of its own
-        for (int i = 0; i < n; ++i) {
-            const cudaError_t e = cudaMemcpyAsync(dst + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
-            if (e != cudaSuccess) return e;
+    int done = 0;
+    while (done < n) {
+        const int chunk = (n - done) <= (int) cap ? (n - done) : (int) cap;
+        void* d[cap] = {};   // plain arrays: nvcc on Linux (13.0, g++) rejects std::array<T, cap> here
+        const void* s[cap] = {};
+        size_t b[cap] = {};
+        for (int i = 0; i < chunk; ++i) {
+            d[i] = dst + (size_t) (done + i) * bytes;
+            s[i] = src[done + i];
+            b[i] = bytes;
         }
-        return cudaSuccess;
+        const cudaError_t e = copy_blobs_coalesced(d, s, b, (size_t) chunk, stream, batch_mode);
+        if (e != cudaSuccess) return e;
+        done += chunk;
     }
-    void* d[cap] = {};   // plain arrays: nvcc on Linux (13.0, g++) rejects std::array<T, cap> here ("template argument 2 is invalid")
-    const void* s[cap] = {};
-    size_t b[cap] = {};
-    for (int i = 0; i < n; ++i) { d[i] = dst + (size_t) i * bytes; s[i] = src[i]; b[i] = bytes; }
-    return copy_blobs(d, s, b, (size_t) n, stream, batch_mode);
+    return cudaSuccess;
 }
 
 }  // namespace strata::core

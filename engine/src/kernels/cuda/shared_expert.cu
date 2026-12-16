@@ -19,6 +19,8 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/core/sm75_series.hpp"
+#include <type_traits>
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -31,6 +33,15 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/pdl.hpp"
+#include "strata/core/sm120_series.hpp"
+#include "strata/core/sm75_series.hpp"
+#include "strata/core/sm75_telemetry.hpp"
+#include "strata/core/sm75_gemv_smem_policy.hpp"
+#include "strata/core/nv8211.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
+#include <atomic>
+#include <type_traits>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,6 +53,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include "strata/core/sm75_shared_expert_policy.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 
 namespace strata::kernels {
 namespace {
@@ -216,6 +229,558 @@ bool fused_swiglu_q81_enabled() {
 }
 }  // namespace
 
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+namespace sh_w64_tc {
+
+constexpr int kBN = 8;
+[[maybe_unused]] constexpr int kQ8B = 34;          // sizeof(block_q8_0) = 2B half scale + 32B int8 qs
+[[maybe_unused]] constexpr int kRowChunkB = 272;   // 8 Q8_0 blocks (256 K-elems) = 272 B = 17 x 16 B (16B aligned, 4-bank stagger!)
+[[maybe_unused]] constexpr int kXRowStride = 272;  // 256 B + 16 B pad -> 4-bank stagger across tokens g=0..7 (0-way bank conflicts!)
+
+struct alignas(4) ShQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(ShQ81Block) == 36, "ShQ81Block must match ggml block_q8_1");
+
+__device__ __forceinline__ float sh_q8_half(uint32_t bits) {
+    return __half2float(__ushort_as_half((uint16_t) bits));
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+__device__ __forceinline__ void sh_mma_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%6}, {%0, %1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%5}, {%7}, {%0, %1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%8}, {%6}, {%2, %3};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%9}, {%7}, {%2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a2), "r"(b0), "r"(b1), "r"(a1), "r"(a3));
+#endif
+}
+
+// Per-warp Swap-AB INT8 TC accumulate for 1 K-chunk (256 elems = 8 Q8_0 blocks) across 16 rows x (NTILES*8) tokens.
+// Both w0/w1 (stride 272 B) and s_xq (stride 272 B) stagger by 4 banks across g=0..7 -> 0-way SMEM bank conflicts.
+// Decodes each Q8_0 weight block ONCE and reuses it across all NTILES (cuts weight SMEM decode & DRAM traffic 2x at T=9..16).
+template <int NTILES>
+__device__ __forceinline__ void sh_mma_q8_256(
+    const uint8_t* w0, const uint8_t* w1,
+    const int8_t* s_xq, const float* s_dx,
+    int g, int tig, float (&acc)[NTILES][4]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        // b_even = 2*j: (b_even * 34) % 4 == 0
+        {
+            const int b = 2 * j;
+            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(w0 + b * kQ8B);
+            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(w1 + b * kQ8B);
+            const float dw0 = sh_q8_half(p0[0] & 0xffffu);
+            const float dw1 = sh_q8_half(p1[0] & 0xffffu);
+            const uint32_t a0 = __funnelshift_r(p0[tig], p0[tig + 1], 16);
+            const uint32_t a2 = __funnelshift_r(p0[4 + tig], p0[5 + tig], 16);
+            const uint32_t a1 = __funnelshift_r(p1[tig], p1[tig + 1], 16);
+            const uint32_t a3 = __funnelshift_r(p1[4 + tig], p1[5 + tig], 16);
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int8_t* const x_tok = s_xq + (nt * 8 + g) * kXRowStride + tig * 4;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32 + 16);
+                int32_t d[4] = {0, 0, 0, 0};
+                sh_mma_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+                const float dx0 = s_dx[t0 * 8 + b];
+                const float dx1 = s_dx[t1 * 8 + b];
+                acc[nt][0] = fmaf(dw0 * dx0, (float) d[0], acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * dx1, (float) d[1], acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * dx0, (float) d[2], acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * dx1, (float) d[3], acc[nt][3]);
+            }
+        }
+        // b_odd = 2*j + 1: (b_odd * 34 - 2) % 4 == 0 -> qs are 32-bit aligned (zero funnelshift!)
+        {
+            const int b = 2 * j + 1;
+            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(w0 + b * kQ8B - 2);
+            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(w1 + b * kQ8B - 2);
+            const float dw0 = sh_q8_half(p0[0] >> 16);
+            const float dw1 = sh_q8_half(p1[0] >> 16);
+            const uint32_t a0 = p0[1 + tig];
+            const uint32_t a2 = p0[5 + tig];
+            const uint32_t a1 = p1[1 + tig];
+            const uint32_t a3 = p1[5 + tig];
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int8_t* const x_tok = s_xq + (nt * 8 + g) * kXRowStride + tig * 4;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32 + 16);
+                int32_t d[4] = {0, 0, 0, 0};
+                sh_mma_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+                const float dx0 = s_dx[t0 * 8 + b];
+                const float dx1 = s_dx[t1 * 8 + b];
+                acc[nt][0] = fmaf(dw0 * dx0, (float) d[0], acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * dx1, (float) d[1], acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * dx0, (float) d[2], acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * dx1, (float) d[3], acc[nt][3]);
+            }
+        }
+    }
+}
+#endif
+
+// Stage 1: Fused Q8_0 Gate+Up + SwiGLU + Q8_1 quantize (+ optional fused BF16 scalar gate dot in blockIdx.x == n_ff/32).
+// NTILES=1 (BN=8, 19.8 KiB SMEM) for T<=8; NTILES=2 (BN=16, 22.3 KiB SMEM) halves DRAM weight traffic at T=9..16 (UBTree)!
+template <int NTILES = 1>
+__global__ void __launch_bounds__(128, (NTILES == 1) ? 4 : 2) sh_gu_swiglu_q8_tc_w64_kernel(
+    const uint8_t* w_gate_,
+    const uint8_t* w_up_,
+    const ShQ81Block* x_,
+    ShQ81Block* hq_,
+    const float* x_f32_,
+    const uint16_t* gate_inp_bf16_,
+    float* g_out_,
+    int n_embd,
+    int n_ff,
+    int n_tok) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    constexpr int BN = NTILES * 8;
+    pdl_wait();
+    const uint8_t* STRATA_PDL_RESTRICT w_gate = w_gate_;
+    const uint8_t* STRATA_PDL_RESTRICT w_up = w_up_;
+    const ShQ81Block* STRATA_PDL_RESTRICT X = x_;
+    ShQ81Block* STRATA_PDL_RESTRICT hq = hq_;
+    const float* STRATA_PDL_RESTRICT x_f32 = x_f32_;
+    const uint16_t* STRATA_PDL_RESTRICT gate_inp_bf16 = gate_inp_bf16_;
+    float* STRATA_PDL_RESTRICT g_out = g_out_;
+
+    __shared__ union {
+        alignas(16) uint8_t sw[64 * kRowChunkB];      // 17,408 B
+        struct {
+            // Wave 22 (w22_06): pad 32 -> 36 floats (+16 B/row) for 8*tig bank stagger (4-way -> 1-way, +0 B union SMEM)
+            float gate[BN][strata::sm75::kShEpiGateStride]; // 1,152 B (BN=8) / 2,304 B (BN=16) / 4,608 B (BN=32) <= 17,408 B
+            float up[BN][strata::sm75::kShEpiGateStride];
+        } epi;
+    } u;
+    __shared__ alignas(16) int8_t s_xq[BN * kXRowStride]; // 2,176 B (BN=8) / 4,352 B (BN=16)
+    __shared__ alignas(16) float s_dx[BN * 8];            //   256 B (BN=8) /   512 B (BN=16)
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0..1 gate [0..31], 2..3 up [0..31]
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int m_tile = (int) blockIdx.x;              // 0..n_ff/32-1 (GU), or n_ff/32 (optional scalar gate)
+    const int m_tiles = n_ff >> 5;
+    const int t_base = (int) blockIdx.y * BN;
+    const int r_cnt = min(BN, n_tok - t_base);
+    if (r_cnt <= 0) {
+        pdl_trigger();
+        return;
+    }
+
+    // CTA-uniform branch: optional fused BF16 scalar gate (x @ gate_inp_bf16) for <=BN tokens in this T-tile.
+    if (m_tile == m_tiles) {
+        const int n_vec4 = n_embd >> 2;
+        const uint2* const w4 = reinterpret_cast<const uint2*>(gate_inp_bf16);
+        for (int t_off = 0; t_off < r_cnt; t_off += 8) {
+            const int tk0 = t_off + warp;
+            const int tk1 = t_off + warp + 4;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            const float4* const x0 =
+                (tk0 < r_cnt) ? reinterpret_cast<const float4*>(x_f32 + (size_t) (t_base + tk0) * (size_t) n_embd) : nullptr;
+            const float4* const x1 =
+                (tk1 < r_cnt) ? reinterpret_cast<const float4*>(x_f32 + (size_t) (t_base + tk1) * (size_t) n_embd) : nullptr;
+            for (int k4 = lane; k4 < n_vec4; k4 += 32) {
+                const uint2 wb = w4[k4];
+                const float w0 = f32_from_bf16((uint16_t) (wb.x & 0xffffu));
+                const float w1 = f32_from_bf16((uint16_t) (wb.x >> 16));
+                const float w2 = f32_from_bf16((uint16_t) (wb.y & 0xffffu));
+                const float w3 = f32_from_bf16((uint16_t) (wb.y >> 16));
+                if (x0 != nullptr) {
+                    const float4 vx = x0[k4];
+                    sum0 = fmaf(vx.x, w0, sum0);
+                    sum0 = fmaf(vx.y, w1, sum0);
+                    sum0 = fmaf(vx.z, w2, sum0);
+                    sum0 = fmaf(vx.w, w3, sum0);
+                }
+                if (x1 != nullptr) {
+                    const float4 vx = x1[k4];
+                    sum1 = fmaf(vx.x, w0, sum1);
+                    sum1 = fmaf(vx.y, w1, sum1);
+                    sum1 = fmaf(vx.z, w2, sum1);
+                    sum1 = fmaf(vx.w, w3, sum1);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                sum0 += __shfl_xor_sync(0xffffffffu, sum0, o);
+                sum1 += __shfl_xor_sync(0xffffffffu, sum1, o);
+            }
+            if (lane == 0) {
+                if (tk0 < r_cnt) g_out[t_base + tk0] = sum0;
+                if (tk1 < r_cnt) g_out[t_base + tk1] = sum1;
+            }
+        }
+        pdl_trigger();
+        return;
+    }
+
+    const int n_chunks = n_embd >> 8;                 // n_embd / 256
+    const int nb_x = n_embd >> 5;                     // n_embd / 32
+    const size_t row_bytes = (size_t) nb_x * (size_t) kQ8B;
+    const int m0 = m_tile * 32;
+    const uint8_t* const wg_base = w_gate + (size_t) m0 * row_bytes;
+    const uint8_t* const wu_base = w_up + (size_t) m0 * row_bytes;
+
+    float acc[NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    for (int kc = 0; kc < n_chunks; ++kc) {
+        // Load <=BN tokens x 8 Q8_1 blocks (64 blocks for BN=8, 128 blocks = 1/thread for BN=16!)
+        for (int idx = tid; idx < BN * 8; idx += 128) {
+            const int tk = idx >> 3;
+            const int b8 = idx & 7;
+            uint32_t* dq = reinterpret_cast<uint32_t*>(s_xq + tk * kXRowStride + b8 * 32);
+            if (tk < r_cnt) {
+                const ShQ81Block* xb = X + (size_t) (t_base + tk) * (size_t) nb_x + kc * 8 + b8;
+                s_dx[idx] = __low2float(xb->ds);
+                const uint32_t* sq = reinterpret_cast<const uint32_t*>(xb->qs);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) dq[q] = sq[q];
+            } else {
+                s_dx[idx] = 0.0f;
+                uint4* dq4 = reinterpret_cast<uint4*>(dq);
+                dq4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dq4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        // Coalesced 16-byte load of 32 gate rows (warps 0..1) + 32 up rows (warps 2..3), 17 uint4/row
+        if (lane < 17) {
+            const uint8_t* const base = (warp < 2) ? wg_base : wu_base;
+            const int r0 = (warp & 1) * 16;
+            const size_t k_off = (size_t) kc * (size_t) kRowChunkB + (size_t) lane * 16u;
+#pragma unroll 4
+            for (int i = 0; i < 16; ++i) {
+                const int sr = warp * 16 + i;
+                *reinterpret_cast<uint4*>(u.sw + (size_t) sr * kRowChunkB + (size_t) lane * 16u) =
+                    *reinterpret_cast<const uint4*>(base + (size_t) (r0 + i) * row_bytes + k_off);
+            }
+        }
+        __syncthreads();
+
+        const int wr0 = warp * 16 + g;
+        const int wr1 = wr0 + 8;
+        sh_mma_q8_256<NTILES>(u.sw + (size_t) wr0 * kRowChunkB, u.sw + (size_t) wr1 * kRowChunkB,
+                              s_xq, s_dx, g, tig, acc);
+        __syncthreads();
+    }
+
+    pdl_trigger();
+
+    // Union-SMEM epilogue -> exact native_swiglu_quantize_q8_1 formula + #606 finite guard
+    const bool is_up = (warp >= 2);
+    const int lr0 = (warp & 1) * 16 + g;
+    const int lr1 = lr0 + 8;
+    float (*dst_mat)[strata::sm75::kShEpiGateStride] = is_up ? u.epi.up : u.epi.gate;
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+        if (t0 < r_cnt) { dst_mat[t0][lr0] = acc[nt][0]; dst_mat[t0][lr1] = acc[nt][2]; }
+        if (t1 < r_cnt) { dst_mat[t1][lr0] = acc[nt][1]; dst_mat[t1][lr1] = acc[nt][3]; }
+    }
+    __syncthreads();
+
+    for (int t = warp; t < r_cnt; t += 4) {
+        const float gi = u.epi.gate[t][lane];
+        const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), u.epi.up[t][lane]);
+        float amax = fabsf(xi), sum = xi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = q8_1_finite(__fdividef(amax, 127.0f));
+        const int8_t q = q8_1_quant(xi, d, amax);
+        ShQ81Block* out_b = hq + (size_t) (t_base + t) * (size_t) m_tiles + m_tile;
+        out_b->qs[lane] = q;
+        if (lane == 0) out_b->ds = q8_1_ds(d, sum);
+    }
+#else
+    (void) w_gate_; (void) w_up_; (void) x_; (void) hq_;
+    (void) x_f32_; (void) gate_inp_bf16_; (void) g_out_;
+    (void) n_embd; (void) n_ff; (void) n_tok;
+    __trap();
+#endif
+}
+
+// Stage 2: Lock-free Q8_0 Swap-AB INT8 TC Down projection (64 output rows x <=BN tokens, 128 threads),
+// with optional inline sigmoid(g_in[t]) epilogue scaling (eliminates launch_sigmoid_scale_rows + out DRAM RMW!).
+template <int NTILES = 1>
+__global__ void __launch_bounds__(128, (NTILES == 1) ? 4 : 2) sh_down_q8_tc_w64_kernel(
+    const uint8_t* w_down_,
+    const ShQ81Block* hq_,
+    const float* g_in_,
+    float* out_,
+    int n_ff,
+    int n_embd,
+    int n_tok) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    constexpr int BN = NTILES * 8;
+    pdl_wait();
+    const uint8_t* STRATA_PDL_RESTRICT w_down = w_down_;
+    const ShQ81Block* STRATA_PDL_RESTRICT hq = hq_;
+    const float* STRATA_PDL_RESTRICT g_in = g_in_;
+    float* STRATA_PDL_RESTRICT out = out_;
+
+    __shared__ union {
+        alignas(16) uint8_t sw[64 * kRowChunkB];           // 17,408 B
+        // Wave 22 (w22_06): pad 64 -> 68 floats (272 B = 16B aligned for float4 LDS.128, 4-way -> 1-way, +0 B union SMEM)
+        alignas(16) float sout[BN][strata::sm75::kShEpiDownStride]; // 2,176 B (BN=8) / 4,352 B (BN=16) / 8,704 B (BN=32) <= 17,408 B
+    } u;
+    __shared__ alignas(16) int8_t s_xq[BN * kXRowStride];  //  2,176 B (BN=8) / 4,352 B (BN=16)
+    __shared__ alignas(16) float s_dx[BN * 8];             //    256 B (BN=8) /   512 B (BN=16)
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0..3 -> 64 output rows
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int m_tile = (int) blockIdx.x;                   // 0 .. n_embd/64 - 1
+    const int t_base = (int) blockIdx.y * BN;
+    const int r_cnt = min(BN, n_tok - t_base);
+    if (r_cnt <= 0) {
+        pdl_trigger();
+        return;
+    }
+
+    const int n_chunks = n_ff >> 8;                        // n_ff / 256
+    const int nb_h = n_ff >> 5;                            // n_ff / 32
+    const size_t row_bytes = (size_t) nb_h * (size_t) kQ8B;
+    const int m0 = m_tile * 64;
+    const uint8_t* const wd_base = w_down + (size_t) m0 * row_bytes;
+
+    float acc[NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    for (int kc = 0; kc < n_chunks; ++kc) {
+        for (int idx = tid; idx < BN * 8; idx += 128) {
+            const int tk = idx >> 3;
+            const int b8 = idx & 7;
+            uint32_t* dq = reinterpret_cast<uint32_t*>(s_xq + tk * kXRowStride + b8 * 32);
+            if (tk < r_cnt) {
+                const ShQ81Block* hb = hq + (size_t) (t_base + tk) * (size_t) nb_h + kc * 8 + b8;
+                s_dx[idx] = __low2float(hb->ds);
+                const uint32_t* sq = reinterpret_cast<const uint32_t*>(hb->qs);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) dq[q] = sq[q];
+            } else {
+                s_dx[idx] = 0.0f;
+                uint4* dq4 = reinterpret_cast<uint4*>(dq);
+                dq4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dq4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (lane < 17) {
+            const int r0 = warp * 16;
+            const size_t k_off = (size_t) kc * (size_t) kRowChunkB + (size_t) lane * 16u;
+#pragma unroll 4
+            for (int i = 0; i < 16; ++i) {
+                const int sr = r0 + i;
+                *reinterpret_cast<uint4*>(u.sw + (size_t) sr * kRowChunkB + (size_t) lane * 16u) =
+                    *reinterpret_cast<const uint4*>(wd_base + (size_t) sr * row_bytes + k_off);
+            }
+        }
+        __syncthreads();
+
+        const int wr0 = warp * 16 + g;
+        const int wr1 = wr0 + 8;
+        sh_mma_q8_256<NTILES>(u.sw + (size_t) wr0 * kRowChunkB, u.sw + (size_t) wr1 * kRowChunkB,
+                              s_xq, s_dx, g, tig, acc);
+        __syncthreads();
+    }
+
+    pdl_trigger();
+
+    const int lr0 = warp * 16 + g;
+    const int lr1 = lr0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+        if (t0 < r_cnt) { u.sout[t0][lr0] = acc[nt][0]; u.sout[t0][lr1] = acc[nt][2]; }
+        if (t1 < r_cnt) { u.sout[t1][lr0] = acc[nt][1]; u.sout[t1][lr1] = acc[nt][3]; }
+    }
+    __syncthreads();
+
+    // Coalesced float4 stores (+ inline sigmoid(g_in[t]) scaling when scalar gate was fused in Stage 1).
+    const int total_f4 = r_cnt * 16;
+    for (int idx = tid; idx < total_f4; idx += 128) {
+        const int r = idx >> 4;
+        const int c = (idx & 15) << 2;
+        float4 v = *reinterpret_cast<const float4*>(&u.sout[r][c]);
+        if (g_in != nullptr) {
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-g_in[t_base + r]));
+            v.x *= gt;
+            v.y *= gt;
+            v.z *= gt;
+            v.w *= gt;
+        }
+        *reinterpret_cast<float4*>(out + (size_t) (t_base + r) * (size_t) n_embd + m0 + c) = v;
+    }
+#else
+    (void) w_down_; (void) hq_; (void) g_in_; (void) out_; (void) n_ff; (void) n_embd; (void) n_tok;
+    __trap();
+#endif
+}
+
+static int mode() {
+    const char* e = std::getenv("STRATA_SH_W64_TC");
+    int want = -1;
+    if (e != nullptr && e[0] != '\0') {
+        want = std::atoi(e);
+        if (want <= 0) return 0;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    static std::atomic<int> cap[64]{};   // 0=unknown, -1=unsupported, 1=sm75+ opt-in, 2=desktop sm_120 default ON, 3=sm_75 default ON (T>=4)
+    int c = cap[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        int maj = 0, mnr = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        (strata::cc_major_of(maj) > 7 || (strata::cc_major_of(maj) == 7 && mnr >= 5)) &&
+                        cudaFuncGetAttributes(&fa, sh_gu_swiglu_q8_tc_w64_kernel<1>) == cudaSuccess &&
+                        fa.binaryVersion >= 75 && fa.ptxVersion >= 75;
+        if (!ok) {
+            (void) cudaGetLastError();
+            c = -1;
+        } else if (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) {
+            c = 2;   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); sm_121 Spark opt-in only
+        } else if (strata::sm75_default(maj, mnr)) {
+            c = 3;   // Wave 12 (w12_07): sm_75 default ON (T>=4, NTILES=1..4 single-pass up to T=32, 0-ULP)
+        } else {
+            c = 1;
+        }
+        cap[dev].store(c, std::memory_order_release);
+    }
+    return strata::sm75::sh_w64_tc_resolve_mode(want, c);
+}
+
+static bool enabled() { return mode() > 0; }
+
+template <typename KernelFn>
+static inline void sm75_sh_max_shared_once(KernelFn fn) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return; }
+    static strata::sm75::Sm75MaxSharedRegistry reg;
+    const void* const fn_key = reinterpret_cast<const void*>(fn);
+    if (!reg.should_configure(fn_key, dev)) return;
+    int maj = 0, mnr = 0;
+    const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+    if (!ok) { (void) cudaGetLastError(); return; }
+    if (strata::sm75_default(maj, mnr)) {
+        cudaStreamCaptureMode prev = cudaStreamCaptureModeGlobal;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev) == cudaSuccess);
+        if (swapped) {
+            cudaStreamCaptureMode relaxed = cudaStreamCaptureModeRelaxed;
+            (void) cudaThreadExchangeStreamCaptureMode(&relaxed);
+        }
+        (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev);
+    }
+    reg.mark_configured(fn_key, dev);
+}
+
+static bool launch(int n_tok, const float* x_f32, const NativeSharedWeights& nw, const void* x_q8_1,
+                   const uint16_t* gate_inp_bf16, float* gate_scratch, float* g_out, float* out,
+                   int64_t n_embd, int64_t n_ff, bool want_fuse_gate, bool& fused_gate_done, cudaStream_t cs) {
+    fused_gate_done = false;
+    const int m = mode();
+    if (m <= 0) return false;
+    const int min_tok = strata::sm75::sm75_shared_w64_tc_min_tok(m);   // mode 1: T>=24; mode 2: T>=9; mode 3 (sm_75): T>=2 (w16_03)
+    if (n_tok < min_tok || nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8) return false;
+    if ((n_embd % 256) != 0 || (n_ff % 256) != 0 || n_embd <= 0 || n_ff <= 0) return false;
+    if ((reinterpret_cast<uintptr_t>(nw.gate_data) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(nw.up_data) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(nw.down_data) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(out) & 15u) != 0) return false;
+    // Prevent in-place multi-CTA read/write byte-range aliasing when caller passed x_q8_1_ready == nullptr
+    // (x_q8_1 == nw.q8_1) or mtp.cpp passes x_q8_1_ready == nw.q8_1: redirect hq into unused `gate` buffer
+    // (4*n_ff >= 1.125*n_ff B/tok) and verify zero byte-range overlap + 4B alignment on both x_q8_1 and hq_dst.
+    const auto ranges_overlap = [](const void* a, size_t na, const void* b, size_t nb) -> bool {
+        const uintptr_t ua = reinterpret_cast<uintptr_t>(a);
+        const uintptr_t ub = reinterpret_cast<uintptr_t>(b);
+        return (ua < ub + nb) && (ub < ua + na);
+    };
+    const size_t x_bytes = (size_t) n_tok * (size_t) (n_embd >> 5) * sizeof(ShQ81Block);
+    const size_t h_bytes = (size_t) n_tok * (size_t) (n_ff >> 5) * sizeof(ShQ81Block);
+    const size_t o_bytes = (size_t) n_tok * (size_t) n_embd * sizeof(float);
+    if (x_q8_1 == nullptr || (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0) return false;
+    void* hq_dst = (nw.q8_1 != nullptr && !ranges_overlap(x_q8_1, x_bytes, nw.q8_1, h_bytes))
+                       ? nw.q8_1
+                       : static_cast<void*>(gate_scratch);
+    if (hq_dst == nullptr || (reinterpret_cast<uintptr_t>(hq_dst) & 3u) != 0 ||
+        ranges_overlap(x_q8_1, x_bytes, hq_dst, h_bytes) ||
+        ranges_overlap(out, o_bytes, hq_dst, h_bytes)) return false;
+
+    const bool do_gate = want_fuse_gate && x_f32 != nullptr && gate_inp_bf16 != nullptr && g_out != nullptr &&
+                         ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(gate_inp_bf16) & 7u) == 0);
+    // Wave 12 (w12_07): NTILES=3 (BN=24, 24.1 KiB SMEM) and NTILES=4 (BN=32, 26.5 KiB SMEM) run B=6..8
+    // (T=17..32) in a single weight pass (nt_tiles=1 instead of 2), halving shared-expert weight DRAM reads!
+    auto dispatch_nt = [&](auto nt_tag) {
+        constexpr int NT = decltype(nt_tag)::value;
+        constexpr int BN = NT * kBN;
+        const unsigned nt_tiles = (unsigned) ((n_tok + BN - 1) / BN);
+        const dim3 g_gu((unsigned) (n_ff >> 5) + (do_gate ? 1u : 0u), nt_tiles);
+        const dim3 g_dn((unsigned) (n_embd >> 6), nt_tiles);
+        sm75_sh_max_shared_once(sh_gu_swiglu_q8_tc_w64_kernel<NT>);
+        launch_pdl(sh_gu_swiglu_q8_tc_w64_kernel<NT>, g_gu, dim3(128), 0, cs,
+                   static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
+                   static_cast<const ShQ81Block*>(x_q8_1), static_cast<ShQ81Block*>(hq_dst),
+                   do_gate ? x_f32 : nullptr, do_gate ? gate_inp_bf16 : nullptr, do_gate ? g_out : nullptr,
+                   (int) n_embd, (int) n_ff, n_tok);
+        sm75_sh_max_shared_once(sh_down_q8_tc_w64_kernel<NT>);
+        launch_pdl(sh_down_q8_tc_w64_kernel<NT>, g_dn, dim3(128), 0, cs,
+                   static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(hq_dst),
+                   do_gate ? g_out : nullptr, out, (int) n_ff, (int) n_embd, n_tok);
+    };
+    if (n_tok <= 8)       dispatch_nt(std::integral_constant<int, 1>{});
+    else if (n_tok <= 16) dispatch_nt(std::integral_constant<int, 2>{});
+    else if (n_tok <= 24) dispatch_nt(std::integral_constant<int, 3>{});
+    else                  dispatch_nt(std::integral_constant<int, 4>{});
+    fused_gate_done = do_gate;
+    return true;
+}
+
+}  // namespace sh_w64_tc
+#endif
+
+bool shared_expert_w64_tc_enabled() {
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    return sh_w64_tc::enabled();
+#else
+    return false;
+#endif
+}
+
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
 #ifdef STRATA_WITH_LOOP
@@ -224,7 +789,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #else
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
 #endif
-    const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+    const bool gate_deferred = (lfuse & strata::sm75::kShLfuseGateDeferred) != 0;
+    const bool pair = (lfuse & strata::sm75::kShLfusePair) != 0;
+    const bool g_precomputed = !gate_deferred && ((lfuse & strata::sm75::kShLfuseGatePrecomputed) != 0);
 #ifdef STRATA_WITH_LOOP
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
 #endif
@@ -237,9 +804,30 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
+    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    bool down_applied_sigmoid = false;
+    bool g_computed_before_down = false;
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    bool w64_tc_gate_done = false;
+    const bool want_w64_gate = !gate_deferred && !g_precomputed && native_bf16 && batch && n_tok > 1;
+#ifdef STRATA_WITH_LOOP
+    const bool w64_tc_ran = !has_sh_lora &&
+                            sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+                                              want_w64_gate, w64_tc_gate_done, cs);
+#else
+    const bool w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+                                              want_w64_gate, w64_tc_gate_done, cs);
+#endif
+    if (w64_tc_ran && w64_tc_gate_done) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+        return;
+    }
+    if (!w64_tc_ran) {
+#endif
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
-    // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
-    // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
+    // Wave 22 (w22_25): Under STRATA_SH_W64_TC=0, fuse Q8_0 gate+up (n_ff=512 -> 32+32=64 CTAs) into 1 launch
+    // via 0-ULP dense_i8_tc_mmvq_dual_bm16 across T=2..64 (100% SM fill on 48-SM sm_75, MaxShared 64 KiB).
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
@@ -247,6 +835,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else if (nw.gate_type == nw.up_type &&
+               dense_i8_tc_mmvq_dual_bm16(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up,
+                                          (int) n_embd, (int) n_ff, (int) n_ff, n_tok, stream)) {
+        if (auto* tel = strata::sm75::active_capture()) tel->dense_i8_tc += 2;
     } else if (!(pair && nw.gate_type == nw.up_type &&
                  native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
                                   n_tok, stream))) {
@@ -260,6 +852,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     const bool has_down_lora =
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+#else
+    constexpr bool has_down_lora = false;
 #endif
     const int n = (int) (n_ff * n_tok);
 #ifdef STRATA_WITH_LOOP
@@ -276,20 +870,41 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
     } else {
-        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        const bool can_fuse_down_sig = !gate_deferred && !has_down_lora && g != nullptr &&
+                                       strata::sm75::sh_down_gated_variant(nw.down_type, (int) n_ff, (int) n_embd,
+                                                                           n_tok, true) !=
+                                           strata::sm75::ShDownGatedVariant::kNone;
+        if (can_fuse_down_sig && !g_precomputed && native_bf16 && batch && n_tok > 1 &&
+            x != nullptr && gate_inp_bf16 != nullptr) {
+            bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+            g_computed_before_down = true;
+        }
+        const float* const g_for_down =
+            (can_fuse_down_sig && (g_precomputed || g_computed_before_down)) ? g : nullptr;
+        if (dense_i8_tc_mmvq_gated(nw.down_type, nw.down_data, nw.q8_1, g_for_down, out,
+                                   (int) n_ff, (int) n_embd, n_tok, stream)) {
+            if (auto* tel = strata::sm75::active_capture()) ++tel->dense_i8_tc;
+            down_applied_sigmoid = (g_for_down != nullptr);
+        } else {
+            native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        }
     }
 #ifdef STRATA_WITH_LOOP
     if (has_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     }
 #endif
-    if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    }
+#endif
+    if (gate_deferred || down_applied_sigmoid) {   // gate applied either by combine or inline in down epilogue
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+    if (g_precomputed || g_computed_before_down) {
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+    } else if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
     } else if (native_bf16 && n_tok == 1) {

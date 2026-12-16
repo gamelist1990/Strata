@@ -192,4 +192,154 @@ inline RamKeepPlan ram_keep_plan(uint64_t arena_need, uint64_t available, uint64
     return p;
 }
 
+/// Planned host RAM allocated AFTER pin_cache_complement() finishes:
+/// adaptive pinned exchange buffers, prefill stager pinned ring + PLE staging,
+/// conversation cache, per-batch-slot host state (checkpoints + suffix drafter),
+/// and a safety margin so kswapd is not triggered under 32K x 2 concurrency.
+inline uint64_t planned_post_complement_bytes(int batch, uint64_t blob_bytes, int64_t adapt_swaps, bool adapt_async,
+                                              int64_t prefill_ring, uint64_t conv_cache_bytes,
+                                              uint64_t safety_margin_bytes = 1024ull << 20) {
+    auto add_sat = [](uint64_t a, uint64_t b) -> uint64_t {
+        return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+    };
+    uint64_t total = safety_margin_bytes;
+    if (adapt_swaps > 0 && blob_bytes > 0) {
+        const uint64_t swaps = (uint64_t) (adapt_swaps > 192 ? 192 : adapt_swaps);
+        const uint64_t mult = adapt_async ? 2ull : 1ull;
+        total = add_sat(total, mult * swaps * blob_bytes);
+    }
+    if (prefill_ring > 0 && blob_bytes > 0) {
+        total = add_sat(total, (uint64_t) prefill_ring * blob_bytes + (64ull << 20));
+    }
+    if (blob_bytes > 0) {
+        // Bounded decode/io-prefetch stage buffer pool (192 blobs when complement is resident)
+        total = add_sat(total, 192ull * blob_bytes);
+    }
+    total = add_sat(total, conv_cache_bytes);
+    if (batch >= 2) {
+        // Per-slot host buffers (ConvCheckpoint + SuffixDrafter + decode scratch)
+        total = add_sat(total, (uint64_t) batch * (160ull << 20));
+    }
+    return total;
+}
+
+/// Safe host headroom for pin_cache_complement(): floors headroom at planned post-complement host demand
+/// (including a 1 GiB kswapd/page-cache margin) without double-counting an already-generous --ram-keep-gib,
+/// maximizing hot-expert RAM residency while preserving zero swap.
+inline uint64_t effective_resident_headroom(uint64_t base_headroom, uint64_t post_complement_bytes,
+                                            bool env_headroom_explicit, bool clamp_enabled) {
+    if (!clamp_enabled || env_headroom_explicit) return base_headroom;
+    return base_headroom >= post_complement_bytes ? base_headroom : post_complement_bytes;
+}
+
+/// Right-sizes SuffixDrafter token capacity for multi-slot batch serving so 256K --max-context
+/// does not eagerly zero-fault 48-96 MiB hash tables per slot when operating on 32K-64K contexts.
+inline size_t suffix_drafter_cap_tokens(int64_t max_context, int batch, const char* env_override) {
+    if (env_override != nullptr && env_override[0] != '\0') {
+        const long long v = std::atoll(env_override);
+        if (v >= 4096) return (size_t) v;
+    }
+    const size_t full = (size_t) (max_context > 0 ? max_context : 0) + 4096;
+    if (batch >= 2 && full > 65536) return 65536;
+    return full;
+}
+
+/// Real-time Zero-Swap MemAvailable floor (bytes). Below this floor, FileExpertSource immediately
+/// trims mapped expert page cache (even under STRATA_PREFILL_DROP_PAGECACHE=0) before kswapd can
+/// push anonymous pages to swap (guaranteeing pswpout = 0). Default: 1536 MiB.
+inline uint64_t zeroswap_floor_bytes(const char* env_mib) {
+    int64_t mib = 1536;
+    if (env_mib != nullptr && env_mib[0] != '\0') {
+        const long long v = std::atoll(env_mib);
+        if (v > 0) mib = v;
+    }
+    if (mib < 256) mib = 256;
+    if (mib > 8192) mib = 8192;
+    return (uint64_t) mib << 20;
+}
+
+/// Real-time Zero-Swap MemAvailable high watermark (bytes) above which speculative POSIX_FADV_WILLNEED
+/// and lookahead prefetch are permitted. Default: floor + 512 MiB (2048 MiB).
+inline uint64_t zeroswap_high_bytes(uint64_t floor_bytes, const char* env_mib) {
+    const uint64_t min_high = floor_bytes > UINT64_MAX - (256ull << 20) ? UINT64_MAX : floor_bytes + (256ull << 20);
+    const uint64_t def_high = floor_bytes > UINT64_MAX - (512ull << 20) ? UINT64_MAX : floor_bytes + (512ull << 20);
+    if (env_mib != nullptr && env_mib[0] != '\0') {
+        const long long v = std::atoll(env_mib);
+        if (v > 0) {
+            const uint64_t req = (uint64_t) v << 20;
+            return req > min_high ? req : min_high;
+        }
+    }
+    return def_high;
+}
+
+/// Safe byte budget for post-prefill warm_hot_tail() under Zero-Swap enforcement:
+/// returns 0 whenever MemAvailable is at or below floor_bytes, otherwise min(requested, (avail - floor) / 4).
+inline uint64_t zeroswap_warm_budget(uint64_t avail_bytes, uint64_t floor_bytes, uint64_t requested_max_bytes) {
+    if (requested_max_bytes == 0 || avail_bytes <= floor_bytes) return 0;
+    const uint64_t surplus_quarter = (avail_bytes - floor_bytes) / 4;
+    return requested_max_bytes < surplus_quarter ? requested_max_bytes : surplus_quarter;
+}
+
+/// Dynamic host headroom clamp for pin_cache_complement():
+/// 1. Never allows headroom below safe_floor (= max(post_complement_bytes, zeroswap_floor_bytes)),
+///    guaranteeing zero swap (pswpout = 0) across post-complement pinned allocations and runtime.
+/// 2. When a generous static --ram-keep-gib would starve RAM expert residency below target_min_resident_bytes
+///    (default 4 GiB) on tight-RAM hosts (e.g. 14.4 GiB a8), dynamically clamps headroom down toward safe_floor
+///    to maximize RAM residency into [target_min_resident_bytes, target_max_resident_bytes] (4-6 GiB) while
+///    relying on the real-time /proc/meminfo Zero-Swap guard to bound page-cache growth.
+inline uint64_t dynamic_resident_headroom(uint64_t base_headroom, uint64_t available_bytes,
+                                          uint64_t post_complement_bytes, bool env_headroom_explicit,
+                                          bool clamp_enabled, uint64_t target_min_resident_bytes = 4ull << 30,
+                                          uint64_t target_max_resident_bytes = 6ull << 30) {
+    if (!clamp_enabled || env_headroom_explicit) return base_headroom;
+    const uint64_t safe_floor = post_complement_bytes;
+    if (available_bytes == 0) {
+        return base_headroom >= safe_floor ? base_headroom : safe_floor;
+    }
+    if (base_headroom < safe_floor) return safe_floor;
+    const uint64_t resident_with_base = available_bytes > base_headroom ? available_bytes - base_headroom : 0;
+    if (resident_with_base >= target_min_resident_bytes) return base_headroom;
+    const uint64_t avail_after_floor = available_bytes > safe_floor ? available_bytes - safe_floor : 0;
+    if (avail_after_floor == 0) return safe_floor;
+    const uint64_t cap_max = target_max_resident_bytes >= target_min_resident_bytes
+                                 ? target_max_resident_bytes
+                                 : target_min_resident_bytes;
+    const uint64_t want_resident = avail_after_floor < cap_max ? avail_after_floor : cap_max;
+    const uint64_t needed_headroom = available_bytes > want_resident ? available_bytes - want_resident : safe_floor;
+    const uint64_t clamped = needed_headroom > safe_floor ? needed_headroom : safe_floor;
+    return clamped < base_headroom ? clamped : base_headroom;
+}
+
+/// Hard free-VRAM floor (bytes) that layer-major prefill super-chunk allocation must never breach,
+/// preventing the Turing (sm75) VRAM paging cliff (< 240 MiB). Default: 280 MiB.
+inline uint64_t prefill_vram_floor_bytes(const char* env_floor_mib) {
+    int64_t mib = 280;
+    if (env_floor_mib != nullptr && env_floor_mib[0] != '\0') {
+        const long long v = std::atoll(env_floor_mib);
+        if (v > 0) mib = v;
+    }
+    if (mib < 96) mib = 96;
+    if (mib > 4096) mib = 4096;
+    return (uint64_t) mib << 20;
+}
+
+/// Computes safe VRAM room for prefill super-chunk sizing:
+/// enforces eff_margin = max(margin_bytes, floor_bytes) plus extra_reserve_bytes (pending DFlash2 taps + 2 MiB alignment slack).
+inline uint64_t prefill_vram_room_bytes(uint64_t free_bytes, uint64_t margin_bytes, uint64_t floor_bytes,
+                                        uint64_t extra_reserve_bytes) {
+    const uint64_t eff_margin = margin_bytes > floor_bytes ? margin_bytes : floor_bytes;
+    const uint64_t total_reserve =
+        eff_margin > UINT64_MAX - extra_reserve_bytes ? UINT64_MAX : eff_margin + extra_reserve_bytes;
+    return free_bytes > total_reserve ? free_bytes - total_reserve : 0;
+}
+
+/// Post-allocation cudaMemGetInfo verification: ensures actual free VRAM after cudaMalloc stays
+/// at or above floor_bytes + pending_reserve_bytes (strictly >= 280 MiB default).
+inline bool prefill_vram_post_alloc_ok(uint64_t free_after_bytes, uint64_t floor_bytes, uint64_t pending_reserve_bytes) {
+    const uint64_t need =
+        floor_bytes > UINT64_MAX - pending_reserve_bytes ? UINT64_MAX : floor_bytes + pending_reserve_bytes;
+    return free_after_bytes >= need;
+}
+
 } // namespace strata::core

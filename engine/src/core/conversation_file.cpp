@@ -392,6 +392,7 @@ public:
             // a filesystem that took O_DIRECT at open but refuses this transfer: nothing was written, go buffered
             if (w < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
             if (w <= 0) { kind_ = w < 0 ? errno_kind(errno) : SessionError::io; error_ = w < 0 ? std::strerror(errno) : "short write"; return false; }
+            wrote_ = true;
             p += w; n -= (size_t) w;
         }
         return true;
@@ -427,18 +428,37 @@ public:
         error_ = std::strerror(errno);
         return false;
     }
+    static bool drop_pagecache_enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("STRATA_KV_SPILL_NO_PAGECACHE");
+#if defined(__linux__)
+            return e == nullptr || e[0] != '0';
+#else
+            return e != nullptr && e[0] == '1';
+#endif
+        }();
+        return on;
+    }
+    void drop_page_cache(uint64_t off, uint64_t len, bool is_write) {
+        if (fd_ < 0 || direct_ || !drop_pagecache_enabled()) return;
+#if defined(__linux__)
+        if (is_write) {
+            // Linux ignores POSIX_FADV_DONTNEED on dirty pages; flush the written range first.
+            (void) ::sync_file_range(fd_, (off_t) off, (off_t) len,
+                                     SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+        }
+#else
+        (void) is_write;
+#endif
+        (void) ::posix_fadvise(fd_, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED);
+    }
     bool close() {
         if (fd_ < 0) return true;
-        static const bool drop_pc = [] {
-            const char* e = std::getenv("STRATA_KV_SPILL_NO_PAGECACHE");
-            return e != nullptr && e[0] == '1';
-        }();
-        if (drop_pc && !direct_) {
-            (void) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
-        }
+        drop_page_cache(0, 0, wrote_);
         const bool ok = ::close(fd_) == 0;
         if (!ok) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
         fd_ = -1;
+        wrote_ = false;
         return ok;
     }
     const std::string& error() const { return error_; }
@@ -461,7 +481,7 @@ private:
         return true;
     }
     int fd_ = -1;
-    bool direct_ = false, missing_ = false, refused_ = false;
+    bool direct_ = false, missing_ = false, refused_ = false, wrote_ = false;
     SessionError kind_ = SessionError::io;
     std::string error_;
 };
@@ -585,7 +605,15 @@ private:
     bool drain() {
         if (write_fault) { fail_with(write_fault); return false; }
         session_detail::UnlockImageForIo unlocked(image_lock_);
+        const uint64_t block_len = used_;
+        const uint64_t block_off = total_ >= block_len ? total_ - block_len : 0;
         if (!f_.write_all(buf_.get(), used_)) return false;
+#if !defined(_WIN32)
+        f_.drop_page_cache(block_off, block_len, true);
+#else
+        (void) block_off;
+        (void) block_len;
+#endif
         used_ = 0;
         if (progress) (*progress)(total_, expected);
         return true;
@@ -632,6 +660,9 @@ private:
         }
         const uint64_t before = total_;
         total_ += have_;
+#if !defined(_WIN32)
+        if (have_ > 0) f_.drop_page_cache(before, have_, false);
+#endif
         if (progress && total_ > before) (*progress)(total_, expected);
         return have_ > 0;
     }

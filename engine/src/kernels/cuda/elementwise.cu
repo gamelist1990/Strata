@@ -85,7 +85,7 @@ inline unsigned grid_for(int64_t n) { return (unsigned) ((n + THREADS - 1) / THR
 /// One WARP per row, reduced through shuffles.  The rows here are short and few - (24, 256), (2, 256),
 /// (4, 128) - so a block-per-row tree would spend its time in `__syncthreads` for 8 warps of 32, and the whole
 /// call is 30 rows.  A warp reduction with NO shared memory and NO barrier is the shape that fits.
-__global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t rows,
+__global__ void __launch_bounds__(128, 8) rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t rows,
                                          int64_t cols, float eps) {
 
     const int lane = threadIdx.x & 31;
@@ -235,24 +235,43 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
-__global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+template <bool ParallelHits, bool SkipHitZero = false>
+__global__ void __launch_bounds__(128, 8) copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
                                              const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
     const int row = blockIdx.x;
     __shared__ int hit;
-    if (threadIdx.x == 0) {
-        if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
-            while (*wait_flag < wait_value) strata_spin_pause();
-            __threadfence_system();
-        }
-        int h = 0;
+    bool is_hit;
+    if constexpr (ParallelHits) {
+        // Launched on the stream after the CPU-row wait. Cooperate on the
+        // lookup; a single thread walking the hit list is costly on wide windows.
+        // Wave 22 (w22_03): 0-CPU-miss fast path — when every routed entry is a VRAM hit
+        // (`c >= gridDim.x`), skip the hit_rows[] scan and __syncthreads_or entirely.
         const int c = *count;
-        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
-        hit = h;
+        if (c >= (int) gridDim.x) {
+            is_hit = true;
+        } else {
+            bool found = false;
+            for (int i = threadIdx.x; i < c; i += blockDim.x) found |= hit_rows[i] == row;
+            is_hit = __syncthreads_or(found);
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
+                while (*wait_flag < wait_value) strata_spin_pause();
+                __threadfence_system();
+            }
+            int h = 0;
+            const int c = *count;
+            for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+            hit = h;
+        }
+        __syncthreads();
+        is_hit = hit != 0;
     }
-    __syncthreads();
     float4* d = dst + (int64_t) row * row4;
-    if (hit) {
+    if (is_hit) {
+        if constexpr (SkipHitZero) return;
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
         const volatile float4* sr = src + (int64_t) row * row4;
@@ -260,14 +279,14 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     }
 }
 namespace {
-__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
+__global__ void __launch_bounds__(128, 8) scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
                                     int64_t w4) {
     const int64_t r = blockIdx.x;
     const float4* s = src + r * w4;
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
-__global__ void scatter_rows_and_signal_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
+__global__ void __launch_bounds__(128, 8) scatter_rows_and_signal_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
                                                int64_t w4, uint32_t* __restrict__ done_ptr, uint32_t val,
                                                int* __restrict__ d_blocks_finished,
                                                uint32_t* __restrict__ flag_ptr, uint32_t flag_val) {
@@ -289,7 +308,7 @@ __global__ void scatter_rows_and_signal_kernel(const float4* __restrict__ src, f
         }
     }
 }
-__global__ void scatter_rows_and_signal_fixed_kernel(
+__global__ void __launch_bounds__(128, 8) scatter_rows_and_signal_fixed_kernel(
     const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
     const int32_t* __restrict__ d_count, int64_t w4,
     int* __restrict__ d_blocks_finished,
@@ -483,18 +502,76 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
         std::fprintf(stderr, "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
+    static const bool parallel_hits = [] {
+        const char* v = std::getenv("STRATA_VERIFY_PARALLEL_HIT_MASK");
+        return v && std::atoi(v) != 0;
+    }();
+    if (parallel_hits) {
+        copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count);
+        return;
+    }
+    copy_rows_from_mapped_kernel<false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
                                                                                   width / 4, hit_rows, count);
 }
+__global__ void wait_flag_ge_single_kernel(const volatile uint32_t* flag, uint32_t value,
+                                           const int32_t* __restrict__ hit_count = nullptr,
+                                           int32_t total_rows = 0) {
+    // Wave 20 (w20_08): 0-CPU-miss bypass — when every routed entry is a VRAM hit,
+    // copy_rows_from_mapped_kernel never reads m_ymiss_ so skip the PCIe host spin entirely.
+    if (hit_count != nullptr && *hit_count >= total_rows) return;
+    while (*flag < value) strata_spin_pause();
+    __threadfence_system();
+}
+
+static bool sm75_copy_rows_opt_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool v = [] {
+        if (const char* e = std::getenv("STRATA_SM75_COPY_ROWS_OPT"); e != nullptr && e[0] != '\0')
+            return std::atoi(e) != 0;
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        return p.major == 7 && p.minor == 5;
+    }();
+    return v;
+#endif
+}
+
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
-                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream,
+                                 bool skip_wait_if_all_hits, bool skip_hit_zero) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_rows_from_mapped_after: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+    if (rows > 1 && sm75_copy_rows_opt_on()) {
+        // On sm_75 (especially over USB4/PCIe x4), launching `rows` CTAs that all spin on `*flag`
+        // causes a 64-128 CTA PCIe read storm + 64x __threadfence_system() + single-threaded O(c) hit scan.
+        // Split into a 1-thread spin (with optional device-local 0-miss bypass) followed by ParallelHits=true copy.
+        wait_flag_ge_single_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(
+            (const volatile uint32_t*) flag, value,
+            skip_wait_if_all_hits ? count : nullptr,
+            skip_wait_if_all_hits ? (int32_t) rows : 0);
+        if (skip_hit_zero) {
+            copy_rows_from_mapped_kernel<true, true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+                (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count);
+        } else {
+            copy_rows_from_mapped_kernel<true, false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+                (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count);
+        }
+        return;
+    }
+    if (skip_hit_zero) {
+        copy_rows_from_mapped_kernel<false, true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+    } else {
+        copy_rows_from_mapped_kernel<false, false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+    }
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -509,12 +586,23 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 }
 
 // The fence after the doorbell's ring: 0.2.x HIP only (#697: on RDNA4 the volatile store alone can sit in L2 until the stream syncs).
-// STRATA_PEER_AUTONOMOUS (the second card polls this word over PCIe) wants it on CUDA too; every other CUDA run keeps the kernel it had.
+// Wave 20 (w20_08): On CUDA sm_75 (especially USB4/PCIe x4), STRATA_DOORBELL_FLUSH (default 1 on sm_75) flushes
+// the posted `*seq = ring_value` write out of L2/WC buffers immediately so the host wakes up 5-15 us earlier.
 static int doorbell_fence_after() {
 #if defined(__HIPCC__)
     return 1;
 #else
-    static const int v = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; }();
+    static const int v = [] {
+        if (const char* df = std::getenv("STRATA_DOORBELL_FLUSH"); df != nullptr && df[0] != '\0')
+            return std::atoi(df) != 0 ? 1 : 0;
+        if (const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); e != nullptr && std::atoi(e) != 0)
+            return 1;
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+            return (p.major == 7 && p.minor == 5) ? 1 : 0;
+        return 0;
+    }();
     return v;
 #endif
 }
@@ -542,7 +630,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
         ids_out[threadIdx.x] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        if (id != -2 && (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0)) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
@@ -595,6 +683,77 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq, doorbell_fence_after());
     check_launch("doorbell_publish_res");
+}
+
+__global__ void doorbell_publish_res_masked_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                                   const int32_t* __restrict__ d_res, int n_expert, int n_tok,
+                                                   int n_embd, int k_per_tok, float* x_out, int32_t* ids_out,
+                                                   uint32_t* seq, uint32_t ring_value, int fence_after) {
+    __shared__ unsigned int s_miss_lo;
+    __shared__ unsigned int s_miss_hi;
+    __shared__ int s_any_miss;
+    if (threadIdx.x == 0) {
+        s_miss_lo = 0u;
+        s_miss_hi = 0u;
+        s_any_miss = 0;
+    }
+    __syncthreads();
+
+    const int total_k = n_tok * k_per_tok;
+    for (int tid = (int) threadIdx.x; tid < total_k; tid += (int) blockDim.x) {
+        const int32_t id = ids[tid];
+        ids_out[tid] = id;
+        if (id != -2 && (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0)) {
+            s_any_miss = 1;
+            const int t = tid / k_per_tok;
+            if (t < 32) {
+                atomicOr(&s_miss_lo, 1u << (unsigned) t);
+            } else if (t < 64) {
+                atomicOr(&s_miss_hi, 1u << (unsigned) (t - 32));
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_any_miss) {
+        const uint64_t miss_mask = ((uint64_t) s_miss_hi << 32) | (uint64_t) s_miss_lo;
+        const bool vec4 = ((n_embd & 3) == 0) && (((uintptr_t) x & 15) == 0) && (((uintptr_t) x_out & 15) == 0);
+        const int embd4 = n_embd >> 2;
+        for (int t = 0; t < n_tok; ++t) {
+            if (n_tok <= 64 && (((miss_mask >> (unsigned) t) & 1ull) == 0ull)) continue;
+            const float* src_row = x + (int64_t) t * n_embd;
+            float* dst_row = x_out + (int64_t) t * n_embd;
+            if (vec4) {
+                const float4* s4 = reinterpret_cast<const float4*>(src_row);
+                float4* d4 = reinterpret_cast<float4*>(dst_row);
+                for (int i = (int) threadIdx.x; i < embd4; i += (int) blockDim.x) d4[i] = s4[i];
+            } else {
+                for (int i = (int) threadIdx.x; i < n_embd; i += (int) blockDim.x) dst_row[i] = src_row[i];
+            }
+        }
+        __threadfence_system();
+    } else if ((int) threadIdx.x < total_k) {
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        if (ring_value != 0u) {
+            *(volatile uint32_t*) seq = ring_value;
+        } else {
+            *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        }
+        if (fence_after) __threadfence_system();
+    }
+}
+
+void doorbell_publish_res_masked(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert,
+                                 int n_tok, int n_embd, int k_per_tok, float* x_out, int32_t* ids_out,
+                                 uint32_t* d_seq, uint32_t ring_value, void* stream) {
+    if (n_tok <= 0 || k_per_tok <= 0) return;
+    doorbell_publish_res_masked_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
+        x, ids, d_res, n_expert, n_tok, n_embd, k_per_tok, x_out, ids_out, d_seq, ring_value, doorbell_fence_after());
+    check_launch("doorbell_publish_res_masked");
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {

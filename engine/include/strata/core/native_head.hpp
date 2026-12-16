@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include "strata/core/shmem_compact.hpp"
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -96,6 +98,21 @@ public:
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+    /// True when backed by read-only file mmap + compact pinned staging (STRATA_EMBED_MMAP=1).
+    bool mmap_staged() const { return mmap_staged_; }
+    /// Host pointer when backed by mapped pinned host memory or read-only file mmap (nullptr in VRAM).
+    const uint8_t* host_data() const { return static_cast<const uint8_t*>(host_); }
+    /// Byte stride of one quantized vocabulary row.
+    size_t row_bytes() const { return row_; }
+    int64_t n_vocab() const { return n_vocab_; }
+
+    struct GatherHostCtx {
+        const NativeEmbed* self = nullptr;
+        int64_t n_tok = 0;
+        int64_t single_tok = 0;
+        bool is_single = false;
+    };
+    void run_gather_host_cb(const GatherHostCtx& ctx) const noexcept;
 
 private:
     void* host_ = nullptr;
@@ -104,6 +121,17 @@ private:
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
+    // Wave 16 Agent 06: read-only file mmap + tiny pinned staging slab (~2 MiB vs 970 MiB Shmem).
+    bool mmap_staged_ = false;
+    shmem_compact::MmapEmbedBacking mmap_backing_;
+    void* stage_host_ = nullptr;
+    const void* stage_dev_ = nullptr;
+    int32_t* h_tok_stage_ = nullptr;
+    int32_t* d_iota_ = nullptr;
+    int64_t stage_cap_rows_ = 0;
+    static constexpr uint32_t kCtxRingSize = 64;
+    mutable GatherHostCtx ctx_ring_[kCtxRingSize]{};
+    mutable std::atomic<uint32_t> ctx_cursor_{0};
 };
 void set_native_embed(const NativeEmbed* e);
 const NativeEmbed* native_embed();
