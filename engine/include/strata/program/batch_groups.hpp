@@ -588,6 +588,8 @@ inline PingPongReclaimPlan plan_pingpong_acquire_reclaim(const PingPongReclaimIn
     // W116-C: For B >= 6, target pref_t <= 12 (instead of <= 8) during Tier 2/3 reclaim so
     // 6-PAR-SP16K acquires ver_pp max_t=12 (~+14 MiB vs max_t=8, still ~607 MiB free >= 512 MiB floor)
     // and avoids deferring DFlash2 rows across half-batch boundaries.
+    // W119-A: Keep pref_cap=12 for B >= 6 (6-PAR-SP16K) and pref_cap=8 for B <= 5 so 4-PAR-CODE16K
+    // acquires ver_pp max_t=8 cleanly with >= 530 MiB Decode VRAM free (no vram_decl / <512 MiB dip).
     const int pref_cap = (in.batch >= 6) ? 12 : 8;
     int pref_t = min_t;
     for (int i = 0; i < in.ladder.count; ++i) {

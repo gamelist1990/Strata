@@ -60,13 +60,15 @@ struct SpecThroughputConfig {
     bool   enabled = true;                  ///< STRATA_SPEC_TPUT_CTRL (default 1)
     double ewma_alpha = 0.22;               ///< STRATA_SPEC_TPUT_ALPHA (latency/hit EWMA decay)
     double accept_alpha = 0.20;             ///< STRATA_SPEC_TPUT_ACCEPT_ALPHA (DF2/PL EMA decay)
-    double warm_vram_hit_min = 0.86;        ///< STRATA_SPEC_TPUT_WARM_HIT (Wave 20: >= 86% matches live 8GiB RTX 2080S steady state)
-    double warm_cuda0_max_ms = 26.0;        ///< STRATA_SPEC_TPUT_WARM_CUDA0_MS (B<=2 warm ceiling; matches live 20-24 ms)
-    double warm_cuda0_max_ms_b4 = 28.0;     ///< STRATA_SPEC_TPUT_WARM_CUDA0_B4_MS (B=3..4 warm ceiling)
-    double warm_cuda0_max_ms_b8 = 32.0;     ///< STRATA_SPEC_TPUT_WARM_CUDA0_B8_MS (B>=5 warm ceiling)
-    double cold_vram_hit_max = 0.78;        ///< STRATA_SPEC_TPUT_COLD_HIT (Wave 20: < 78% -> CPU-heavy contraction; 82-91% stays active)
-    double cold_cpu_ratio_min = 0.72;       ///< STRATA_SPEC_TPUT_COLD_CPU_RATIO (W32-02: 0.65->0.72 avoids false contract at B=4/6/8)
-    double cold_cpu_row_ms_min = 8.5;       ///< STRATA_SPEC_TPUT_COLD_CPU_ROW_MS (W32-02: 6.5->8.5 ms/row avoids false contract at B=4/6/8)
+    // W118-C: Calibrate warm/cold regime thresholds for Q3_K + Zen4 AVX-512 multi-token MoE
+    // so SpecThroughputController does not enter a CpuHeavyContract death spiral at T=4..8.
+    double warm_vram_hit_min = 0.80;        ///< STRATA_SPEC_TPUT_WARM_HIT (W118-C: 0.86->0.80 for Q3_K mid-coverage)
+    double warm_cuda0_max_ms = 36.0;        ///< STRATA_SPEC_TPUT_WARM_CUDA0_MS (W118-C: 26->36 ms)
+    double warm_cuda0_max_ms_b4 = 40.0;     ///< STRATA_SPEC_TPUT_WARM_CUDA0_B4_MS (W118-C: 28->40 ms)
+    double warm_cuda0_max_ms_b8 = 44.0;     ///< STRATA_SPEC_TPUT_WARM_CUDA0_B8_MS (W118-C: 32->44 ms)
+    double cold_vram_hit_max = 0.72;        ///< STRATA_SPEC_TPUT_COLD_HIT (W118-C: 0.78->0.72)
+    double cold_cpu_ratio_min = 0.90;       ///< STRATA_SPEC_TPUT_COLD_CPU_RATIO (W118-C: 0.72->0.90 avoids false contract)
+    double cold_cpu_row_ms_min = 18.0;      ///< STRATA_SPEC_TPUT_COLD_CPU_ROW_MS (W118-C: 8.5->18.0 ms/row)
     int    cold_max_drafts_per_slot = 4;    ///< STRATA_SPEC_TPUT_COLD_MAX_K (W32-02: 3->4 under CPU pressure)
     int    warm_min_drafts_per_slot = 4;    ///< STRATA_SPEC_TPUT_WARM_MIN_K (warm target floor)
     int    warm_max_drafts_per_slot = 12;   ///< STRATA_SPEC_TPUT_WARM_MAX_K (warm target ceiling for DF2/hybrid)
@@ -126,14 +128,14 @@ struct SpecThroughputConfig {
         c.enabled = env_bool("STRATA_SPEC_TPUT_CTRL", true);
         c.ewma_alpha = env_double("STRATA_SPEC_TPUT_ALPHA", 0.22, 0.02, 0.80);
         c.accept_alpha = env_double("STRATA_SPEC_TPUT_ACCEPT_ALPHA", 0.20, 0.02, 0.80);
-        c.warm_vram_hit_min = env_double("STRATA_SPEC_TPUT_WARM_HIT", 0.86, 0.70, 0.999);
-        c.warm_cuda0_max_ms = env_double("STRATA_SPEC_TPUT_WARM_CUDA0_MS", 26.0, 2.0, 60.0);
+        c.warm_vram_hit_min = env_double("STRATA_SPEC_TPUT_WARM_HIT", 0.80, 0.70, 0.999);
+        c.warm_cuda0_max_ms = env_double("STRATA_SPEC_TPUT_WARM_CUDA0_MS", 36.0, 2.0, 60.0);
         const bool w71_boost = strata::decode::w42_dflash2::w71_spec_boost_enabled();
         c.warm_cuda0_max_ms_b4 = env_double("STRATA_SPEC_TPUT_WARM_CUDA0_B4_MS", w71_boost ? 42.0 : 28.0, 2.0, 80.0);
         c.warm_cuda0_max_ms_b8 = env_double("STRATA_SPEC_TPUT_WARM_CUDA0_B8_MS", w71_boost ? 52.0 : 32.0, 2.0, 80.0);
-        c.cold_vram_hit_max = env_double("STRATA_SPEC_TPUT_COLD_HIT", 0.78, 0.50, 0.99);
-        c.cold_cpu_ratio_min = env_double("STRATA_SPEC_TPUT_COLD_CPU_RATIO", 0.72, 0.20, 0.95);
-        c.cold_cpu_row_ms_min = env_double("STRATA_SPEC_TPUT_COLD_CPU_ROW_MS", 8.5, 0.5, 50.0);
+        c.cold_vram_hit_max = env_double("STRATA_SPEC_TPUT_COLD_HIT", 0.72, 0.50, 0.99);
+        c.cold_cpu_ratio_min = env_double("STRATA_SPEC_TPUT_COLD_CPU_RATIO", 0.90, 0.20, 0.95);
+        c.cold_cpu_row_ms_min = env_double("STRATA_SPEC_TPUT_COLD_CPU_ROW_MS", 18.0, 0.5, 50.0);
         c.cold_max_drafts_per_slot = env_int("STRATA_SPEC_TPUT_COLD_MAX_K", w71_boost ? 7 : 4, 1, w71_boost ? 8 : 6);
         c.warm_min_drafts_per_slot = env_int("STRATA_SPEC_TPUT_WARM_MIN_K", 4, 1, 12);
         c.warm_max_drafts_per_slot = env_int("STRATA_SPEC_TPUT_WARM_MAX_K", 12, 4, 31);

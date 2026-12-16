@@ -357,8 +357,14 @@ void AdaptiveTierController::a_pick() {
                 a_boost_ptr = &a_boost_view;
             }
         }
+        // W117-B: Over-provision candidate pool 3x (<= 64) when RAM complement caps SSD swaps so
+        // max_ssd_swaps does not starve async rounds down to 4-8 swaps/round; fill remaining eff_a_cap
+        // slots with zero-NVMe RAM-backed promotions in gain order.
+        const int plan_swap_cap = src.complement_ready()
+            ? std::min<int>((int) eff_a_cap * 3, 64)
+            : (int) eff_a_cap;
         const auto planned = nu_planner.plan_swaps(
-            a_usage, a_res, (int) eff_a_cap, eff_a_min_gain,
+            a_usage, a_res, plan_swap_cap, eff_a_min_gain,
             [&](int64_t l, int32_t e) { return !helper_holds(l, e); },
             [&](int64_t, int32_t) { return true; },
             [&](int64_t l, int32_t e, float u) {
@@ -417,14 +423,35 @@ void AdaptiveTierController::a_pick() {
             aswaps.push_back({c.in_layer, c.out_layer, c.in_expert, c.out_expert, slot,
                               multi_gpu ? stage_of(c.in_layer) : 0, q, x, nullptr});
         };
+        // W118-A: Take zero-NVMe RAM-backed swaps FIRST across the 3x candidate pool (zero page-cache
+        // pressure, pswpout == 0), then fill any remaining eff_a_cap slots with SSD-backed swaps ONLY
+        // when host MemFree >= 512 MiB (and capped to <= 2 when MemFree < 768 MiB).
         if (cap_ssd) {
             std::vector<uint8_t> planned_in_ram(planned.size(), 0);
             for (size_t i = 0; i < planned.size(); ++i)
                 planned_in_ram[i] = src.has_resident(planned[i].in_layer, planned[i].in_expert) ? 1 : 0;
-            for (size_t i = 0; i < planned.size(); ++i) if (planned_in_ram[i]) push_swap(planned[i], true);
-            for (size_t i = 0; i < planned.size(); ++i) if (!planned_in_ram[i]) push_swap(planned[i], false);
+            for (size_t i = 0; i < planned.size(); ++i) {
+                if ((int64_t) aswaps.size() >= eff_a_cap) break;
+                if (planned_in_ram[i]) push_swap(planned[i], true);
+            }
+            if ((int64_t) aswaps.size() < eff_a_cap && max_ssd_swaps > 0) {
+                const auto mem_s = strata::core::pc_lock::sample_system_memory();
+                const bool allow_ssd = !mem_s.valid_meminfo || mem_s.mem_free_bytes >= (512ull << 20);
+                const int eff_max_ssd = (mem_s.valid_meminfo && mem_s.mem_free_bytes < (768ull << 20))
+                    ? std::min(max_ssd_swaps, 2)
+                    : max_ssd_swaps;
+                if (allow_ssd) {
+                    for (size_t i = 0; i < planned.size(); ++i) {
+                        if ((int64_t) aswaps.size() >= eff_a_cap || ssd_taken >= eff_max_ssd) break;
+                        if (!planned_in_ram[i]) push_swap(planned[i], false);
+                    }
+                }
+            }
         } else {
-            for (const auto& c : planned) push_swap(c, src.has_resident(c.in_layer, c.in_expert));
+            for (const auto& c : planned) {
+                if ((int64_t) aswaps.size() >= eff_a_cap) break;
+                push_swap(c, src.has_resident(c.in_layer, c.in_expert));
+            }
         }
     } else {
         struct C { float gain; int32_t layer, in, out; };

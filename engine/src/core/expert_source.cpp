@@ -4951,18 +4951,20 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
         // W115-B / W116-B: Unify W114-C decode-entry WILLNEED + post-prefill-warmseed under a single
         // <= 128 MiB combined cap (with 640 MiB MemFree floor) whenever cold_evicted == 0 so kswapd
         // never triggers residual pswpout (strictly pswpout == 0 across all suites).
+        // W117-A: Cumulative post-prefill WILLNEED budget (default 96 MiB) shared across W114-C +
+        // pc-lock (post-prefill) + pc-lock (post-prefill-warmseed); reset only at decode-entry start.
         static const uint64_t kW116CombinedZeroEvictMaxBytes = []() -> uint64_t {
             const char* e = std::getenv("STRATA_W116_COMBINED_WILLNEED_MIB");
-            if (!e || !e[0]) return 128ull << 20;
+            if (!e || !e[0]) return 96ull << 20;
             char* end = nullptr;
             long long v = std::strtoll(e, &end, 10);
-            if (end == e) return 128ull << 20;
+            if (end == e) return 96ull << 20;
             if (v <= 0) return 0ull;
             if (v > 512) v = 512;
             return (uint64_t) v << 20;
         }();
         const uint64_t prev_decode_willneed =
-            last_decode_entry_willneed_bytes_.exchange(0, std::memory_order_acq_rel);
+            last_decode_entry_willneed_bytes_.load(std::memory_order_acquire);
         const uint64_t kW107RewarmMinMemFreeBytes =
             (cold_evicted == 0) ? (640ull << 20) : (512ull << 20);
         constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
@@ -5028,6 +5030,9 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
                 bytes_issued += w;
                 bytes_covered += blob_b;
             }
+        }
+        if (bytes_issued > 0) {
+            last_decode_entry_willneed_bytes_.fetch_add(bytes_issued, std::memory_order_acq_rel);
         }
         {
             std::lock_guard<std::mutex> tlk(pc_lock_mu_);
