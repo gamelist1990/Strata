@@ -2,7 +2,7 @@
 
 **RTX 2080 SUPER（8 GB VRAM / Turing `sm_75`）+ USB4 eGPU（PCIe 3.0 x4）+ 14 GiB RAM** の省リソース環境で、**Qwen4-35B-A3B MoE（最大 256K ctx）** と軽量 Dense モデルを実用最高速・安定稼働させるための [Niko1221/Strata](https://github.com/Niko1221/Strata) カスタムフォークです。
 
-[実機スペック](#実機スペックa8-本番環境) · [最新実測](#最新本番構成と実測ベンチマーク) · [主な最適化](#主な独自最適化) · [運用ルール](#14-gib-ram--8-gb-vram-安全運用ルール) · [設定テンプレート](configs/a8-rtx2080s-production.json)
+[実機スペック](#実機スペックa8-本番環境) · [Wave 108–133 無劣化 Q3_K](#wave-108133-無劣化-q3_k-最適化optwave109-q3k) · [最新実測](#最新本番構成と実測ベンチマーク) · [主な最適化](#主な独自最適化) · [運用ルール](#14-gib-ram--8-gb-vram-安全運用ルール) · [設定テンプレート](configs/a8-rtx2080s-production.json)
 
 ---
 
@@ -18,6 +18,59 @@
 | **最大コンテキスト** | **262,144 tokens (256K)**（Qwen4 動的伸縮 KV / Dense モデル 64K × 2並列） |
 
 本番設定テンプレート（API キー空欄化済み）: [`configs/a8-rtx2080s-production.json`](configs/a8-rtx2080s-production.json)
+
+---
+
+## Wave 108–133 無劣化 `Q3_K` 最適化（`opt/wave109-q3k`）
+
+`opt/wave109-q3k` ブランチ（[PR #2](https://github.com/gamelist1990/Strata/pull/2)）では、**Turing `sm_75` + Zen 4 AVX-512** 環境における **100% 0-ULP 完全無劣化 `Q3_K`** 推論を徹底最適化しています（2026-12-17 時点、**Wave 129 本番稼働中**）。
+
+- **検証モデル・環境**: `Qwen4-35B-A3B GSQ-RCO Q3_K` / RTX 2080 SUPER（`8 GiB`, `sm_75`）/ Ryzen 7 8745HS（Zen 4 AVX-512）/ `14.4 GiB` RAM / QLC NVMe
+- **無劣化・安定性ゲート**: `route_skips=0` / `#879=0` / Rule `#795` PASS（非 AVX-512 C++ TU で `%zmm` ゼロ）/ `pswpout=0`
+
+### 100% 0-ULP 無劣化実測ベンチマーク（Waves 108–133）
+
+| ワークロード | Prefill 速度 | Decode (`SUM_DEC`) | 備考 |
+|---|---:|---:|---|
+| **`PARITY`** | — | **`58.9 tok/s`** | 0-ULP 品質ゲート基準 |
+| **`2-PAR-32K`** | **`2,112.7 tok/s`** | **`54.3 tok/s`** | `51.74 ms/win` |
+| **`2-PAR-CODE32K`** | **`1,936.1 tok/s`** | **`50.7 tok/s`** | `STRATA_BATCH_TREE=1` 有効時（MTP 受理率 `60.9%`） |
+| **`4-PAR-16K`** | **`1,804.4 tok/s`** | **`69.1 tok/s`** | `wall 24.85s` |
+| **`4-PAR-CODE16K`** | — | **`59.8 tok/s`** | コード長文 4 並列 |
+| **`6-PAR-SP16K`** | **`1,774.6 tok/s`** | **`71.0 tok/s`** | `VRAM hit 92.5%` / `PP 95.3%` |
+
+### 主なエンジン改善（Waves 108–133）
+
+- **Prefill（全 40 層 FP16 + `w99_predma`）**: 全 40 層で FP16 Prefill と `w99_predma` 事前 DMA を適用（`STRATA_W110_FUSED_Q3K=0` デフォルト）。
+- **Zen 4 AVX-512 VNNI 最適化**: `bsums` + スケールホイストを用いた 0-ULP マルチトークン `Q2_K`/`Q3_K` CPU エキスパートカーネルおよび `q8k_quant_avx512` を実装し、`kq_avx512.cpp` に厳格隔離（Rule `#795` 準拠）。
+- **Decode I/O & `ver_pp` 高速化**:
+  - 100% ページキャッシュ常駐ゼロコピー `prefetch_zc` + O(1) ビットセットにより `pread` を **`-49%`〜`-86.5%`** 削減。
+  - `pp_pool_` `400 µs` スピン、常駐 `io_workers_` による `fill_many`、ロックフリー `staged_blob_pp`、並列 `ver`/`ver_pp` ステージング。
+  - ポストアンカーフォロワー結合（`co_run`）と 64 トークン単独アンカー整列。
+- **メモリ管理 & ゼロスワップ**: RAM 優先 `async adapt`（`a_cap=20`, `adapt_every=2`）、統一ゼロスワップ `WILLNEED` バジェット、`STRATA_W39_PLE_SMART_IO=0` により `pswpout=0` を維持。
+- **オプトイン Batch 2-Branch UBTree 検証（`STRATA_BATCH_TREE=1`）**: Dual-Path `is_tree` グラフによる非破壊 GDN/QSA ツリー検証（追加メタデータ VRAM `< 4 KiB`）。利用時は `STRATA_VERIFY_HL_COMPACT=0` が必要（8 GiB VRAM 余白最大化のためデフォルトは無効）。
+
+### 推奨本番フラグ（Wave 129 ベースライン）
+
+```bash
+# 基本パフォーマンス & ゼロスワップ設定
+STRATA_W110_FUSED_Q3K=0
+STRATA_W39_PLE_SMART_IO=0
+STRATA_RAM_COMPLEMENT_MAX_MIB=3840
+
+# 100% 0-ULP 完全無劣化フラグ
+STRATA_ROUTE_TAIL_SKIP=0
+STRATA_ROUTE_MISS_MASS=0
+STRATA_SH_W64_TC=0
+STRATA_QSA_PF_TOPK=0
+STRATA_DECODE_IGPU_EXPERTS=0
+
+# CLI オプション
+--vram-reserve-mib 864
+
+# オプトイン: Batch 2-Branch UBTree 検証（2-PAR-CODE32K 等で有効）
+# STRATA_BATCH_TREE=1 STRATA_VERIFY_HL_COMPACT=0
+```
 
 ---
 
