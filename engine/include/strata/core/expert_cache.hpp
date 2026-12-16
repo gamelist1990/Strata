@@ -278,6 +278,8 @@ public:
     /// `[min_slot, max_slot)` (never touching `borrow` or `kvg`-owned slots) during large prefill, then restore post-prefill.
     int64_t vmm_prefill_yield_chunks(int64_t release_chunks, int64_t min_slot, int64_t max_slot,
                                      std::vector<int32_t>& evicted, std::string& err);
+    int64_t vmm_prefill_yield_more_chunks(int64_t release_chunks, int64_t min_slot, int64_t max_slot,
+                                          std::vector<int32_t>& evicted, std::string& err);
     int64_t vmm_prefill_yield_chunks(int64_t release_chunks, std::vector<int32_t>& evicted, std::string& err);
     int64_t vmm_prefill_restore_chunks(std::string& err, int64_t max_slot = -1);
     int64_t vmm_prefill_restore_from_slot(std::string& err, int64_t min_slot, int64_t max_slot = -1);

@@ -1311,6 +1311,7 @@ int ServeRunner::run() {
         auto cb_pp_total_wait_ms = [this]() -> double { return pp_total_wait_ms(); };
         auto cb_pp_total_pool_ms = [this]() -> double { return pp_total_pool_ms(); };
         auto cb_release_ver_pp = [this](const char* reason) { release_ver_pp(reason); };
+        auto cb_has_queued_followers = [&]() -> bool { return !co_pending.empty() || !co_set.empty(); };
         strata::program::decode::BatchStepContext batch_context{
             .has_job = batch_has_job,
             .stage_count = batch_stage_count,
@@ -1361,6 +1362,7 @@ int ServeRunner::run() {
             .pp_total_pool_ms = cb_pp_total_pool_ms,
             .pp_auto_ctrl = pp_auto_ctrl,
             .release_ver_pp = cb_release_ver_pp,
+            .has_queued_followers = cb_has_queued_followers,
             .nan_flush = conv.nan_flush,
             .vram_live_tuner = adapt_rt.vram_live_tuner,
             .batch_warm_agg = adapt_rt.batch_warm_agg,

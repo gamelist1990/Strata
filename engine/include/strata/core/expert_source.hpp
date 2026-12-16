@@ -1153,6 +1153,11 @@ public:
     void log_zeroswap_v2_summary(const char* reason = "close") const;
     /// Wave 8 Agent 03: Configure the Zero-Swap Hot-Expert Page-Cache Residency Manager plan.
     void configure_pc_lock_plan(pc_lock::HotResidencyPlan plan);
+    /// W112-C: Set prompt-specific top non-VRAM hot experts (from post-prefill routing usage) to prioritize
+    /// ahead of the static startup profile during zero-swap (MemFree >= 512 MiB, pswpout == 0) MADV_WILLNEED rewarm.
+    void set_pc_lock_dynamic_priority(std::vector<std::pair<int32_t, int32_t>> priority_experts) const;
+    /// W114-C: Non-blocking posix_fadvise(POSIX_FADV_WILLNEED) for top-N dynamic-priority non-VRAM experts at decode entry (ZeroSwapRewarmGate-guarded).
+    uint64_t advise_decode_entry_dynamic_priority(size_t max_experts = 64) const;
     bool pc_lock_ready() const;
     bool is_pc_lock_hot(int64_t layer, int64_t expert) const;
     /// Wave 8 Agent 03: Evict strictly cold Prefill pages (inner full pages via MADV_DONTNEED +
@@ -1161,7 +1166,7 @@ public:
     /// Wave 8 Agent 03: Evict cold Prefill pages and launch asynchronous MADV_WILLNEED background
     /// re-warming of hot non-VRAM Decode experts sized dynamically to `MemTotal - RSS - 1.5 GiB`
     /// under strict Zero-Swap gating (`pswpout delta == 0`).
-    void start_post_prefill_rewarm_async(const char* context = nullptr) const;
+    void start_post_prefill_rewarm_async(const char* context = nullptr, bool skip_evict = false) const;
     /// Wave 8 Agent 03: Cancel and join any in-flight background re-warming thread (safe before unmap/close).
     void stop_pc_lock_rewarm() const;
     /// Wave 8 Agent 03: Query Linux `mincore()` residency across all hot non-VRAM Decode experts.
@@ -1237,6 +1242,10 @@ public:
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     /// CS-T: the GGUF in place assembles the missed experts on `fetch_threads_` threads.
     void prefetch(int64_t layer, const int64_t* experts, int64_t n) override;
+    /// W125: thread-safe zero-copy prefetch for ver_pp (100%-resident mmap via tl_zc_state, pread only uncached).
+    void prefetch_zc(int64_t layer, const int64_t* experts, int64_t n);
+    /// W127: thread-safe blob lookup for ver_pp (resident_blob / override / staged_blob; skips ver's cold_layer_ptrs_).
+    const uint8_t* staged_blob_pp(int64_t layer, int64_t expert);
     int64_t prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) override;
     int64_t wait_landed(int64_t layer, const int64_t* experts, int64_t n, uint8_t* state) override;
     void prefetch_end() override;
@@ -1683,6 +1692,9 @@ private:
     mutable std::thread pc_lock_thread_;
     mutable std::atomic<bool> pc_lock_cancel_{false};
     mutable std::atomic<bool> pc_lock_active_{false};
+    mutable std::vector<std::pair<int32_t, int32_t>> pc_lock_dynamic_priority_;
+    mutable std::atomic<int64_t> pc_lock_evict_cursor_{0};
+    mutable std::atomic<uint64_t> last_decode_entry_willneed_bytes_{0};
     uint64_t pc_lock_advise_willneed(int64_t layer, int64_t expert) const;
     pc_lock::MincoreResidency pc_lock_expert_residency(int64_t layer, int64_t expert) const;
 };

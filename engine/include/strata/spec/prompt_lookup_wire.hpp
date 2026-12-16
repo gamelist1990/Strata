@@ -486,7 +486,8 @@ inline HybridLookupDraft fuse_prompt_lookup_with_dflash2(
         LookupCandidate& c = rcands[i];
         if (c.len <= 0 || c.match_len < eff_min_match) continue;
         const bool agrees0 = (k_df2 > 0 && c.tok[0] == df2_tok[0]);
-        const int safe_len = lookup_precision_safe_len(c, hist_len, agrees0, cfg.precision);
+        const double df2_p0_root = (k_df2 > 0 && df2_prob != nullptr) ? (double) df2_prob[0] : -1.0;
+        const int safe_len = lookup_precision_safe_len(c, hist_len, agrees0, cfg.precision, df2_p0_root);
         if (safe_len <= 0) { c.len = 0; continue; }
         c.len = safe_len;
         if (agrees0) {
@@ -511,14 +512,16 @@ inline HybridLookupDraft fuse_prompt_lookup_with_dflash2(
     // 1a) Consensus root hit (agrees with DFlash2[0] and extends past DFlash2 or matches strongly)
     if (best_agree >= 0) {
         const LookupCandidate& c = rcands[best_agree];
-        if (c.len > k_df2 || (k_df2 == 0 && c.len >= 2)) {
+        const bool w107_root_low_conf = (k_df2 > 0 && df2_prob != nullptr && df2_prob[0] < 0.40f &&
+                                         c.match_len >= 6 && c.distinct_conts == 1);
+        if (c.len > k_df2 || (k_df2 == 0 && c.len >= 2) || (w107_root_low_conf && c.len >= 3)) {
             int raw_take = std::min(c.len, cap);
             // Count how many leading tokens match DFlash2 so lookup_tail accurately counts added drafts
             int shared = 0;
             while (shared < k_df2 && shared < raw_take && df2_tok[shared] == c.tok[shared]) ++shared;
             const int tail = clamp_tail_for_match(raw_take - shared, c.match_len);
             const int take = shared + tail;
-            if (take > k_df2 || (k_df2 == 0 && take >= 2)) {
+            if (take > k_df2 || (k_df2 == 0 && take >= 2) || (w107_root_low_conf && take >= 3)) {
                 out.active = true;
                 out.root_override = true;
                 out.df2_prefix = shared;
@@ -536,7 +539,9 @@ inline HybridLookupDraft fuse_prompt_lookup_with_dflash2(
     if (best_override >= 0) {
         const LookupCandidate& c = rcands[best_override];
         const int take = clamp_tail_for_match(std::min(c.len, cap), c.match_len);
-        if (take >= 2 && (k_df2 == 0 || take >= std::max(3, k_df2) || c.match_len >= eff_override_min + 2)) {
+        const bool w107_ovr_low_conf = (k_df2 > 0 && df2_prob != nullptr && df2_prob[0] < 0.40f &&
+                                        c.match_len >= 6 && c.distinct_conts == 1 && take >= 3);
+        if (take >= 2 && (k_df2 == 0 || take >= std::max(3, k_df2) || c.match_len >= eff_override_min + 2 || w107_ovr_low_conf)) {
             out.active = true;
             out.root_override = true;
             out.df2_prefix = 0;
@@ -553,10 +558,10 @@ inline HybridLookupDraft fuse_prompt_lookup_with_dflash2(
     //    Bypasses T < room starvation & DraftPolicy::chain probability-product veto.
     //    Scans pref = k_df2 down to 1 (<=7 O(1) hash probes, ~0.5 us) to catch any
     //    mid-draft entry into a 32K prompt span even if later DFlash2 drafts diverged.
-    if (k_df2 > 0 && k_df2 < cap) {
+    if (k_df2 > 0 && cap >= 2) {
         int best_pref = 0;
         LookupCandidate best_cand{};
-        for (int pref = k_df2; pref >= 1; --pref) {
+        for (int pref = std::min(k_df2, cap - 1); pref >= 1; --pref) {
             if (df2_prob != nullptr && df2_prob[pref - 1] < cfg.chain_prefix_min_p && pref < k_df2) continue;
             const int remain = cap - pref;
             if (remain <= 0) continue;
@@ -564,10 +569,14 @@ inline HybridLookupDraft fuse_prompt_lookup_with_dflash2(
             const int nm = sfx.propose_multi_after(df2_tok, pref, remain, 2, mc, eff_chain_min);
             if (nm > 0 && mc[0].len > 0) {
                 const bool agrees_next = (pref < k_df2 && mc[0].tok[0] == df2_tok[pref]);
-                const int safe_l = lookup_precision_safe_len(mc[0], hist_len + (size_t) pref, agrees_next, cfg.precision);
+                const double df2_p_next = (pref < k_df2 && df2_prob != nullptr) ? (double) df2_prob[pref] : -1.0;
+                const int safe_l = lookup_precision_safe_len(mc[0], hist_len + (size_t) pref, agrees_next, cfg.precision, df2_p_next);
                 if (safe_l <= 0) continue;
                 const int eff_add = clamp_tail_for_match(std::min(safe_l, remain), mc[0].match_len);
-                if (eff_add <= 0 || pref + eff_add <= k_df2) continue;
+                const bool w107_chain_low_conf = (pref < k_df2 && df2_prob != nullptr && df2_prob[pref] < 0.40f &&
+                                                  mc[0].match_len >= 6 && mc[0].distinct_conts == 1 &&
+                                                  eff_add >= 3 && (pref + eff_add) >= 3);
+                if (eff_add <= 0 || (pref + eff_add <= k_df2 && !w107_chain_low_conf)) continue;
                 if (best_cand.len == 0 || (pref + eff_add > best_pref + best_cand.len) ||
                     (pref + eff_add == best_pref + best_cand.len && mc[0].match_len > best_cand.match_len)) {
                     best_pref = pref;

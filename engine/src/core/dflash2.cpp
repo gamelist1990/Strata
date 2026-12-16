@@ -2055,6 +2055,32 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
             break;
         }
     }
+    // W107 Patch C: Preserve live (or stashed) ring & log chunks on batch-slot handback when
+    // cur_.hist is a strict near-complete prefix of ids[0..resume] (missing only the final <= 64
+    // emitted tokens of a finished slot), avoiding a full 2046-row ring invalidation.
+    if (!covered) {
+        const int64_t cur_lcp = lcp_of(cur_.hist);
+        if (cur_lcp == (int64_t) cur_.hist.size() && cur_lcp >= 64 && resume > cur_lcp && (resume - cur_lcp) <= 64) {
+            cur_.hist.insert(cur_.hist.end(), ids + cur_lcp, ids + resume);
+            covered = true;
+        }
+    }
+    if (!covered) {
+        for (size_t i = stash_.size(); i-- > 0;) {
+            const int64_t slcp = lcp_of(stash_[i].hist);
+            if (slcp == (int64_t) stash_[i].hist.size() && slcp >= 64 && resume > slcp && (resume - slcp) <= 64) {
+                Lineage got = std::move(stash_[i]);
+                stash_.erase(stash_.begin() + (std::ptrdiff_t) i);
+                stash_push(std::move(cur_));
+                cur_ = std::move(got);
+                cur_.hist.insert(cur_.hist.end(), ids + slcp, ids + resume);
+                invalidate_ring();
+                covered = swapped = true;
+                ++ring_stats.stash_hits;
+                break;
+            }
+        }
+    }
     if (!covered) {   // another conversation: the live lineage is parked, this one starts empty
         stash_push(std::move(cur_));
         cur_ = Lineage{};

@@ -1036,6 +1036,11 @@ inline bool pipe_48_enabled_w49() noexcept {
     return pipe_48_enabled_w49(w44_env, w49_env, total_mib);
 }
 
+inline bool pipe_64_enabled_w98() noexcept {
+    static const bool on = parse_env_bool(std::getenv("STRATA_W44_PF_PIPE_64"), false);
+    return on;
+}
+
 // W52-PF-KVG-LO-CLAMP: Clamp Prefill loan upper bound to kvg.lo when kvg.on && kvg.from_cache
 // so sp never touches unmapped VMM slots [kvg.lo .. xcache.slots() - 1].
 inline constexpr int64_t clamp_loan_ceil_slots(int64_t cache_slots,

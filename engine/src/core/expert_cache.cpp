@@ -904,6 +904,46 @@ int64_t ExpertCache::vmm_prefill_yield_chunks(int64_t release_chunks, int64_t mi
     return drop;
 }
 
+int64_t ExpertCache::vmm_prefill_yield_more_chunks(int64_t release_chunks, int64_t min_slot, int64_t max_slot,
+                                                   std::vector<int32_t>& evicted, std::string& err) {
+    if (prefill_yielded_chunks_ <= 0) {
+        return vmm_prefill_yield_chunks(release_chunks, min_slot, max_slot, evicted, err);
+    }
+    (void) err;
+    if (!vmm_ || base_ == nullptr || release_chunks <= 0) return 0;
+    const uint64_t G = vmm_granularity();
+    if (G == 0) return 0;
+    const int64_t lo_slot = std::clamp<int64_t>(min_slot, 0, slots_);
+    const int64_t hi_slot = std::clamp<int64_t>(max_slot, 0, slots_);
+    if (hi_slot <= lo_slot) return 0;
+    int64_t c_floor = std::max<int64_t>(0, (int64_t) ((slot_offset(lo_slot) + G - 1) / G));
+    const int64_t c_hi_cap = std::min<int64_t>(vmm_->chunks(), (int64_t) (slot_offset(hi_slot) / G));
+    // Extend downward contiguously from prefill_yielded_c_lo_ so [prefill_yielded_c_lo_, prefill_yielded_c_hi_)
+    // remains a single contiguous unmapped range for 100% post-prefill restore.
+    const int64_t c_ceil = std::min<int64_t>(prefill_yielded_c_lo_, c_hi_cap);
+    if (c_ceil <= c_floor) return 0;
+    int64_t c_lo = c_ceil;
+    while (c_lo > c_floor && (c_ceil - c_lo) < release_chunks && vmm_->mapped(c_lo - 1)) {
+        --c_lo;
+    }
+    const int64_t drop = c_ceil - c_lo;
+    if (drop <= 0) return 0;
+    const uint64_t byte_lo = (uint64_t) c_lo * G;
+    const uint64_t byte_hi = (uint64_t) c_ceil * G;
+    for (size_t i = 0; i < residency_.size(); ++i) {
+        const int32_t s = residency_[i];
+        if (s >= 0 && s < slots_ && slot_offset(s) < byte_hi && slot_offset(s + 1) > byte_lo) {
+            evicted.push_back((int32_t) i);
+            residency_[i] = kNotResident;
+        }
+    }
+    (void) cudaDeviceSynchronize();
+    vmm_->unmap_range(c_lo, c_ceil);
+    prefill_yielded_c_lo_ = c_lo;
+    prefill_yielded_chunks_ = std::max<int64_t>(0, prefill_yielded_c_hi_ - prefill_yielded_c_lo_);
+    return drop;
+}
+
 int64_t ExpertCache::vmm_prefill_yield_chunks(int64_t release_chunks, std::vector<int32_t>& evicted, std::string& err) {
     return vmm_prefill_yield_chunks(release_chunks, std::max<int64_t>(0, slots_ / 2), slots_, evicted, err);
 }

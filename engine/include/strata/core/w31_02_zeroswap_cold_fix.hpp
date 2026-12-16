@@ -117,7 +117,12 @@ inline bool should_trigger_memfree_low(uint64_t mem_avail_bytes, uint64_t mem_fr
     if (!cfg.enabled || mem_free_bytes == 0) return false;
     if (cfg.w33_01_fix) {
         const bool c8_guard = strata::core::w36_decode::c8_pswpout_guard_enabled();
-        const uint64_t eff_crit_floor = c8_guard
+        // W107 Patch B: Gate kC8MemFreeCritFloorBytes (320 MiB) behind MemAvailable < 4 GiB
+        // so high-MemAvailable states (e.g. 5077 MiB) never false-trigger cold-trim, while
+        // keeping the unconditional pre-kswapd cliff at w33_memfree_crit_floor_bytes (128 MiB).
+        constexpr uint64_t kW107C8CritAvailGateBytes = 4096ull << 20;  // 4 GiB
+        const bool c8_crit_active = c8_guard && (mem_avail_bytes == 0 || mem_avail_bytes < kW107C8CritAvailGateBytes);
+        const uint64_t eff_crit_floor = c8_crit_active
             ? std::max<uint64_t>(cfg.w33_memfree_crit_floor_bytes, strata::core::w36_decode::kC8MemFreeCritFloorBytes)
             : cfg.w33_memfree_crit_floor_bytes;
         const uint64_t eff_avail_ceil = c8_guard

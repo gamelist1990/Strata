@@ -72,10 +72,16 @@ inline bool w48_pf_1sc_enabled() noexcept {
     return on;
 }
 
+inline bool w102_vram_q8_loan_enabled() noexcept {
+    static const bool on = w29_01_flag_on("STRATA_W102_VRAM_Q8_LOAN", true);
+    return on;
+}
+
 inline int64_t w29_01_vmm_yield_max_chunks(bool w48_1sc_on, const char* env_val) noexcept {
     if (!w29_01_vmm_prefill_yield_enabled()) return 0;
-    const int64_t def_chunks = w48_1sc_on ? 264 : 44;
-    const int64_t max_cap = w48_1sc_on ? 280 : 128;
+    const bool w102_on = w102_vram_q8_loan_enabled();
+    const int64_t def_chunks = w48_1sc_on ? (w102_on ? 320 : 264) : 44;
+    const int64_t max_cap = w48_1sc_on ? (w102_on ? 352 : 280) : 128;
     int64_t req = def_chunks;
     if (env_val != nullptr && env_val[0] != '\0') {
         char* end = nullptr;

@@ -2454,6 +2454,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
             if (mt < 2) return -1;
             return std::max(a0, n - mt);
         };
+        bool any_read_call = false;
         for (const int64_t to : cuts) {
             if (to <= at) continue;
             err.clear();
@@ -2474,6 +2475,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
             const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
             const auto tsp = Clock::now();
             pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+            if (read_to > at && !win) any_read_call = true;
             const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_context.read(at, to, err));
             if (sp_ok) pp_exact = true;
             if (trace) {
@@ -2527,6 +2529,31 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
             if (trace && to == message_at)
                 std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                              (long long) message_at, (long long) (turn_at - message_at));
+        }
+        // W113-A: If lead had 0 new tokens to read (e.g. solo->batch promotion after anchor save or full KV hit),
+        // still execute co_run() for queued BCO / peeked BGEN followers so they coalesce into one run_multi suffix pass.
+        if (!cancelled && !any_read_call && admit_slot >= 0 && !co_set.empty() && req_imgs.empty()) {
+            err.clear();
+            if (!lend(1024, err, 0)) {
+                std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                return 1;
+            }
+            const bool co_only_ok = read_context.read(at, at, err);
+            if (!co_only_ok && nf_hit) {
+                cancelled = true;
+            } else if (!co_only_ok) {
+                if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
+                    std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                    std::printf("ERR %s\n", err.c_str());
+                    if (cudaPeekAtLastError() != cudaSuccess) {
+                        std::fflush(stdout);
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
+                    return 1;
+                }
+                cancelled = true;
+            }
         }
         if (!refill(err)) {
             std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());

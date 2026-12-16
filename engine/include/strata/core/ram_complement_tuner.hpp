@@ -23,7 +23,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kConstrainedHostThresholdBytes = 24ull * kGiB;
 constexpr uint64_t kSmallConstrainedHostThresholdBytes = 17ull * kGiB;
-constexpr uint64_t kSmallHostMaxComplementBytes = 4198ull * kMiB;      // 4.10 GiB cap on <=17 GiB hosts (W50)
+constexpr uint64_t kSmallHostMaxComplementBytes = 3840ull * kMiB;  // W110-A: 3.75 GiB cap on <=17 GiB hosts for zero pswpout on Q3_K 32K      // 4.10 GiB cap on <=17 GiB hosts (W50)
 // Wave 14 Agent 02: Hard >= 1.8 GiB (1844 MiB) runtime MemAvailable guard + startup/prefill reserves
 // guaranteeing pswpout delta == 0 across B=2..8 on 14.4 GiB hosts.
 constexpr uint64_t kHardRuntimeFloorBytes = 1844ull * kMiB;             // 1.80 GiB hard floor
@@ -137,7 +137,7 @@ struct TunerConfig {
         c.small_host_max_complement_bytes =
             (explicit_max_comp != nullptr && *explicit_max_comp != '\0')
                 ? c.max_complement_bytes
-                : env_u64_allow_zero("STRATA_RAM_SMALL_HOST_COMPLEMENT_MAX_MIB", 4198ull) * kMiB;
+                : env_u64_allow_zero("STRATA_RAM_SMALL_HOST_COMPLEMENT_MAX_MIB", 3840ull) * kMiB;
         c.safety_margin_bytes = env_u64("STRATA_RAM_COMPLEMENT_MARGIN_MIB", 32ull) * kMiB;
         c.pin_step_bytes = env_u64("STRATA_RAM_PIN_STEP_MIB", 256ull) * kMiB;
         c.auto_adapt2 = env_bool("STRATA_RAM_ADAPT_AUTO", true);
@@ -1391,7 +1391,24 @@ inline bool w48_should_trigger_early_memfree_low(uint64_t mem_total_bytes,
                                                  uint64_t pswpout_delta = 0) noexcept {
     if (!cfg.enabled || cfg.memfree_trigger_bytes == 0) return false;
     if (mem_total_bytes == 0 || mem_total_bytes >= kConstrainedHostThresholdBytes) return false;
-    if (pswpout_delta == 0) {
+    // W109-A: Match W108 zeroswap_guard_v2 MemAvail >= 2560 MiB suppression + < 16 MiB (4096 pages)
+    // pswpout jitter gate at MemAvail >= 2048 MiB, preserving the unconditional safety cliff
+    // (MemFree < 128 MiB or MemAvail < 1024 MiB).
+    constexpr uint64_t kW109SwapJitterAvailBytes = 2048ull * kMiB;
+    constexpr uint64_t kW109SwapJitterMinPages = (16ull * kMiB) / 4096ull;
+    constexpr uint64_t kW109SuppressAvailBytes = 2560ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemFreeBytes = 128ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemAvailBytes = 1024ull * kMiB;
+    const bool safety_cliff =
+        (mem_free_bytes > 0 && mem_free_bytes < kW109SafetyCliffMemFreeBytes) ||
+        (mem_avail_bytes > 0 && mem_avail_bytes < kW109SafetyCliffMemAvailBytes);
+    const uint64_t eff_pswpout_delta =
+        (!safety_cliff && mem_avail_bytes >= kW109SwapJitterAvailBytes &&
+         pswpout_delta < kW109SwapJitterMinPages)
+            ? 0ull
+            : pswpout_delta;
+    if (!safety_cliff && eff_pswpout_delta == 0) {
+        if (mem_avail_bytes >= kW109SuppressAvailBytes) return false;
         if (mem_avail_bytes > 0 && cfg.memavail_ceiling_bytes > 0 &&
             mem_avail_bytes >= cfg.memavail_ceiling_bytes) {
             return false;
@@ -1409,7 +1426,25 @@ inline bool w48_should_suppress_memfree_low(uint64_t mem_avail_bytes,
                                             uint64_t mem_free_bytes,
                                             const W48ZeroSwapEarlyConfig& cfg,
                                             uint64_t pswpout_delta = 0) noexcept {
-    if (pswpout_delta > 0) return false;
+    // W109-A: Match W108 zeroswap_guard_v2 MemAvail >= 2560 MiB suppression + < 16 MiB (4096 pages)
+    // pswpout jitter gate at MemAvail >= 2048 MiB, while never suppressing at the safety cliff
+    // (MemFree < 128 MiB or MemAvail < 1024 MiB).
+    constexpr uint64_t kW109SwapJitterAvailBytes = 2048ull * kMiB;
+    constexpr uint64_t kW109SwapJitterMinPages = (16ull * kMiB) / 4096ull;
+    constexpr uint64_t kW109SuppressAvailBytes = 2560ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemFreeBytes = 128ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemAvailBytes = 1024ull * kMiB;
+    const bool safety_cliff =
+        (mem_free_bytes > 0 && mem_free_bytes < kW109SafetyCliffMemFreeBytes) ||
+        (mem_avail_bytes > 0 && mem_avail_bytes < kW109SafetyCliffMemAvailBytes);
+    if (safety_cliff) return false;
+    const uint64_t eff_pswpout_delta =
+        (mem_avail_bytes >= kW109SwapJitterAvailBytes &&
+         pswpout_delta < kW109SwapJitterMinPages)
+            ? 0ull
+            : pswpout_delta;
+    if (eff_pswpout_delta > 0) return false;
+    if (mem_avail_bytes >= kW109SuppressAvailBytes) return true;
     const uint64_t avail_ceil = cfg.memavail_ceiling_bytes > 0 ? cfg.memavail_ceiling_bytes : (5632ull * kMiB);
     if (mem_avail_bytes >= avail_ceil) return true;
     if (!cfg.enabled) {

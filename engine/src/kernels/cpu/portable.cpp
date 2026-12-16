@@ -157,16 +157,17 @@ void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, fl
     unsupported("the AVX-2 IQ4_NL kernel");
 }
 void q8k_quant_avx2(const float*, void*, int64_t) { unsupported("the AVX-2 Q8_K quantizer"); }
+void q8k_quant_avx512(const float*, void*, int64_t) { unsupported("the AVX-512 Q8_K quantizer"); }
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 k-quant kernel");
 }
 void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 k-quant kernel");
 }
-void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 k-quant kernel");
 }
-void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, bool) {
     unsupported("the AVX-512 k-quant kernel");
 }
 void bf16_rows_dot_multi_avx1(const uint16_t*, int, int, const float*, int, float*) {

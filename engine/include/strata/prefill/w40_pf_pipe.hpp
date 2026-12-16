@@ -21,6 +21,7 @@ inline constexpr int kMaxSubRouteEvs = 32;
 inline constexpr int32_t kDefaultRollingPredmaCap = 48;
 inline constexpr int kStageGrpBase = 32;
 inline constexpr int kStageGrp48 = 48;
+inline constexpr int kStageGrp64 = 64;
 
 inline bool parse_env_bool_default_on(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -45,8 +46,16 @@ inline bool pipe_48_enabled() noexcept {
     return on;
 }
 
-inline int stage_grp_size(bool pipe48 = pipe_48_enabled()) noexcept {
-    return pipe48 ? kStageGrp48 : kStageGrpBase;
+inline bool pipe_64_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_W44_PF_PIPE_64");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline int stage_grp_size(bool pipe48 = pipe_48_enabled(), bool pipe64 = pipe_64_enabled()) noexcept {
+    return pipe64 ? kStageGrp64 : (pipe48 ? kStageGrp48 : kStageGrpBase);
 }
 
 /// Computes the Rolling Pre-DMA slot cap within existing `m.stage_dev[0..stage_n)` (+0 B VRAM).

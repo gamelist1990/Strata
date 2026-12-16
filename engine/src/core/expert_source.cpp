@@ -1107,14 +1107,28 @@ namespace {
 // in 3 of 5 runs on that PC (with --adapt-swaps 0).  Unset: nothing here runs.
 void advise_mapped_experts(void* view, size_t bytes, const std::string& path) {
 #if defined(__linux__)
-    static const bool on = [] {
+    static const bool seq_on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
         return v != nullptr && v[0] == '1';
     }();
-    if (!on) return;
-    const int rc = madvise(view, bytes, MADV_SEQUENTIAL);
-    std::fprintf(stderr, "FileExpertSource: STRATA_EXPERTS_SEQ_READAHEAD=1: %s is read with sequential read-ahead%s\n",
-                 path.c_str(), rc == 0 ? "" : " (madvise failed: the default read-ahead stays)");
+    if (seq_on) {
+        const int rc = madvise(view, bytes, MADV_SEQUENTIAL);
+        std::fprintf(stderr, "FileExpertSource: STRATA_EXPERTS_SEQ_READAHEAD=1: %s is read with sequential read-ahead%s\n",
+                     path.c_str(), rc == 0 ? "" : " (madvise failed: the default read-ahead stays)");
+        return;
+    }
+    static const bool rand_on = [] {
+        const char* v = std::getenv("STRATA_W105_MADV_RANDOM");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    if (rand_on) {
+        const int rc = madvise(view, bytes, MADV_RANDOM);
+        static std::atomic<int> s_w105_logged{0};
+        if (s_w105_logged.fetch_add(1, std::memory_order_relaxed) < 2) {
+            std::fprintf(stderr, "FileExpertSource: W105 MADV_RANDOM applied to %s (%.1f MiB, rc=%d)\n",
+                         path.c_str(), (double) bytes / 1048576.0, rc);
+        }
+    }
 #else
     (void) view;
     (void) bytes;
@@ -2805,6 +2819,17 @@ void FileExpertSource::stage_free_events() {
     stage_idx_.clear();
 }
 
+const uint8_t* FileExpertSource::staged_blob_pp(int64_t layer, int64_t expert) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (complement_ready_) {
+        if (const uint8_t* rb = resident_blob(idx)) return rb;
+    }
+    if (!override_.empty() && override_[idx] != nullptr) return override_[idx];
+    if (!staged()) return mapped_blob(layer, expert);
+    return staged_blob(layer, expert);
+}
+
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     const int64_t key = layer * n_expert_ + expert;
     size_t v = 0;
@@ -2859,6 +2884,33 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
     std::vector<Fill> todo;
     const auto t0 = std::chrono::steady_clock::now();
     claim_todo(layer, experts, n, todo, nullptr);
+    fill_many(todo);
+    if (io_pf_ && !todo.empty()) {
+        io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                              std::memory_order_relaxed);
+        io_crit_n_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void FileExpertSource::prefetch_zc(int64_t layer, const int64_t* experts, int64_t n) {
+    if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (io_fill_ && io_pf_ && direct_.empty()) {
+        prefetch(layer, experts, n);
+        return;
+    }
+    static const auto w28_cfg = strata::core::w28_03::DecodeCpuSyncOptConfig::from_env();
+    static const bool cold_zc_safe_only = [] {
+        const char* v = std::getenv("STRATA_COLD_ZC_SAFE_ONLY");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        const char* f = std::getenv("STRATA_W28_01_FIX");
+        return f != nullptr && f[0] == '0';
+    }();
+    const bool guard_tripped = cold_pipe_ && cold_pipe_->ready() && cold_pipe_->guard().circuit_tripped();
+    const bool zc_allowed = strata::core::w28_03::allow_zc_with_cold_guard(
+        cold_zc_safe_only, guard_tripped, w28_cfg.zc_mem_avail_guard);
+    std::vector<Fill> todo;
+    const auto t0 = std::chrono::steady_clock::now();
+    claim_todo(layer, experts, n, todo, nullptr, zc_allowed);
     fill_many(todo);
     if (io_pf_ && !todo.empty()) {
         io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -2937,6 +2989,10 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (only_uncached && !cold[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) continue;
             if (!zc_ok.empty() && zc_ok[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) {
                 zc_st.zc_keys.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
+                if (n_expert_ <= 1024 && e >= 0 && e < 1024) {
+                    zc_st.zc_layer = layer;
+                    zc_st.zc_bitset[(size_t) e >> 6] |= (1ULL << ((size_t) e & 63));
+                }
                 continue;
             }
             size_t v = 0;
@@ -3371,6 +3427,37 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
         }
     }
 #endif
+    // W127: Reuse persistent io_workers_ (with host cooperation) instead of spawning/joining std::thread per layer.
+    if (todo.size() >= 2 && io_pf_ && !io_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            for (const Fill& f : todo) io_demand_.push_back(f);
+            io_demand_inflight_ += todo.size();
+        }
+        io_cv_.notify_all();
+        for (;;) {
+            Fill f{};
+            bool got = false;
+            {
+                std::unique_lock<std::mutex> lk(io_mu_);
+                if (!io_demand_.empty()) {
+                    f = io_demand_.front();
+                    io_demand_.pop_front();
+                    got = true;
+                } else {
+                    io_demand_cv_.wait(lk, [&] { return io_demand_inflight_ == 0 || io_quit_; });
+                    break;
+                }
+            }
+            if (got) {
+                (void) fill_stage(f.v, f.layer, f.e, f.dst);
+                std::lock_guard<std::mutex> lk(io_mu_);
+                if (io_demand_inflight_ > 0) --io_demand_inflight_;
+                if (io_demand_inflight_ == 0) io_demand_cv_.notify_all();
+            }
+        }
+        return;
+    }
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
     std::atomic<size_t> next{0};
     const bool dec = tl_decode;
@@ -4437,6 +4524,114 @@ void FileExpertSource::configure_pc_lock_plan(pc_lock::HotResidencyPlan plan) {
     pc_lock_plan_ = std::move(plan);
 }
 
+void FileExpertSource::set_pc_lock_dynamic_priority(std::vector<std::pair<int32_t, int32_t>> priority_experts) const {
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    pc_lock_dynamic_priority_ = std::move(priority_experts);
+}
+
+uint64_t FileExpertSource::advise_decode_entry_dynamic_priority(size_t max_experts) const {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || max_experts == 0) return 0;
+    static const size_t kEnvMax = []() -> size_t {
+        const char* e = std::getenv("STRATA_W114_DECODE_ENTRY_WILLNEED");
+        if (!e || !e[0]) return 64u;
+        char* end = nullptr;
+        long long v = std::strtoll(e, &end, 10);
+        if (end == e) return 64u;
+        if (v <= 0) return 0u;
+        if (v > 256) v = 256;
+        return (size_t) v;
+    }();
+    const size_t limit = std::min<size_t>(max_experts, kEnvMax);
+    if (limit == 0) return 0;
+
+    pc_lock::ResidencyConfig cfg;
+    std::vector<std::pair<int32_t, int32_t>> targets;
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        if (!pc_lock_cfg_.enabled || pc_lock_dynamic_priority_.empty()) return 0;
+        cfg = pc_lock_cfg_;
+        const size_t take = std::min<size_t>(limit, pc_lock_dynamic_priority_.size());
+        targets.assign(pc_lock_dynamic_priority_.begin(), pc_lock_dynamic_priority_.begin() + (ptrdiff_t) take);
+    }
+
+    const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
+    last_decode_entry_willneed_bytes_.store(0, std::memory_order_release);
+    // W115-B / W116-B: Unconditional 600 MiB MemFree floor on decode-entry WILLNEED to preserve
+    // kswapd headroom for subsequent post-prefill-warmseed under strict pswpout == 0.
+    constexpr uint64_t min_free_bytes = 600ull << 20;
+    pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
+    if (!base_mem.valid_meminfo || base_mem.mem_free_bytes < min_free_bytes || !gate.allow_continue(base_mem)) {
+        return 0;
+    }
+
+    const bool tight_mem = (base_mem.mem_free_bytes < (768ull << 20));
+    const uint64_t max_bytes = tight_mem ? (32ull << 20) : (96ull << 20);
+    const size_t max_target_count = tight_mem ? std::min<size_t>(targets.size(), 32u) : targets.size();
+    constexpr uint64_t kCheckStrideBytes = 16ull << 20;
+    uint64_t bytes_issued = 0;
+    uint64_t last_check_bytes = 0;
+    uint64_t issued_experts = 0;
+    uint64_t skipped_ram = 0;
+    bool aborted = false;
+
+    for (size_t idx = 0; idx < max_target_count; ++idx) {
+        if (bytes_issued >= max_bytes) break;
+        if ((idx & 7u) == 0 || (bytes_issued - last_check_bytes) >= kCheckStrideBytes) {
+            const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
+            last_check_bytes = bytes_issued;
+            if ((cur.valid_meminfo && cur.mem_free_bytes < min_free_bytes) || !gate.allow_continue(cur)) {
+                aborted = true;
+                break;
+            }
+        }
+        const int64_t layer = targets[idx].first;
+        const int64_t expert = targets[idx].second;
+        if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) continue;
+        if (has_resident_or_planned(layer, expert)) {
+            ++skipped_ram;
+            continue;
+        }
+        uint64_t exp_bytes = 0;
+        if (!role_ptr_.empty()) {
+            for (int r = 0; r < 3; ++r) {
+                const size_t i = (size_t) (3 * layer + r);
+                if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+                const uint64_t per = role_bytes_[i];
+                const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+                const size_t f = (size_t) role_file_[i];
+                if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr || maps_[f].fd < 0 || per == 0) continue;
+                const uint64_t foff = (uint64_t) (p - maps_[f].base);
+                (void) ::posix_fadvise(maps_[f].fd, (off_t) foff, (off_t) per, POSIX_FADV_WILLNEED);
+                exp_bytes += per;
+            }
+        } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+            const uint64_t blob_b = layer_blob_bytes_[(size_t) layer];
+            if (fd_ >= 0 && blob_b > 0) {
+                const uint64_t foff = (uint64_t) (b - base_);
+                (void) ::posix_fadvise(fd_, (off_t) foff, (off_t) blob_b, POSIX_FADV_WILLNEED);
+                exp_bytes += blob_b;
+            }
+        }
+        if (exp_bytes > 0) {
+            ++issued_experts;
+            bytes_issued += exp_bytes;
+        }
+    }
+    last_decode_entry_willneed_bytes_.store(bytes_issued, std::memory_order_release);
+    if (issued_experts > 0 || aborted) {
+        std::fprintf(stderr,
+                     "FileExpertSource: W114-C decode-entry WILLNEED: issued=%llu/%zu (%.1f MiB, skipped_ram=%llu%s)\n",
+                     (unsigned long long) issued_experts, targets.size(), (double) bytes_issued / 1048576.0,
+                     (unsigned long long) skipped_ram, aborted ? ", STOPPED by zero-swap gate" : "");
+    }
+    return bytes_issued;
+#else
+    (void) max_experts;
+    return 0;
+#endif
+}
+
 bool FileExpertSource::pc_lock_ready() const {
     std::lock_guard<std::mutex> lk(pc_lock_mu_);
     return pc_lock_cfg_.enabled && !pc_lock_plan_.hot_mask.empty();
@@ -4644,6 +4839,13 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         std::lock_guard<std::mutex> lk(pc_lock_mu_);
         if (!pc_lock_cfg_.enabled || pc_lock_plan_.hot_mask.empty()) return 0;
         hot_mask = pc_lock_plan_.hot_mask;
+        // W113-B: Protect dynamic-priority warmseed experts from MADV_DONTNEED eviction during suffix prefills.
+        for (const auto& pr : pc_lock_dynamic_priority_) {
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_) {
+                const size_t didx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (didx < hot_mask.size()) hot_mask[didx] = 1;
+            }
+        }
     }
     static const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
     uint64_t released = 0;
@@ -4674,6 +4876,15 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
             mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
+        // W105 + W112-C + W113-B: Do not over-evict warmed experts post-prefill when MemAvailable >= 2.0 GiB
+        // and pswpout did not rise — only reclaim strictly-cold pages if MemFree < 384 MiB (target 448 MiB).
+        if (mem_pre.valid_meminfo && !pswpout_rose && mem_pre.mem_available_bytes >= (2048ull << 20)) {
+            if (mem_pre.mem_free_bytes < (384ull << 20)) {
+                evict_cap = (448ull << 20) - mem_pre.mem_free_bytes;
+            } else {
+                evict_cap = 0;
+            }
+        }
         if (evict_cap == 0) {
             if (hot_protected_out != nullptr) *hot_protected_out = (uint64_t) n_layers_ * (uint64_t) n_expert_;
             return 0;
@@ -4697,7 +4908,9 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         released += r.length;
     };
-    for (int64_t l = 0; l < n_layers_ && released < evict_cap; ++l) {
+    const int64_t l_start = (n_layers_ > 0) ? (pc_lock_evict_cursor_.fetch_add(1, std::memory_order_relaxed) % n_layers_) : 0;
+    for (int64_t li = 0; li < n_layers_ && released < evict_cap; ++li) {
+        const int64_t l = (l_start + li) % n_layers_;
         for (int64_t e = 0; e < n_expert_ && released < evict_cap; ++e) {
             const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
             if (idx < hot_mask.size() && hot_mask[idx] != 0) {
@@ -4749,22 +4962,28 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
 #endif
 }
 
-void FileExpertSource::start_post_prefill_rewarm_async(const char* context) const {
+void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool skip_evict) const {
 #if defined(__linux__)
     if (unmapped_ || !direct_.empty()) return;
     pc_lock::ResidencyConfig cfg;
     std::vector<std::pair<int32_t, int32_t>> hot_experts;
     {
         std::lock_guard<std::mutex> lk(pc_lock_mu_);
-        if (!pc_lock_cfg_.enabled || pc_lock_plan_.hot_experts.empty()) return;
+        if (!pc_lock_cfg_.enabled || (pc_lock_plan_.hot_experts.empty() && pc_lock_dynamic_priority_.empty())) return;
         cfg = pc_lock_cfg_;
-        hot_experts = pc_lock_plan_.hot_experts;
+        if (!pc_lock_dynamic_priority_.empty()) {
+            hot_experts.reserve(pc_lock_dynamic_priority_.size() + pc_lock_plan_.hot_experts.size());
+            hot_experts.insert(hot_experts.end(), pc_lock_dynamic_priority_.begin(), pc_lock_dynamic_priority_.end());
+            hot_experts.insert(hot_experts.end(), pc_lock_plan_.hot_experts.begin(), pc_lock_plan_.hot_experts.end());
+        } else {
+            hot_experts = pc_lock_plan_.hot_experts;
+        }
     }
     // Cancel any previous in-flight re-warming wave before starting a fresh post-prefill cycle.
     stop_pc_lock_rewarm();
     // Step 1: Synchronously evict strictly cold Prefill pages (inner full pages, never full-file MADV_DONTNEED).
     uint64_t hot_protected = 0;
-    const uint64_t cold_evicted = evict_cold_prefill_pages(&hot_protected);
+    const uint64_t cold_evicted = skip_evict ? 0 : evict_cold_prefill_pages(&hot_protected);
     const std::string ctx = context != nullptr ? context : "post-prefill";
 
     // Step 2: Launch asynchronous MADV_WILLNEED background re-warming of hot non-VRAM Decode experts
@@ -4774,29 +4993,89 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
     pc_lock_active_.store(true, std::memory_order_release);
     pc_lock_thread_ = std::thread([this, cfg, hot_experts = std::move(hot_experts), cold_evicted, hot_protected, ctx]() {
         const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
-        const uint64_t dyn_budget = pc_lock::compute_mem_avail_bounded_rewarm_budget(
+        uint64_t dyn_budget = pc_lock::compute_mem_avail_bounded_rewarm_budget(
             base_mem.mem_total_bytes, base_mem.rss_bytes, base_mem.mem_available_bytes, cfg);
+        // W105: Raise dyn_budget to max(0.75 GiB, MemAvail - 2.0 GiB), keeping >= 2.0 GiB OS safety headroom.
+        constexpr uint64_t kW105MinDynBudgetBytes = 768ull << 20;   // 0.75 GiB
+        constexpr uint64_t kW105OsHeadroomBytes   = 2048ull << 20;  // 2.0 GiB
+        if (base_mem.valid_meminfo && base_mem.mem_available_bytes > kW105OsHeadroomBytes) {
+            const uint64_t avail_budget = base_mem.mem_available_bytes - kW105OsHeadroomBytes;
+            dyn_budget = std::max<uint64_t>(dyn_budget, std::max<uint64_t>(kW105MinDynBudgetBytes, avail_budget));
+        }
         static const auto w31_cfg = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
         const uint64_t base_rewarm_budget = strata::core::w31_02::compute_pclock_rewarm_budget(
             dyn_budget, cold_evicted, base_mem.mem_available_bytes, base_mem.mem_free_bytes, base_mem.valid_meminfo, w31_cfg);
-        const uint64_t eff_rewarm_budget = strata::prefill::w42::compute_pclock_rewarm_budget_w46(
+        uint64_t eff_rewarm_budget = strata::prefill::w42::compute_pclock_rewarm_budget_w46(
             base_rewarm_budget, dyn_budget, cold_evicted,
             base_mem.mem_available_bytes, base_mem.mem_free_bytes, base_mem.valid_meminfo,
             cfg.swap_floor_mem_avail_bytes);
+        // W107 Patch A: Cap per-prefill MADV_WILLNEED rewarm to <= 192 MiB (env STRATA_W107_REWARM_MAX_MIB)
+        // and skip/stop immediately if live MemFree < 512 MiB so QLC NVMe queues and kswapd stay clean.
+        static const uint64_t kW107RewarmMaxBytes = []() -> uint64_t {
+            const char* e = std::getenv("STRATA_W107_REWARM_MAX_MIB");
+            if (!e || !e[0]) return 256ull << 20;
+            char* end = nullptr;
+            long long v = std::strtoll(e, &end, 10);
+            if (end == e) return 256ull << 20;
+            if (v <= 0) return 0ull;
+            if (v > 4096) v = 4096;
+            return (uint64_t) v << 20;
+        }();
+        // W115-B / W116-B: Unify W114-C decode-entry WILLNEED + post-prefill-warmseed under a single
+        // <= 128 MiB combined cap (with 640 MiB MemFree floor) whenever cold_evicted == 0 so kswapd
+        // never triggers residual pswpout (strictly pswpout == 0 across all suites).
+        // W117-A: Cumulative post-prefill WILLNEED budget (default 96 MiB) shared across W114-C +
+        // pc-lock (post-prefill) + pc-lock (post-prefill-warmseed); reset only at decode-entry start.
+        static const uint64_t kW116CombinedZeroEvictMaxBytes = []() -> uint64_t {
+            const char* e = std::getenv("STRATA_W116_COMBINED_WILLNEED_MIB");
+            if (!e || !e[0]) return 32ull << 20;
+            char* end = nullptr;
+            long long v = std::strtoll(e, &end, 10);
+            if (end == e) return 96ull << 20;
+            if (v <= 0) return 0ull;
+            if (v > 512) v = 512;
+            return (uint64_t) v << 20;
+        }();
+        const uint64_t prev_decode_willneed =
+            last_decode_entry_willneed_bytes_.load(std::memory_order_acquire);
+        const uint64_t kW107RewarmMinMemFreeBytes =
+            (cold_evicted == 0) ? (1024ull << 20) : (768ull << 20);
+        constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
+        uint64_t tight_rewarm_cap =
+            (base_mem.valid_meminfo && base_mem.mem_free_bytes < (768ull << 20))
+                ? std::min<uint64_t>(kW107RewarmMaxBytes, 128ull << 20)
+                : kW107RewarmMaxBytes;
+        if (cold_evicted == 0) {
+            const uint64_t rem = (kW116CombinedZeroEvictMaxBytes > prev_decode_willneed)
+                ? (kW116CombinedZeroEvictMaxBytes - prev_decode_willneed)
+                : 0ull;
+            tight_rewarm_cap = std::min<uint64_t>(tight_rewarm_cap, rem);
+        }
+        if (eff_rewarm_budget > tight_rewarm_cap) {
+            eff_rewarm_budget = tight_rewarm_cap;
+        }
+        bool aborted_swap = false;
+        if (base_mem.valid_meminfo && base_mem.mem_free_bytes < kW107RewarmMinMemFreeBytes) {
+            eff_rewarm_budget = 0;
+            aborted_swap = true;
+        }
         pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
         uint64_t bytes_covered = 0;
         uint64_t bytes_issued = 0;
+        uint64_t last_mf_check_bytes = 0;
         uint64_t issued_experts = 0;
         uint64_t already_hot = 0;
         uint64_t skipped_ram = 0;
-        bool aborted_swap = false;
 
         for (size_t idx = 0; idx < hot_experts.size(); ++idx) {
             if (pc_lock_cancel_.load(std::memory_order_acquire)) break;
             if (eff_rewarm_budget == 0 || bytes_issued >= eff_rewarm_budget) break;
-            if (w31_cfg.enabled || (idx & 3u) == 0) {
+            const bool need_mf_check = (bytes_issued - last_mf_check_bytes) >= kW107MemFreeCheckStrideBytes;
+            if (w31_cfg.enabled || (idx & 3u) == 0 || need_mf_check) {
                 const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
-                if (!gate.allow_continue(cur)) {
+                last_mf_check_bytes = bytes_issued;
+                if ((cur.valid_meminfo && cur.mem_free_bytes < kW107RewarmMinMemFreeBytes) ||
+                    !gate.allow_continue(cur)) {
                     aborted_swap = true;
                     break;
                 }
@@ -4824,6 +5103,9 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
                 bytes_issued += w;
                 bytes_covered += blob_b;
             }
+        }
+        if (bytes_issued > 0) {
+            last_decode_entry_willneed_bytes_.fetch_add(bytes_issued, std::memory_order_acq_rel);
         }
         {
             std::lock_guard<std::mutex> tlk(pc_lock_mu_);

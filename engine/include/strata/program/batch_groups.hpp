@@ -243,6 +243,23 @@ inline size_t pingpong_estimated_vram_mib(int pp_max_t, size_t active_graphs = 2
     return arena_mib + graphs_mib;
 }
 
+/// W114-B / W115-A: Shared ver_pp rung & post-init acquisition slack (default 16 MiB, clamped [0, 32]).
+/// Applied consistently to both pingpong_acquire_required_free_mib() and ServeRunner::try_init_pp()
+/// while strictly preserving >= 596 MiB acquisition safety (>= 512 MiB decode hard floor).
+inline size_t pingpong_w114_slack_mib() {
+    static const size_t kSlack = []() -> size_t {
+        const char* e = std::getenv("STRATA_W114_VER_PP_SLACK_MIB");
+        if (!e || !e[0]) return 16u;
+        char* end = nullptr;
+        long long v = std::strtoll(e, &end, 10);
+        if (end == e) return 16u;
+        if (v < 0) v = 0;
+        if (v > 32) v = 32;
+        return (size_t) v;
+    }();
+    return kSlack;
+}
+
 /// Minimum free VRAM (MiB) required BEFORE lazily acquiring `ver_pp` so post-init + first
 /// simultaneous half-batch `cudaGraphInstantiate` (both `ver` and `ver_pp`) never dips below `floor_mib` (560/580 MiB).
 inline size_t pingpong_acquire_required_free_mib(size_t floor_mib, int pp_max_t,
@@ -257,7 +274,12 @@ inline size_t pingpong_acquire_required_free_mib(size_t floor_mib, int pp_max_t,
     const size_t extra_b68_pp8 = strata::core::w36_decode::b68_pp8_reserve_enabled()
         ? strata::core::w36_decode::b68_pp8_extra_reserve_mib(batch, pp_max_t)
         : 0u;
-    return floor_mib + pingpong_estimated_vram_mib(pp_max_t, eff_graphs) + instantiate_headroom_mib + extra_b68_pp8;
+    const size_t raw_req =
+        floor_mib + pingpong_estimated_vram_mib(pp_max_t, eff_graphs) + instantiate_headroom_mib + extra_b68_pp8;
+    const size_t slack_mib = pingpong_w114_slack_mib();
+    const size_t relaxed = (raw_req > slack_mib) ? (raw_req - slack_mib) : 0u;
+    const size_t safe_min = (floor_mib >= 512u) ? 596u : floor_mib;
+    return std::max<size_t>(safe_min, relaxed);
 }
 
 /// Tier-aware graph instantiation headroom (MiB) matching Wave 14 (w14_06): 36 MiB at B>=6, 24 MiB at B<=5.
@@ -374,9 +396,11 @@ inline PingPongMaxTLadder compute_pingpong_max_t_ladder(int ver_max_t, int verif
     }
     if (start_t > 12) push(12);
     if (start_t > 8) push(8);
-    // Wave 19/21 (w19_06 / w21_06): Always include compact 4-token fallback rung so tight-VRAM
-    // B=2..8 decode can acquire a lean ver_pp (~26 MiB arena) while preserving >= 560/580 MiB floor.
-    const int compact_t = std::max(min_half, std::min(hard_hi, 4));
+    // Wave 19/21 (w19_06 / w21_06) + W115-A: For B >= 6, enforce min_t >= 8 (never trap at max_t=4
+    // where avg ~7+ verify rows exceed half-batch capacity and collapse PP from ~90% to ~27%).
+    const int compact_t = (batch >= 6 && hard_hi >= 8)
+        ? std::max(min_half, 8)
+        : std::max(min_half, std::min(hard_hi, 4));
     if (start_t > compact_t) push(compact_t);
     if (out.count == 0) push(min_half);
     return out;
@@ -486,7 +510,7 @@ inline int resolve_w46_pp_pool_spin_us(const char* env_spin = nullptr) {
         const int us = std::atoi(env_spin);
         return us >= 0 ? std::min(us, 500000) : 0;
     }
-    return 0;
+    return 400;  // W127: 400 us spin bridges inter-layer GPU gaps, eliminating ~280 futex wakeups/win on ver_pp
 }
 
 /// Wave 47 (W47-DEC-PLE-CACHE): Keep `ver_pp` active across C6/C8 decode windows (>= 95% PP)
@@ -561,9 +585,15 @@ inline PingPongReclaimPlan plan_pingpong_acquire_reclaim(const PingPongReclaimIn
         strata::core::w34_02::pingpong_acquire_headroom_mib(in.batch, in.use_hysteresis_headroom);
     const int top_t = in.ladder.vals[0];
     const int min_t = in.ladder.min_t();
+    // W116-C: For B >= 6, target pref_t <= 12 (instead of <= 8) during Tier 2/3 reclaim so
+    // 6-PAR-SP16K acquires ver_pp max_t=12 (~+14 MiB vs max_t=8, still ~607 MiB free >= 512 MiB floor)
+    // and avoids deferring DFlash2 rows across half-batch boundaries.
+    // W119-A: Keep pref_cap=12 for B >= 6 (6-PAR-SP16K) and pref_cap=8 for B <= 5 so 4-PAR-CODE16K
+    // acquires ver_pp max_t=8 cleanly with >= 530 MiB Decode VRAM free (no vram_decl / <512 MiB dip).
+    const int pref_cap = (in.batch >= 6) ? 12 : 8;
     int pref_t = min_t;
     for (int i = 0; i < in.ladder.count; ++i) {
-        if (in.ladder.vals[i] <= 8) {
+        if (in.ladder.vals[i] <= pref_cap) {
             pref_t = in.ladder.vals[i];
             break;
         }
@@ -786,7 +816,7 @@ struct PingPongAutoConfig {
     bool w45_thrash_relax = true;           ///< STRATA_W45_PP_THRASH_RELAX: relax thrash guard under healthy VRAM
     bool w47_pp_keep = true;                ///< STRATA_W47_PP_KEEP: avoid premature sub-min-batch release under healthy VRAM
     bool w48_b2_pp = true;                  ///< STRATA_W48_B2_PP: unlock ver_pp for B=2 when VRAM >= 540 MiB and CPU miss > 0
-    double pp_healthy_max_cpu_ms = 300.0;   ///< STRATA_W45_PP_HEALTHY_MAX_CPU_MS: W50 relaxed thrash ceiling under healthy VRAM (300 ms)
+    double pp_healthy_max_cpu_ms = 650.0;   ///< STRATA_W45_PP_HEALTHY_MAX_CPU_MS: W106 relaxed thrash ceiling under healthy VRAM (650 ms)
     int pp_thrash_confirm_windows = 4;      ///< Consecutive thrashing windows required under healthy VRAM
     double vram_hit_high = 0.97;            ///< STRATA_PP_AUTO_HIT_HIGH: high VRAM hit threshold (97%)
     int warmup_windows = 1;                 ///< STRATA_PP_AUTO_WARMUP_WINS: cold-start warmup windows before enter count
@@ -838,10 +868,11 @@ struct PingPongAutoConfig {
         // Exact post-init VRAM floor + hysteresis watermarks are strictly enforced in try_init_pp() & verify.
         const size_t acq_graphs =
             strata::core::w34_02::enabled() ? strata::core::w34_02::kPingPongAcquireGraphs : 1u;
-        // Wave 51 (W51-DEC-C6-PP-UNLOCK): For B=6 under default 540 MiB floor, allow acquisition
-        // down to the 512 MiB hard floor + 66 MiB ver_pp estimate (578 MiB) so C6 Std (536..590 MiB
-        // free) unlocks ver_pp while preserving 512 MiB hard floor and 540/560 MiB keep watermarks.
-        if (batch == 6 && c.vram_floor_mib == 540u) {
+        // Wave 51 (W51-DEC-C6-PP-UNLOCK) + Wave 109-B (Q3_K B=4 PP unlock):
+        // For B>=4 under default 540 MiB floor, allow acquisition down to the 512 MiB hard floor
+        // + 66 MiB ver_pp estimate (578 MiB) so B=4/B=6 workloads (e.g. 4-PAR-CODE16K on Q3_K)
+        // unlock ver_pp while strictly preserving the 512 MiB hard floor and 540/560 MiB keep watermarks.
+        if (batch >= 4 && c.vram_floor_mib == 540u) {
             c.vram_acquire_floor_mib = 512u;
             c.vram_acquire_margin_mib = pingpong_estimated_vram_mib(pp_min_t, acq_graphs);
         } else {
@@ -1091,13 +1122,18 @@ public:
             // Under W45 dual-pool parallelism and healthy VRAM headroom, use the relaxed threshold
             // (default 150 ms/win) so W44-B workloads acquire and sustain PP >= 95%.
             const size_t acq_req_mib = cfg_.min_free_to_acquire_mib();
+            const size_t acq_keep_mib = cfg_.min_free_to_keep_mib();
             const bool vram_acq_healthy =
-                (free_vram_mib == 0 || acq_req_mib == 0 || (free_vram_mib + reclaimable_vram_mib) >= acq_req_mib);
+                (free_vram_mib == 0 || acq_req_mib == 0 ||
+                 (acq_keep_mib > 0 && free_vram_mib >= acq_keep_mib) ||
+                 (free_vram_mib + reclaimable_vram_mib) >= acq_req_mib);
             const double acq_thrash_ms =
                 (cfg_.w45_thrash_relax && vram_acq_healthy && cfg_.max_pp_cpu_ms > 0.0)
                     ? std::max(cfg_.max_pp_cpu_ms, cfg_.pp_healthy_max_cpu_ms)
                     : cfg_.max_pp_cpu_ms;
-            if (acq_thrash_ms > 0.0 && (stats_.ema_cpu_miss_ms > acq_thrash_ms || cpu_ms > acq_thrash_ms * 2.0)) {
+            if (acq_thrash_ms > 0.0 &&
+                !(vram_acq_healthy && cpu_ms < acq_thrash_ms) &&
+                (stats_.ema_cpu_miss_ms > acq_thrash_ms || cpu_ms > acq_thrash_ms * 2.0)) {
                 consec_heavy_ = 0;
                 consec_light_ = 0;
                 return PingPongAutoAction::Hold;

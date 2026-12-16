@@ -242,11 +242,26 @@ inline int64_t w67_1sc_mid_prompt_tokens_min() noexcept {
     return v;
 }
 
+inline bool w102_vram_q8_loan_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_W102_VRAM_Q8_LOAN");
+        if (v == nullptr || v[0] == '\0') return true;
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
 inline int64_t prefill_pre_evict_target_mib(int64_t floor_mib, int64_t prompt_tokens, bool co_read,
                                             bool w48_1sc_on) {
     const int64_t eff_floor = effective_prefill_floor_mib(floor_mib);
+    const bool w102_on = w102_vram_q8_loan_enabled();
     if (w48_1sc_on && prompt_tokens >= kPrefill1ScPromptTokensMin) {
-        return eff_floor + kPrefillPreEvictHeadroomW48_1ScMib;
+        // W102: +32 MiB temporary prefill-only VMM loan headroom (1280 MiB) so 32K reliably selects R in VRAM-Q8.
+        return eff_floor + (w102_on ? (kPrefillPreEvictHeadroomW48_1ScMib + 32) : kPrefillPreEvictHeadroomW48_1ScMib);
+    }
+    if (w48_1sc_on && w102_on && prompt_tokens >= 14000) {
+        // W102: +64 MiB temporary prefill-only VMM loan headroom (1120 MiB) so 16K reliably selects R in VRAM-Q8.
+        return eff_floor + 800;
     }
     if (w48_1sc_on && prompt_tokens >= w67_1sc_mid_prompt_tokens_min()) {
         return eff_floor + 736; // W70: 1,056 MiB (eff_floor + 736) for 8K..24K -> R in VRAM-Q8 without over-evicting!

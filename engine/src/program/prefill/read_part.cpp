@@ -198,6 +198,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                 std::fflush(stderr);
             }
         }
+        (void) cudaDeviceSynchronize();
         if (!sp.relayout(want_p, xcache.device_slot(new_first), new_bytes, cerr, tail_p)) {
             return false;
         }
@@ -223,15 +224,35 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         const int64_t target_mib =
             strata::core::prefill_vram::prefill_pre_evict_target_mib(floor_mib, prompt_tokens, co_read);
         batch.kv_ctl.kvg_flush_spare();
-        if (pp_auto_on && ver_pp) {
-            release_ver_pp("prefill VRAM reclaim");
-            pp_auto_ctrl.note_released();
-            pp_auto_ctrl.note_batch_idle();
-        }
         int ev_n = 0, ev_pp = 0; std::string ev_e;
         (void) ver.evict_batch_graphs_for_prefill((size_t) target_mib, ev_n, ev_e);
         if (ev_n > 0 && on_batch_graphs_evicted) on_batch_graphs_evicted(ev_n);
         if (ver_pp) (void) ver_pp->evict_batch_graphs_for_prefill((size_t) target_mib, ev_pp, ev_e);
+        if (pp_auto_on && ver_pp) {
+            // W115-C: Preserve live ver_pp across mid-decode coalesced/follower admissions when
+            // free VRAM after graph eviction stays well above prefill floor (>= max(floor+160, 480) MiB)
+            // and sibling decoding slots are paused or queued in co_set, avoiding vram_decl & recapture stalls.
+            int paused_decode_slots = 0;
+            for (const auto& sl : bs) {
+                if (sl.active) ++paused_decode_slots;
+            }
+            size_t fb_pp_keep = 0, tb_pp_keep = 0;
+            const bool have_fb = (cudaMemGetInfo(&fb_pp_keep, &tb_pp_keep) == cudaSuccess);
+            const uint64_t keep_min_bytes =
+                (uint64_t) std::max<int64_t>(floor_mib + 160, 480) * strata::core::prefill_vram::kMiB;
+            const bool sized_ok = (o.batch < 6) || (ver_pp->max_t() >= 8);
+            const bool preserve_live_pp = have_fb && (fb_pp_keep >= keep_min_bytes) &&
+                                          sized_ok && (paused_decode_slots >= 2 || !co_set.empty());
+            if (preserve_live_pp) {
+                std::fprintf(stderr,
+                             "strata serve: W115-C: preserved live ver_pp (max_t=%d, free=%zu MiB, paused=%d, co=%zu) across %s\n",
+                             ver_pp->max_t(), (size_t) (fb_pp_keep >> 20), paused_decode_slots, co_set.size(), tag);
+            } else {
+                release_ver_pp("prefill VRAM reclaim");
+                pp_auto_ctrl.note_released();
+                pp_auto_ctrl.note_batch_idle();
+            }
+        }
         if (ev_n + ev_pp > 0) {
             std::fprintf(stderr, "strata batch: pre-evicted %d CUDA graph(s) for %s (target %lld MiB)\n",
                          ev_n + ev_pp, tag, (long long) target_mib);
@@ -291,18 +312,23 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         // temporarily unmap up to STRATA_W29_01_VMM_YIELD_MAX_CHUNKS (default 44 = 88 MiB) from ExpertCache
         // strictly inside [safe_floor_slot, safe_ceil_slot) (never touching `borrow` or `kvg`-owned slots)
         // and restore them immediately after prefill completes.
+        const bool w102_on = strata::core::prefill_vram::w102_vram_q8_loan_enabled();
         if (cudaMemGetInfo(&fb_pf, &tb_pf) == cudaSuccess && fb_pf < target_bytes &&
-            xcache.vmm_range() != nullptr && xcache.prefill_yielded_vmm_chunks() == 0) {
+            xcache.vmm_range() != nullptr && (xcache.prefill_yielded_vmm_chunks() == 0 || w102_on)) {
             // W69: Clamp prefill loan below kvg.lo FIRST so lend_first is already at its final
             // position before W29-01 computes [safe_floor_slot, safe_ceil_slot) — 0 overlap AND full yield range!
             { std::string kvg_ce; (void) ensure_kvg_lo_and_deep_pipe(kvg_ce); }
+            (void) cudaMemGetInfo(&fb_pf, &tb_pf);
             const int64_t kvg_ceil =
                 (kvg.on && kvg.from_cache) ? (int64_t) kvg.lo : (int64_t) xcache.slots();
             const int64_t borrow_ceil =
                 (!o.no_prefill_borrow && lend_first >= 0) ? (int64_t) lend_first : (int64_t) xcache.slots();
             const int64_t safe_ceil_slot = std::min<int64_t>(kvg_ceil, borrow_ceil);
+            const int64_t floor_frac_slot = (w102_on && prompt_tokens >= 14000)
+                ? (safe_ceil_slot * 3 / 8)
+                : (safe_ceil_slot / 2);
             const int64_t safe_floor_slot = std::max<int64_t>(
-                kvg.on && kvg.from_cache ? kvg.floor : 0, safe_ceil_slot / 2);
+                kvg.on && kvg.from_cache ? kvg.floor : 0, floor_frac_slot);
             const uint64_t gran = strata::core::vmm_granularity();
             const int64_t c_floor = (gran > 0 && safe_floor_slot < safe_ceil_slot)
                 ? (int64_t) ((xcache.slot_offset(safe_floor_slot) + gran - 1) / gran)
@@ -310,17 +336,23 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             const int64_t c_ceil = (gran > 0 && safe_floor_slot < safe_ceil_slot)
                 ? (int64_t) (xcache.slot_offset(safe_ceil_slot) / gran)
                 : 0;
+            const int64_t already_yielded = xcache.prefill_yielded_vmm_chunks();
             const int64_t safe_chunks = std::max<int64_t>(0, c_ceil - c_floor);
+            const int64_t rem_max_chunks = std::max<int64_t>(
+                0, strata::prefill::w29_01_vmm_yield_max_chunks() - already_yielded);
             const int64_t yield_chunks = strata::prefill::compute_w29_01_vmm_yield_chunks(
                 fb_pf, target_bytes, safe_chunks, 0, gran, prompt_tokens,
-                strata::prefill::w29_01_vmm_yield_max_chunks(),
+                rem_max_chunks,
                 strata::prefill::w67_vmm_yield_min_tokens());
             if (yield_chunks > 0) {
                 adapt_quiesce();
                 std::vector<int32_t> pf_evicted;
                 std::string perr;
-                const int64_t yielded = xcache.vmm_prefill_yield_chunks(
-                    yield_chunks, safe_floor_slot, safe_ceil_slot, pf_evicted, perr);
+                const int64_t yielded = w102_on
+                    ? xcache.vmm_prefill_yield_more_chunks(
+                          yield_chunks, safe_floor_slot, safe_ceil_slot, pf_evicted, perr)
+                    : xcache.vmm_prefill_yield_chunks(
+                          yield_chunks, safe_floor_slot, safe_ceil_slot, pf_evicted, perr);
                 if (yielded > 0) {
                     for (int32_t idx : pf_evicted) {
                         if (idx >= 0 && (size_t) idx < host_res.size())
@@ -777,7 +809,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             segs[0].n = lead.n;
         }
         const auto cow_plan = strata::core::batch_coalesce::plan_cow_prefix_milestones(lead.pos0, raw_fol_lcp);
-        const std::vector<int64_t>& fol_lcp = cow_plan.follower_lcp;
+        std::vector<int64_t> fol_lcp = cow_plan.follower_lcp;
         const int64_t max_cow_lcp = cow_plan.max_matching_lcp;
         const size_t cow_count = cow_plan.matching_count;
         const bool do_cow_prefix = (cow_count > 0);
@@ -958,6 +990,11 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                     if (srcp == &src && o.mmap_experts && !src.unbuffered()) src.set_zeroswap_prefill_active(true);
 #endif
                     bool cow_run_ok = ensure_kvg_lo_and_deep_pipe(ce);
+                    if (cow_run_ok && strata::core::prefill_vram::w102_vram_q8_loan_enabled() &&
+                        need_prefill >= 14000 &&
+                        !vram_already_meets_target(prefill_floor_mib, need_prefill, true)) {
+                        ensure_prefill_vram(prefill_floor_mib, need_prefill, true, "W102 post-clamp topup");
+                    }
                     if (cow_run_ok) {
                         if (strata::prefill::w32_04_should_use_run_multi_suffix(need_prefill, cur_pos > 0)) {
                             PSeg pseg;
@@ -1056,6 +1093,89 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             std::fprintf(stderr, "strata batch: shared-prefix VMM CoW broadcast: up to %lld tokens aliased to %zu/%zu follower slot(s)\n",
                          (long long) max_cow_lcp, cow_count, used.size());
             std::fflush(stderr);
+        }
+        // W113-A: Post-anchor follower VMM CoW aliasing when lead already prefilled past the shared prefix
+        // (e.g. solo->batch promotion with lead.pos0 == r > anchor_pos, so plan_cow_prefix_milestones skipped followers).
+        if (shared_prefix_vmm && kvg.on && bslot_ss.size() == 1 && lead.pos0 > 0 && !prefix_anchors.empty()) {
+            const int64_t ss_cells = strata::core::session_kv_elastic_cells(ss);
+            const std::vector<uint64_t> lead_bh_pa = compute_block_hashes_i64(ids.data(), r);
+            auto take_chunk_pa = [&]() -> strata::core::VmmChunk {
+                if (kvg.spare.empty()) return 0;
+                const strata::core::VmmChunk h = kvg.spare.back();
+                kvg.spare.pop_back();
+                return h;
+            };
+            auto give_chunk_pa = [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); };
+            size_t pa_aliased = 0;
+            int64_t pa_max_lcp = 0;
+            for (size_t fi = 0; fi < used.size(); ++fi) {
+                if (fol_lcp[fi] > 0 || raw_fol_lcp[fi] < 256) continue;
+                const int64_t max_anc = std::min<int64_t>(raw_fol_lcp[fi], ss_cells);
+                const SharedPrefixAnchor* best_anc = nullptr;
+                int64_t best_anc_len = 0;
+                for (const SharedPrefixAnchor& anc : prefix_anchors) {
+                    const int64_t alen = (int64_t) anc.ids.size();
+                    if (alen >= 256 && alen <= max_anc && (alen & 3) == 0 && alen > best_anc_len &&
+                        fast_lcp_aligned4_i64_i32(ids.data(), lead_bh_pa, anc.ids.data(), anc.block_hashes, alen) == alen) {
+                        best_anc = &anc;
+                        best_anc_len = alen;
+                    }
+                }
+                if (best_anc == nullptr || best_anc_len < 256) continue;
+                const CoReq* c = used[fi];
+                strata::core::SessionState& dst_ss = *bslot_ss[0][(size_t) c->slot];
+                adapt_quiesce();
+                const int64_t cow_need = strata::core::session_kv_elastic_cow_need_chunks(ss, dst_ss, best_anc_len);
+                if (!batch.kv_ctl.kvg_reserve_spare(cow_need, &ss, adapt_quiesce)) {
+                    ensure_prefill_vram(prefill_floor_mib, segs[fi + 1].n, true, "post-anchor CoW");
+                    if (!batch.kv_ctl.kvg_reserve_spare(cow_need, &ss, adapt_quiesce)) continue;
+                }
+                if (!strata::core::session_kv_elastic_cow_alias(ss, dst_ss, best_anc_len, take_chunk_pa, nullptr, give_chunk_pa)) {
+                    continue;
+                }
+                if (!batch.kv_ctl.kvg_ensure_session(&dst_ss, (int64_t) c->ids.size() + 256, adapt_quiesce)) {
+                    ce = "post-anchor broadcast: follower elastic K/V could not grow";
+                    return false;
+                }
+                if (!strata::core::conversation_checkpoint_restore(best_anc->ck, dst_ss, g, ce)) {
+                    return false;
+                }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (batch_df2) {
+                    bool df2_restored = false;
+                    if (!batch.drain.slot_df2[(size_t) c->slot]->copy_prefix_state_from(
+                            df2, best_anc->ids.data(), best_anc_len, &df2_restored, ce)) {
+                        return false;
+                    }
+                    if (!df2_restored) {
+                        bool cold_stash = false;
+                        batch.drain.slot_df2[(size_t) c->slot]->begin_request(
+                            best_anc->ids.data(), best_anc_len, best_anc_len, &cold_stash);
+                        if (cold_stash && batch.drain.slot_df2[(size_t) c->slot]->last_missing >= 1024) {
+                            batch.drain.slot_df2[(size_t) c->slot]->reset();
+                        }
+                    }
+                }
+#endif
+                fol_lcp[fi] = best_anc_len;
+                PSeg& sg = segs[fi + 1];
+                sg.pos0 = best_anc_len;
+                sg.tokens += best_anc_len;
+                sg.n -= best_anc_len;
+                ++pa_aliased;
+                if (best_anc_len > pa_max_lcp) pa_max_lcp = best_anc_len;
+            }
+            if (pa_aliased > 0) {
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    ce = "post-anchor broadcast: post-alias sync failed";
+                    return false;
+                }
+                batch.kv_ctl.kvg_flush_spare();
+                std::fprintf(stderr,
+                             "strata batch: post-anchor VMM CoW broadcast: up to %lld tokens aliased to %zu/%zu follower slot(s)\n",
+                             (long long) pa_max_lcp, pa_aliased, used.size());
+                std::fflush(stderr);
+            }
         }
         // Pre-run_multi elastic KV invariant: verify every follower slot has mapped VMM cells covering its prompt.
         if (kvg.on && !bslot_ss.empty()) {
@@ -1201,7 +1321,27 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         }
         const std::vector<PSeg>& run_segs =
             strata::prefill::w32_04_coread_multi_enabled() ? active_segs : segs;
+#if !defined(STRATA_GPU_METAL)
+        for (const PSeg& sg : run_segs) {
+            strata::core::SessionState* s0 = !sg.stage_ss.empty() && sg.stage_ss[0] != nullptr ? sg.stage_ss[0] : &ss;
+            if (s0 != nullptr && s0->gdn_vmm && !s0->gdn_vmm_mapped) {
+                if (!batch.kv_ctl.kvg_ensure_session_gdn(*s0, main_cs, adapt_quiesce)) {
+                    ce = "prefill (co-read): failed to remap GDN VMM state";
+                    return false;
+                }
+            }
+        }
+#endif
         if (!run_segs.empty() && !ensure_kvg_lo_and_deep_pipe(ce)) return false;
+        if (!run_segs.empty() && strata::core::prefill_vram::w102_vram_q8_loan_enabled()) {
+            std::vector<int64_t> r_lens;
+            r_lens.reserve(run_segs.size());
+            for (const auto& sg : run_segs) r_lens.push_back(sg.n);
+            const int64_t r_vram_tok = strata::core::batch_coalesce::compute_co_run_vram_tokens(r_lens);
+            if (r_vram_tok >= 14000 && !vram_already_meets_target(prefill_floor_mib, r_vram_tok, true)) {
+                ensure_prefill_vram(prefill_floor_mib, r_vram_tok, true, "W102 post-clamp topup");
+            }
+        }
         bool co_ok = run_segs.empty() ? true : sp.run_multi(run_segs, ce);
 #if defined(__linux__)
         if (srcp == &src && o.mmap_experts && !src.unbuffered()) src.set_zeroswap_prefill_active(false);
@@ -1393,6 +1533,16 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             kva_floors.note(ids.data(), sp.kva_floor());
             if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp.kva_floor());
         }
+        // Wave 18 Agent 05: Release idle pinned/pageable prefill host scratch (Stager ring,
+        // cpu_x/cpu_rows/cpu_ones/cpu_toks, idle lm.R_host) and oversized CPU pool prefill scratch
+        // immediately after prefill completes so Decode keeps maximum DDR5 residency (pswpout == 0).
+        if (run_ok) {
+            const uint64_t pf_freed = sp.release_idle_host_scratch();
+            const uint64_t pool_freed = pool.trim_idle_scratch();
+            if ((pf_freed > 0 || pool_freed > 0) && heap_compact_cfg.enabled) {
+                (void) strata::core::heap_compact::compact_heap("post-prefill", heap_compact_cfg);
+            }
+        }
 #if defined(__linux__)
         // Wave 8 Agent 03 + Wave 6/7: Post-prefill Zero-Swap Hot-Expert Page-Cache Residency Manager.
         // Evicts strictly cold Prefill pages (inner full pages via MADV_DONTNEED) and launches
@@ -1429,16 +1579,6 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             (void) src.enforce_zeroswap_guard_v2(true, "post-prefill");
         }
 #endif
-        // Wave 18 Agent 05: Release idle pinned/pageable prefill host scratch (Stager ring,
-        // cpu_x/cpu_rows/cpu_ones/cpu_toks, idle lm.R_host) and oversized CPU pool prefill scratch
-        // immediately after prefill completes so Decode keeps maximum DDR5 residency (pswpout == 0).
-        if (run_ok) {
-            const uint64_t pf_freed = sp.release_idle_host_scratch();
-            const uint64_t pool_freed = pool.trim_idle_scratch();
-            if ((pf_freed > 0 || pool_freed > 0) && heap_compact_cfg.enabled) {
-                (void) strata::core::heap_compact::compact_heap("post-prefill", heap_compact_cfg);
-            }
-        }
         return run_ok;
     };
     // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): the prompt is read on a
@@ -1941,8 +2081,53 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         if (sr.tail_total == 0) return;
         warm_seed_done_this_req = true;
         run_warm_seed_swaps(sr, "cold-prefill", eff_b);
+#if defined(__linux__)
+        // W112-C: Prioritize top non-VRAM experts from post-prefill routing usage for zero-swap MADV_WILLNEED rewarm
+        // (especially effective on DOMAIN_SHIFT prompts where static startup profile misses decode experts).
+        if (srcp == &src && o.mmap_experts && !src.unbuffered() && src.pc_lock_ready() &&
+            g.n_layers > 0 && g.n_expert > 0 &&
+            batch.dispatch.usage.size() >= (size_t) g.n_layers * (size_t) g.n_expert &&
+            host_res.size() >= (size_t) g.n_layers * (size_t) g.n_expert) {
+            struct HotCand { float u; int32_t l; int32_t e; };
+            std::vector<HotCand> cands;
+            cands.reserve(512);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const size_t base = (size_t) l * (size_t) g.n_expert;
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    if (host_res[base + (size_t) e] >= 0) continue; // already in VRAM
+                    const float u = batch.dispatch.usage[base + (size_t) e];
+                    if (u > 0.0f) cands.push_back({u, (int32_t) l, (int32_t) e});
+                }
+            }
+            const size_t kMaxDyn = 512;
+            if (cands.size() > kMaxDyn) {
+                std::nth_element(cands.begin(), cands.begin() + kMaxDyn, cands.end(),
+                                 [](const HotCand& a, const HotCand& b) { return a.u > b.u; });
+                cands.resize(kMaxDyn);
+            }
+            std::sort(cands.begin(), cands.end(),
+                      [](const HotCand& a, const HotCand& b) { return a.u > b.u; });
+            std::vector<std::pair<int32_t, int32_t>> prio;
+            prio.reserve(cands.size());
+            for (const auto& c : cands) prio.emplace_back(c.l, c.e);
+            if (!prio.empty()) {
+                src.set_pc_lock_dynamic_priority(std::move(prio));
+                // W114-C: Immediately queue non-blocking posix_fadvise(WILLNEED) for top-64 dynamic-priority
+                // non-VRAM experts at decode entry (ZeroSwapRewarmGate-guarded, pswpout == 0).
+                (void) src.advise_decode_entry_dynamic_priority(64);
+                if (sr.domain_shifted) {
+                    src.start_post_prefill_rewarm_async("post-prefill-warmseed", true);
+                }
+            }
+        }
+#endif
     };
     if (prefill_warm_seeder.enabled()) prefill_warm_seeder.begin_prompt(b0);
+    if (a0 == b0 && !co_set.empty() && admit_slot >= 0 && req_imgs.empty()) {
+        const bool ok = run(a0, b0);
+        if (ok) apply_prefill_warm_seed();
+        return ok;
+    }
     int64_t piece = piece_now();
     if (piece <= 0) {
         const bool ok = run(a0, b0);

@@ -1,5 +1,6 @@
 // src/program/serve/serve_setup.cpp - Persistent --serve initialization & prompt/verifier setup (C17).
 #include "serve_common_includes.hpp"
+#include "strata/core/graph_vram_hysteresis.hpp"
 #include "strata/decode/w45_vram_budget.hpp"
 #include "strata/verify/w45_decode_fast.hpp"
 #include <atomic>
@@ -185,9 +186,22 @@ int64_t expand_xcache_slots_for_c8(RunnerT& self, int64_t /*cur_slots*/, int64_t
     const int64_t slot_stride = self.thits.blob > 0
                                     ? self.thits.blob
                                     : strata::verify::w45::kDefaultExpertSlotBytes;
-    // W57: Raise effective safe_floor_mib to >= 612 MiB so W52-C8-RECLAIM does not oscillate
-    // against W48-PROACTIVE-PURGE (605 MiB) on every graph instantiation.
-    const int64_t eff_safe_floor_mib = std::max<int64_t>(safe_floor_mib, 612);
+    // W105: Align W52-C8-RECLAIM eff_safe_floor_mib to >= pre-instantiate reclaim_high_mib + 16 MiB
+    // using the exact graph_vram_hysteresis helper so C8-RECLAIM never expands into pre-instantiate's
+    // eviction/yield zone (eliminates B=6 24x expand/yield/evict/recapture thrash loop).
+    static const int64_t env_graph_vram_floor_mib =
+        strata::core::prefill_vram::read_env_i64("STRATA_GRAPH_VRAM_FLOOR_MIB", -1);
+    const int c8_batch_slots = self.o.batch > 0 ? self.o.batch : 1;
+    const int64_t graph_eff_floor_mib = std::max<int64_t>(
+        static_cast<int64_t>(self.decode_vram_floor_mib),
+        strata::core::prefill_vram::effective_decode_floor_mib(env_graph_vram_floor_mib, c8_batch_slots));
+    const int64_t graph_headroom_mib =
+        strata::core::prefill_vram::effective_graph_instantiate_headroom_mib(c8_batch_slots);
+    const auto hyst_wm = strata::core::graph_vram_hysteresis::compute_watermarks_from_env(
+        c8_batch_slots, graph_eff_floor_mib, graph_headroom_mib);
+    const int64_t hyst_safe_floor_mib =
+        hyst_wm.reclaim_high_mib > 0 ? (hyst_wm.reclaim_high_mib + 16) : 612;
+    const int64_t eff_safe_floor_mib = std::max<int64_t>(std::max<int64_t>(safe_floor_mib, 612), hyst_safe_floor_mib);
     C8ExpandSkipReason skip_reason = C8ExpandSkipReason::None;
     const int64_t grow_chunks = compute_c8_expand_chunks_with_reason(
         cur_slots, target_slots, free_mib, eff_safe_floor_mib,
@@ -684,9 +698,19 @@ std::unique_ptr<strata::core::Verifier> ServeRunner::try_init_pp(int try_t, std:
                 (void) ver.evict_batch_graphs_for_prefill(target_mib, ev_n, ev_e);
                 if (ev_n > 0 && on_batch_graphs_evicted) on_batch_graphs_evicted(ev_n);
             });
-            const size_t min_post_init_mib = decode_vram_floor_mib > 0
+            // W115-A: Apply pingpong_w114_slack_mib() (16 MiB default) consistently to the post-init
+            // decode floor+headroom check while preserving >= 596 MiB safety (>= 512 MiB decode hard floor).
+            const size_t raw_post_init_mib = decode_vram_floor_mib > 0
                 ? (decode_vram_floor_mib +
                    (size_t) strata::core::prefill_vram::effective_graph_instantiate_headroom_mib(o.batch) + 20u)
+                : 0u;
+            const size_t pp_slack_mib = strata::program::batch_groups::pingpong_w114_slack_mib();
+            const size_t relaxed_post_init_mib =
+                (raw_post_init_mib > pp_slack_mib) ? (raw_post_init_mib - pp_slack_mib) : 0u;
+            const size_t safe_post_init_min =
+                (decode_vram_floor_mib >= 512u) ? 596u : decode_vram_floor_mib;
+            const size_t min_post_init_mib = decode_vram_floor_mib > 0
+                ? std::max<size_t>(safe_post_init_min, relaxed_post_init_mib)
                 : 0u;
             if (min_post_init_mib > 0) {
                 size_t fb = 0, tb = 0;

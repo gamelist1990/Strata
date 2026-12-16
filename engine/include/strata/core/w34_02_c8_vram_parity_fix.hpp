@@ -55,7 +55,7 @@ inline constexpr int64_t kDecodeHardFloorB25Mib = 580;        // Raised from 560
 inline constexpr int64_t kGraphEvictLowMarginB25Mib = 16;     // 580 + 16 = 596 MiB (was 560+12=572)
 inline constexpr int64_t kGraphReclaimHighMarginB25Mib = 32;  // 580 + 32 = 612 MiB (was 560+24=584)
 inline constexpr size_t kPingPongAcquireGraphs = 2u;          // Price 2 half-batch graphs (40 MiB)
-inline constexpr size_t kPingPongAcquireHeadroomB25Mib = 24u; // 24 MiB headroom on B=2..5 (was 12)
+inline constexpr size_t kPingPongAcquireHeadroomB25Mib = 16u; // W114-B: 16 MiB headroom on B=2..5 (unified with B>=6)
 inline constexpr size_t kPingPongReleaseMarginMib = 20u;      // Release ver_pp below 600 MiB (was 576)
 
 /// W34-04 Astra audit fix: Single source of truth for Ping-Pong acquire instantiation

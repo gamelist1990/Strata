@@ -27,8 +27,9 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   el.querySelector(".t-text").textContent = text;
   if (action) {
     const b = document.createElement("button");
-    b.className = "st-btn st-btn--secondary";
-    b.style.height = "32px";
+    b.type = "button";
+    b.className = "st-btn st-btn--secondary st-btn--sm st-toast__action";
+    b.setAttribute("data-testid", "toast-action-btn");
     b.style.marginLeft = "auto";
     b.textContent = action.label;
     b.onclick = () => { action.run(); el.remove(); };
@@ -74,21 +75,31 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 
 let tab = "chat";
 const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
+function syncOptionalTabVisibility(tabName, visible) {
+  for (const el of document.querySelectorAll(`[data-tab="${tabName}"]`)) el.hidden = !visible;
+}
 function showTab(name) {
   tab = ["chat", "images", "monitor", "eval", "experts", "about"].includes(name) ? name : "chat";
   if (tab === "experts" && $("tab-btn-experts").hidden) tab = "chat";          // only when the model saves its expert profile (#5723)
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  for (const b of document.querySelectorAll(".st-rail-btn[data-tab], .st-dock-btn[data-tab]")) {
+    if (b.dataset.tab === tab) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
   for (const v of ["chat", "images", "monitor", "eval", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
-  if (tab === "chat") $("input").focus();
+  if (tab === "chat" && window.innerWidth >= 768) $("input").focus();
   if (tab === "monitor") loadMcp();
   if (tab === "about") { loadMainModels(); loadConfig(); }
   if (tab === "eval") initEvalTab();
   if (lastMetrics) render(lastMetrics);
+  window.dispatchEvent(new CustomEvent("strata:tab-changed", {detail: {tab}}));
 }
-for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
+for (const b of document.querySelectorAll(".st-tab, .st-rail-btn[data-tab], .st-dock-btn[data-tab]")) {
+  b.onclick = () => showTab(b.dataset.tab);
+}
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 
 // ------------------------------------------------------------------ server access
@@ -149,10 +160,11 @@ async function loadHealth() {
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
     renderEmptyChat();
     syncThinkingUI();
-    $("tab-btn-images").hidden = !health.image_generation;
+    syncOptionalTabVisibility("images", !!health.image_generation);
+    if ($("ms-trigger-name") && health.model) $("ms-trigger-name").textContent = health.model;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     StrataExperts.init({headers, timeStr});
-    StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
+    StrataExperts.probe().then((on) => { syncOptionalTabVisibility("experts", !!on); if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
   } catch (e) {
     setTimeout(loadHealth, 2000);
   }
@@ -366,7 +378,12 @@ $("unload-btn").onclick = async () => {
     toast("warn", tr("model.busy", "Model is busy"), busyCopy(live, loading));
     return;
   }
-  if (!loading && !confirm(tr("model.confirmUnload", "Unload the model and free the GPU? Load, or the next message, brings it back."))) return;
+  if (!loading && !(await strataConfirm({
+    title: tr("model.unloadTitle", "モデルをアンロード"),
+    message: tr("model.confirmUnload", "Unload the model and free the GPU? Load, or the next message, brings it back."),
+    okLabel: tr("model.unload", "Unload"),
+    danger: true
+  }))) return;
   // confirm() blocks the poll. Yield so a sample that arrived during the dialog is applied. A confirmed Unload stays an unload.
   if (!loading) {
     modelOp = "unload";
@@ -743,18 +760,53 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
     if (isParallelDeck) {
       const slots = Array.isArray(live.slots) ? live.slots : [];
       const activeSlots = slots.filter(s => s.state && s.state !== "idle");
-      const activeCnt = Number(live.parallel_slots_active ?? activeSlots.length);
-      const idleCnt = Math.max(0, parN - activeCnt);
+      const rawReqs = Array.isArray(live.active_requests) ? live.active_requests : [];
+      const outsideReqs = rawReqs
+        .filter(r => r && (r.slot == null || r.mode === "solo") && r.state && r.state !== "idle")
+        .map(r => ({
+          ...r,
+          _isSolo: true,
+          prompt_tokens: r.prompt_tokens ?? live.prompt_total ?? live.prompt_tokens,
+          prompt_read: r.prompt_read ?? live.prompt_read,
+          reused: r.reused ?? live.reused ?? 0,
+          generated: r.generated ?? live.generated ?? 0,
+          max_tokens: r.max_tokens ?? live.max_tokens,
+          tok_s: r.tok_s ?? live.tok_s ?? live.tok_s_mean,
+          prefill_tok_s: r.prefill_tok_s ?? live.prefill_tok_s_live ?? live.prefill_tok_s_mean,
+          elapsed_s: r.elapsed_s ?? live.elapsed_s,
+        }));
+      if (activeSlots.length === 0 && outsideReqs.length === 0 && (live.state === "reading" || live.state === "generating")) {
+        outsideReqs.push({
+          _isSolo: true,
+          mode: "solo",
+          state: live.state,
+          prompt_tokens: live.prompt_total ?? live.prompt_tokens,
+          prompt_read: live.prompt_read,
+          reused: live.reused ?? 0,
+          generated: live.generated ?? 0,
+          max_tokens: live.max_tokens,
+          tok_s: live.tok_s ?? live.tok_s_mean,
+          prefill_tok_s: live.prefill_tok_s_live ?? live.prefill_tok_s_mean,
+          elapsed_s: live.elapsed_s,
+        });
+      }
+      const displayItems = [...activeSlots, ...outsideReqs];
+      const activeCnt = Math.max(Number(live.parallel_slots_active ?? activeSlots.length), displayItems.length);
+      const idleCnt = Math.max(0, parN - activeSlots.length);
       const summaryEl = $("parallel-deck-summary");
       if (summaryEl) {
-        summaryEl.textContent = activeCnt > 0
-          ? `動的並列実行 · ${activeCnt} / ${parN} 稼働中`
-          : `動的並列待機 · 最大 ${parN} 並列 (オンデマンド確保)`;
+        if (activeSlots.length > 0) {
+          summaryEl.textContent = `動的並列実行 · ${activeCnt} / ${parN} 稼働中`;
+        } else if (outsideReqs.length > 0) {
+          summaryEl.textContent = `単発高速実行中 · ${outsideReqs.length} 件稼働中 (最大 ${parN} 並列)`;
+        } else {
+          summaryEl.textContent = `動的並列待機 · 最大 ${parN} 並列 (オンデマンド確保)`;
+        }
       }
       const aggEl = $("parallel-deck-agg");
       if (aggEl) {
         const agg = live.aggregate_tok_s != null ? Number(live.aggregate_tok_s)
-          : slots.reduce((acc, s) => acc + (s.state === "generating" && s.tok_s ? Number(s.tok_s) : 0), 0);
+          : displayItems.reduce((acc, s) => acc + (s.state === "generating" && s.tok_s ? Number(s.tok_s) : 0), 0);
         if (agg > 0) {
           aggEl.textContent = `合計 ${fmt(agg, 1)} tok/s`;
           aggEl.hidden = false;
@@ -797,7 +849,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
         if (txt != null) el.textContent = txt;
         return el;
       };
-      if (activeSlots.length === 0) {
+      if (displayItems.length === 0) {
         const empty = mkP("li", "parallel-deck__empty");
         const left = mkP("span");
         left.append(mkP("strong", null, "待機中"), document.createTextNode(" · リクエスト到着時にスロットを動的確保し、完了後に即時解放します"));
@@ -805,13 +857,18 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, convC
         empty.append(left, right);
         $("parallel-slots").replaceChildren(empty);
       } else {
-        $("parallel-slots").replaceChildren(...activeSlots.map((slot, idx) => {
+        $("parallel-slots").replaceChildren(...displayItems.map((slot, idx) => {
           const st = slot.state || "reading";
           const card = mkP("li", "nslot-card");
           card.dataset.state = st;
           const head = mkP("div", "nslot-head");
-          const title = mkP("div", "nslot-title", `Slot ${(slot.slot ?? idx) + 1}`);
-          const pillTxt = st === "reading" ? "読込中" : "生成中";
+          const titleText = slot._isSolo ? "Solo (単発)" : `Slot ${(slot.slot ?? idx) + 1}`;
+          const title = mkP("div", "nslot-title", titleText);
+          let pillTxt = st === "reading" ? "読込中" : "生成中";
+          if (st === "reading" && slot.prompt_tokens > 0 && slot.prompt_read != null) {
+            const pPct = Math.min(100, Math.round(100 * Math.max(Number(slot.reused || 0), Number(slot.prompt_read || 0)) / slot.prompt_tokens));
+            pillTxt = `読込中 ${pPct}%`;
+          }
           title.append(mkP("span", `nslot-pill${st === "reading" ? " nslot-pill--reading" : " nslot-pill--generating"}`, pillTxt));
           if (slot.reused > 0 && slot.prompt_tokens > 0) {
             title.append(mkP("span", "nslot-hit", `KV HIT ${Math.round(100 * slot.reused / slot.prompt_tokens)}%`));
@@ -1392,6 +1449,7 @@ async function loadConfig() {
   try { r = await fetch("config", {headers: headers()}); } catch (e) { return; }
   if (!r.ok) { $("cfg-card").hidden = true; return; }       // no run config, an older server, or no key yet
   const c = await r.json();
+  if (c && c.available === false) { $("cfg-card").hidden = true; return; }
   cfgKeys = c.keys || [];
   cfgPresets = c.presets || [];
   $("cfg-file").textContent = c.file || "";
@@ -1522,6 +1580,7 @@ function codeBlock(lang, code, complete) {
   const head = `<div class="st-code__head"><span>${esc(lang || tr("code.label", "code"))}</span><span class="st-code__btns">` +
     (kind === "page" ? `<button class="st-btn st-btn--icon" data-preview-scripts aria-label="${esc(tr("preview.runScripts", "Run scripts"))}" aria-pressed="false" title="${esc(tr("preview.runScripts", "Run scripts"))}">${icon("warning")}</button>` : "") +
     (ok ? `<button class="st-btn st-btn--icon" data-preview-toggle data-preview-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}" aria-pressed="false">${icon("image")}</button>` : "") +
+    `<button class="st-code__wrap-btn" type="button" data-code-wrap aria-pressed="false" title="${esc(tr("code.wrapToggle", "折り返し切替"))}">${esc(tr("code.wrap", "折り返し"))}</button>` +
     `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button></span></div>`;
   const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
   return `<div class="st-code">${head}<pre><code>${esc(code)}</code></pre>${prev}</div>`;
@@ -1748,8 +1807,17 @@ function updateAssistant(el, m, streaming) {
   }
   const bubble = el.querySelector(".st-bubble");
   if (m.error) {
-    bubble.innerHTML = `<div class="msg-error"></div>`;
-    bubble.firstChild.textContent = m.error;
+    const partialHtml = (m.text || (m.tools && m.tools.length)) ? answerHtml(m) : "";
+    const titleHtml = m.errorTitle ? `<div class="msg-error__title">${esc(m.errorTitle)}</div>` : "";
+    const retryHtml = m.errorRetryable === false ? "" :
+      `<div class="msg-error__actions"><button type="button" class="st-btn st-btn--secondary st-btn--sm" data-msg-retry data-testid="chat-retry-btn">${esc(tr("chat.retry", "再試行"))}</button></div>`;
+    bubble.innerHTML = `${partialHtml}<div class="msg-error" role="alert" data-testid="chat-error-banner"><div class="msg-error__body">${titleHtml}<div class="msg-error__detail"></div></div>${retryHtml}</div>`;
+    bubble.querySelector(".msg-error__detail").textContent = m.error;
+    if (partialHtml) {
+      hydrateToolImages(bubble);
+      if (settings.math) StrataMath.hydrate(bubble);
+    }
+    bubble.classList.remove("cursor");
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
     bubble.innerHTML = m.reasoning ? `<span class="muted cursor">${esc(tr("chat.writing", "Writing"))}</span>` : `<span class="cursor"></span>`;
   } else {
@@ -1805,6 +1873,22 @@ function scrollDown(force) {
 })();
 
 $("chat").addEventListener("click", (e) => {
+  const cw = e.target.closest("[data-code-wrap]");
+  if (cw) {
+    const box = cw.closest(".st-code");
+    const isMobile = window.matchMedia && window.matchMedia("(max-width: 767px)").matches;
+    const currentlyWrapped = box.classList.contains("st-code--wrap") || (isMobile && !box.classList.contains("st-code--nowrap"));
+    if (currentlyWrapped) {
+      box.classList.remove("st-code--wrap");
+      box.classList.add("st-code--nowrap");
+      cw.setAttribute("aria-pressed", "false");
+    } else {
+      box.classList.remove("st-code--nowrap");
+      box.classList.add("st-code--wrap");
+      cw.setAttribute("aria-pressed", "true");
+    }
+    return;
+  }
   const cc = e.target.closest("[data-code-copy]");
   if (cc) { copyText(cc.closest(".st-code").querySelector("pre").textContent, cc); return; }
   // an svg/html block: flip between its code and its sandboxed preview. Closing the preview also turns scripts off.
@@ -1824,12 +1908,22 @@ $("chat").addEventListener("click", (e) => {
   if (rs) {
     const fr = rs.closest(".st-code").querySelector("iframe");
     const run = fr.dataset.scripts !== "1";
-    if (run && !confirm(tr("preview.confirm", "Run this code with scripts?\n\nIt runs in your browser, cut off from this chat and from the network, but it can still freeze the tab, and it is code the model wrote.\n\nOnly this block, and only until you close the preview."))) return;
-    fillPreview(fr, run);
+    if (run) {
+      strataConfirm({
+        title: tr("preview.confirmTitle", "スクリプトを有効にして実行"),
+        message: tr("preview.confirm", "Run this code with scripts?\n\nIt runs in your browser, cut off from this chat and from the network, but it can still freeze the tab, and it is code the model wrote.\n\nOnly this block, and only until you close the preview."),
+        okLabel: tr("preview.run", "実行する"),
+        danger: true
+      }).then((ok) => { if (ok) fillPreview(fr, true); });
+      return;
+    }
+    fillPreview(fr, false);
     return;
   }
   const mc = e.target.closest("[data-msg-copy]");
   if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(messages[i].text, mc); return; }
+  const mr = e.target.closest("[data-msg-retry]");
+  if (mr) { const m = messages[+mr.closest(".st-msg").dataset.i]; if (m) retryMessage(m); return; }
   const mf = e.target.closest("[data-msg-finish]");
   if (mf) { const m = messages[+mf.closest(".st-msg").dataset.i]; if (m) finishFromThinking(m); return; }
   // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
@@ -2014,11 +2108,85 @@ function finishFromThinking(m) {
   clearUndo();
   return generateReply({into: m});
 }
+function classifyChatError(e, hadPartial) {
+  const status = e && typeof e.status === "number" ? e.status : 0;
+  const code = String((e && e.code) || "");
+  const raw = String((e && e.message) || e || "");
+  if (status === 401) {
+    return {
+      kind: "warn",
+      title: tr("pill.keyNeeded", "API キーが必要です"),
+      detail: tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom(),
+      retryable: false,
+    };
+  }
+  if (status === 409 || /ModelBusy/i.test(code) || /ModelBusy|\bbusy\b/i.test(raw)) {
+    return {
+      kind: "warn",
+      title: tr("err.busyTitle", "モデルがビジー状態です (409)"),
+      detail: tr("err.busyDetail", "モデル切替中または他の推論を実行中です。少し待ってから「再試行」を押してください。"),
+      retryable: true,
+    };
+  }
+  if (code === "STREAM_TIMEOUT") {
+    return {
+      kind: "warn",
+      title: tr("err.timeoutTitle", "応答がタイムアウトしました"),
+      detail: hadPartial
+        ? tr("err.timeoutPartial", "サーバーからの応答が一定時間途絶えました。途中までの内容は保持されています。「再試行」でやり直せます。")
+        : tr("err.timeoutDetail", "サーバーからの応答が一定時間途絶えました。接続を確認して「再試行」を押してください。"),
+      retryable: true,
+    };
+  }
+  if (code === "STREAM_DISCONNECT" || (hadPartial && (e instanceof TypeError || /network|fetch|aborted|reset|closed|stream|eof/i.test(raw)))) {
+    return {
+      kind: "warn",
+      title: tr("err.disconnectTitle", "ストリーム接続が途中で切断されました"),
+      detail: hadPartial
+        ? tr("err.disconnectPartial", "回答の受信中にサーバーとの接続が切れました。途中までの内容は保持されています。「再試行」でやり直せます。")
+        : tr("err.disconnectDetail", "サーバーとのストリーム接続が完了前に切断されました。「再試行」を押してください。"),
+      retryable: true,
+    };
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return {
+      kind: "error",
+      title: tr("err.serverUnavailableTitle", "サーバーが一時的に応答できません"),
+      detail: tr("err.serverUnavailableDetail", "サーバーが起動中または高負荷状態です (HTTP {code})。少し待ってから「再試行」を押してください。", { code: status }),
+      retryable: true,
+    };
+  }
+  if (e instanceof TypeError || /failed to fetch|networkerror|load failed|err_connection/i.test(raw)) {
+    return {
+      kind: "error",
+      title: tr("err.networkTitle", "サーバーに接続できません"),
+      detail: tr("err.networkDetail", "ネットワーク接続または Strata サーバーの稼働状態を確認して「再試行」を押してください。"),
+      retryable: true,
+    };
+  }
+  return {
+    kind: "error",
+    title: tr("toast.requestFailed", "リクエストに失敗しました"),
+    detail: raw || tr("err.unknownDetail", "予期しないエラーが発生しました。「再試行」を押してください。"),
+    retryable: true,
+  };
+}
+
+function retryMessage(m) {
+  if (busy) { stillWriting(); return; }
+  const idx = messages.indexOf(m);
+  if (idx < 0) return;
+  if (idx === messages.length - 1 && m.role === "assistant") {
+    messages.pop();
+    generateReply();
+  }
+}
+
 // an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
 async function generateReply(opts = {}) {
   const finishing = !!opts.into;
   const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
-  if (finishing) { delete m.stopped; delete m.meta; m.fromThinking = true; }
+  if (finishing) { delete m.stopped; delete m.meta; delete m.error; delete m.errorTitle; m.fromThinking = true; }
   else messages.push(m);
   renderChat();
   const el = $("chat").lastElementChild;
@@ -2045,19 +2213,37 @@ async function generateReply(opts = {}) {
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
+  let sawDone = false, timedOut = false, idleTimer = null;
+  const streamTimeoutMs = Number(window.__strataStreamTimeoutMs) > 0 ? Number(window.__strataStreamTimeoutMs) : 120000;
+  const clearIdleTimer = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+  const armIdleTimer = () => {
+    clearIdleTimer();
+    idleTimer = setTimeout(() => { timedOut = true; controller.abort(); }, streamTimeoutMs);
+  };
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
   try {
+    armIdleTimer();
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                    signal: controller.signal});
     if (!r.ok) {
-      let msg = `HTTP ${r.status}`;
-      try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-      if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
-      throw new Error(msg);
+      let msg = `HTTP ${r.status}`, errCode = "";
+      try {
+        const eb = await r.json();
+        msg = (eb && eb.error && eb.error.message) || (typeof eb.error === "string" ? eb.error : "") || msg;
+        errCode = (eb && eb.error && eb.error.code) || "";
+      } catch (e) { /* not json */ }
+      const err = new Error(msg);
+      err.status = r.status;
+      err.code = errCode;
+      throw err;
+    }
+    if (!r.body || typeof r.body.getReader !== "function") {
+      throw Object.assign(new Error("Empty response stream"), { code: "STREAM_DISCONNECT" });
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
+      armIdleTimer();
       const {value, done} = await reader.read();
       if (done) break;
       buf += dec.decode(value, {stream: true});
@@ -2067,11 +2253,16 @@ async function generateReply(opts = {}) {
         buf = buf.slice(nl + 1);
         if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
         const data = line.slice(5).trim();
-        if (data === "[DONE]") continue;
+        if (data === "[DONE]") { sawDone = true; continue; }
         let j;
         try { j = JSON.parse(data); } catch (e) { continue; }
-        if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
+        if (j.error) {
+          const err = new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
+          if (j.error.code) err.code = j.error.code;
+          throw err;
+        }
         if (j.usage) usage = j.usage;
+        if (j.choices && j.choices[0] && j.choices[0].finish_reason) sawDone = true;
         if (j.strata_mcp) {
           onTool(m, j.strata_mcp);
           // an interjection waited for a running tool: it has its result now, so the answer can stop
@@ -2094,9 +2285,22 @@ async function generateReply(opts = {}) {
         if (!frame) frame = requestAnimationFrame(paint);
       }
     }
+    if (!sawDone && !busy.cut && !m.stopped) {
+      throw Object.assign(new Error("SSE stream closed before completion"), { code: "STREAM_DISCONNECT" });
+    }
   } catch (e) {
-    if (e.name === "AbortError") m.stopped = true;
-    else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
+    if (e && e.name === "AbortError" && !timedOut) {
+      m.stopped = true;
+    } else {
+      const errObj = timedOut ? Object.assign(new Error("Stream timed out"), { code: "STREAM_TIMEOUT" }) : e;
+      const info = classifyChatError(errObj, Boolean(m.text || m.reasoning));
+      m.errorTitle = info.title;
+      m.error = info.detail;
+      m.errorRetryable = info.retryable;
+      toast(info.kind, info.title, info.detail, 8000, info.retryable ? { label: tr("chat.retry", "再試行"), run: () => retryMessage(m) } : null);
+    }
+  } finally {
+    clearIdleTimer();
   }
   const cut = busy.cut;                                      // an interjection ended it: kept as written, marked interrupted
   if (cut) m.interrupted = true;
@@ -2264,7 +2468,9 @@ function openDrawer(open) {
   $("drawer").dataset.open = String(open);
   $("drawer").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
-  if (open) { loadDrawer(); loadShared(); loadMcp(); loadMainModels(); }
+  if ($("ms-trigger")) $("ms-trigger").setAttribute("aria-expanded", String(open));
+  if (typeof syncModalBodyLock === "function") syncModalBodyLock();
+  if (open) { loadDrawer(); loadShared(); loadMcp(); loadMainModels(); if (typeof syncPresetButtons === "function") syncPresetButtons(); }
 }
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
@@ -2529,8 +2735,10 @@ function renderMainModelsUI() {
   if ($("main-model-current")) $("main-model-current").textContent = `現在: ${st.current_model_name || activeObj.model_name}${parBadge}`;
   if ($("main-model-desc")) $("main-model-desc").textContent = pickedAbout?.description || "";
   if ($("o-drawer-model")) $("o-drawer-model").textContent = `${st.current_model_name || activeObj.model_name}${parBadge}`;
+  if ($("ms-trigger-name")) $("ms-trigger-name").textContent = st.current_model_name || activeObj.model_name || health?.model || "Model";
   syncMainModelButtons();
   syncEvalParallelSelect();
+  if (typeof syncSimpleModelCards === "function") syncSimpleModelCards();
 }
 
 function _canApplyModelChoice(selEl, parEl) {
@@ -2905,9 +3113,16 @@ async function initEvalTab() {
         setEvalNotice(`「${preset.name}」を追加しました（${preset.count}問）。`);
       });
     };
-    $("eval-set-delete").onclick = () => {
+    $("eval-set-delete").onclick = async () => {
       const set = activeEvalSet;
-      if (!set || set.builtin || !confirm(`「${set.name}」を問題セットから削除しますか？ テストレポートは残ります。`)) return;
+      if (!set || set.builtin) return;
+      const ok = await strataConfirm({
+        title: "問題セットを削除",
+        message: `「${set.name}」を問題セットから削除しますか？ テストレポートは残ります。`,
+        okLabel: "削除する",
+        danger: true
+      });
+      if (!ok) return;
       return editEvalSet(async () => {
         await evalRequest("api/eval/presets/delete", {id: set.id});
         await refreshEvalSets("builtin");
@@ -3252,12 +3467,14 @@ function openEvalModal(q, r) {
 
   $("eval-modal-rerun").disabled = !!(lastEvalStatus && lastEvalStatus.running);
   modal.hidden = false;
+  if (typeof syncModalBodyLock === "function") syncModalBodyLock();
   $("eval-modal-close").focus();
 }
 
 function closeEvalModal() {
   $("eval-modal").hidden = true;
   evalModalQuestion = null;
+  if (typeof syncModalBodyLock === "function") syncModalBodyLock();
 }
 
 $("eval-modal-close").onclick = closeEvalModal;
@@ -3321,3 +3538,421 @@ function renderEvalQuestions(st) {
     return tr;
   }));
 }
+
+
+// ============================================================================
+// W23-07: Multi-Device Navigation, Unified Modal/Bottom-Sheet Manager,
+//         Simple 1-Tap Preset & Model Switcher, Command Palette (Cmd/Ctrl+K),
+//         and W23-08 StrataModelSwitcher Integration Hook
+// ============================================================================
+
+function syncModalBodyLock() {
+  const anyOpen =
+    ($("drawer") && $("drawer").dataset.open === "true") ||
+    ($("cmd-modal") && !$("cmd-modal").hidden) ||
+    ($("eval-modal") && !$("eval-modal").hidden) ||
+    ($("confirm-modal") && !$("confirm-modal").hidden) ||
+    ($("mobile-more-sheet") && !$("mobile-more-sheet").hidden);
+  document.body.classList.toggle("st-modal-lock", !!anyOpen);
+}
+
+// ---- Unified Async Confirm Modal (replaces blocking window.confirm) ----
+let _confirmResolver = null;
+let _confirmPrevFocus = null;
+function _closeConfirm(result) {
+  const modal = $("confirm-modal");
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  syncModalBodyLock();
+  const resolve = _confirmResolver;
+  _confirmResolver = null;
+  const prev = _confirmPrevFocus;
+  _confirmPrevFocus = null;
+  if (prev && typeof prev.focus === "function") { try { prev.focus(); } catch (e) {} }
+  if (resolve) resolve(!!result);
+}
+function strataConfirm(opts = {}) {
+  const modal = $("confirm-modal");
+  if (!modal) return Promise.resolve(window.confirm(opts.message || ""));
+  if (_confirmResolver) _closeConfirm(false);
+  _confirmPrevFocus = document.activeElement;
+  $("confirm-title").textContent = opts.title || "確認";
+  $("confirm-message").textContent = opts.message || "";
+  const okBtn = $("confirm-ok");
+  const cancelBtn = $("confirm-cancel");
+  okBtn.textContent = opts.okLabel || "OK";
+  cancelBtn.textContent = opts.cancelLabel || "キャンセル";
+  okBtn.classList.toggle("st-btn--danger", !!opts.danger);
+  okBtn.classList.toggle("st-btn--primary", !opts.danger);
+  modal.hidden = false;
+  syncModalBodyLock();
+  okBtn.focus();
+  return new Promise((resolve) => { _confirmResolver = resolve; });
+}
+if ($("confirm-ok")) $("confirm-ok").onclick = () => _closeConfirm(true);
+if ($("confirm-cancel")) $("confirm-cancel").onclick = () => _closeConfirm(false);
+if ($("confirm-close")) $("confirm-close").onclick = () => _closeConfirm(false);
+if ($("confirm-modal")) $("confirm-modal").onclick = (e) => { if (e.target === $("confirm-modal")) _closeConfirm(false); };
+
+// ---- Simple 1-Tap Operation Mode Presets (W23-08 compatible) ----
+const SIMPLE_PRESETS = {
+  fast:     { label: "高速",       thinking: "none",   show: false, temperature: DEFAULTS.temperature },
+  balanced: { label: "標準",       thinking: "medium", show: true,  temperature: DEFAULTS.temperature },
+  deep:     { label: "じっくり",   thinking: "high",   show: true,  temperature: DEFAULTS.temperature },
+  exact:    { label: "厳密・再現", thinking: "low",    show: true,  temperature: 0 },
+};
+
+function detectActivePreset(s = settings) {
+  if (!s) return "balanced";
+  if (+s.temperature === 0) return "exact";
+  const th = thinkingForFamily(s.thinking);
+  if (th === "none") return "fast";
+  if (th === "high" || th === "max") return "deep";
+  return "balanced";
+}
+
+function syncPresetButtons() {
+  const active = detectActivePreset(settings);
+  const meta = SIMPLE_PRESETS[active] || SIMPLE_PRESETS.balanced;
+  for (const btn of document.querySelectorAll("#ms-preset-group .st-preset-btn")) {
+    const on = btn.dataset.preset === active;
+    btn.setAttribute("aria-pressed", String(on));
+    btn.classList.toggle("is-active", on);
+  }
+  if ($("ms-preset-active-label")) $("ms-preset-active-label").textContent = meta.label;
+  if ($("ms-trigger-preset")) $("ms-trigger-preset").textContent = meta.label;
+}
+
+function applySimplePreset(presetKey, announce = true) {
+  const p = SIMPLE_PRESETS[presetKey];
+  if (!p) return;
+  const fam = health && health.family;
+  let thinking = p.thinking;
+  if (fam === "hy4") {
+    thinking = presetKey === "fast" ? "none" : (presetKey === "deep" ? "max" : "high");
+  } else if (fam === "inkling2" && presetKey === "balanced") {
+    thinking = "low";
+  }
+  settings = Object.assign({}, settings, {
+    thinking,
+    show: p.show,
+    temperature: p.temperature,
+    top_p: DEFAULTS.top_p,
+    top_k: DEFAULTS.top_k,
+  });
+  store.set("sampling", settings);
+  loadDrawer(settings);
+  syncPresetButtons();
+  window.dispatchEvent(new CustomEvent("strata:preset-changed", {detail: {preset: presetKey, settings}}));
+  window.dispatchEvent(new CustomEvent("strata:settings-changed", {detail: {settings}}));
+  if (announce) toast("success", `モードを「${p.label}」に切替`, "次のメッセージから即座に反映されます。", 2600);
+}
+
+for (const btn of document.querySelectorAll("#ms-preset-group .st-preset-btn")) {
+  btn.onclick = () => applySimplePreset(btn.dataset.preset, true);
+}
+
+// ---- Simple 1-Tap Visual Model Cards (About + Drawer) ----
+function syncSimpleModelCards() {
+  const st = mainModelsState;
+  const models = st && Array.isArray(st.models) ? st.models : [];
+  const activeId = st?.active_model;
+  const activeParallel = Number(st?.active_parallel) || 1;
+  const aboutSel = $("main-model-select");
+  const aboutPar = $("main-model-parallel");
+  const selectedId = aboutSel?.value || activeId;
+
+  const cardsHost = $("main-model-cards");
+  if (cardsHost) {
+    cardsHost.replaceChildren(...models.map((m) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "st-model-card" + (m.id === selectedId ? " is-selected" : "") + (m.id === activeId ? " is-active" : "");
+      btn.dataset.testid = `ms-model-card-${m.id}`;
+      btn.setAttribute("aria-pressed", String(m.id === selectedId));
+      const top = document.createElement("div");
+      top.className = "st-model-card__top";
+      const name = document.createElement("span");
+      name.className = "st-model-card__name";
+      name.textContent = m.label || m.model_name || m.id;
+      top.append(name);
+      if (m.id === activeId) {
+        const badge = document.createElement("span");
+        badge.className = "st-badge st-badge--ok";
+        badge.textContent = "稼働中";
+        top.append(badge);
+      }
+      const desc = document.createElement("span");
+      desc.className = "st-model-card__desc";
+      desc.textContent = m.description || m.model_name || "";
+      btn.append(top, desc);
+      btn.onclick = () => {
+        if (aboutSel) {
+          aboutSel.value = m.id;
+          aboutSel.dispatchEvent(new Event("change"));
+        }
+        syncSimpleModelCards();
+      };
+      return btn;
+    }));
+  }
+
+  // Parallel pills for currently selected model
+  const pillsHost = $("main-model-parallel-pills");
+  if (pillsHost && aboutPar) {
+    const picked = models.find(m => m.id === selectedId);
+    const opts = [...aboutPar.options];
+    if (picked?.parallel_optimized && opts.length > 1) {
+      pillsHost.hidden = false;
+      const lbl = document.createElement("span");
+      lbl.className = "muted small";
+      lbl.textContent = "並列数:";
+      pillsHost.replaceChildren(lbl, ...opts.map((o) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ms-parallel-pill" + (o.value === aboutPar.value ? " is-active" : "");
+        b.dataset.testid = `ms-parallel-${o.value}`;
+        b.textContent = o.textContent;
+        b.onclick = () => {
+          aboutPar.value = o.value;
+          aboutPar.dispatchEvent(new Event("change"));
+          syncSimpleModelCards();
+        };
+        return b;
+      }));
+    } else {
+      pillsHost.hidden = true;
+    }
+  }
+
+  // Compact 1-tap cards inside Settings Drawer
+  const drawerCards = $("drawer-model-cards");
+  const drawerSel = $("drawer-main-model");
+  if (drawerCards && drawerSel && models.length) {
+    drawerCards.replaceChildren(...models.map((m) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "st-model-card" + (m.id === drawerSel.value ? " is-selected" : "") + (m.id === activeId ? " is-active" : "");
+      btn.innerHTML = `<div class="st-model-card__top"><span class="st-model-card__name">${esc(m.label || m.model_name || m.id)}</span>${m.id === activeId ? '<span class="st-badge st-badge--ok">稼働中</span>' : ""}</div>`;
+      btn.onclick = () => {
+        drawerSel.value = m.id;
+        drawerSel.dispatchEvent(new Event("change"));
+        syncSimpleModelCards();
+      };
+      return btn;
+    }));
+  }
+
+  if ($("ms-trigger-name") && st?.current_model_name) {
+    $("ms-trigger-name").textContent = st.current_model_name + (activeParallel > 1 ? ` ×${activeParallel}` : "");
+  }
+}
+
+// ---- Header Model Trigger & Tablet Rail Settings Button ----
+if ($("ms-trigger")) {
+  $("ms-trigger").onclick = () => openDrawer($("drawer").dataset.open !== "true");
+}
+if ($("rail-settings-btn")) {
+  $("rail-settings-btn").onclick = () => openDrawer(true);
+}
+
+// ---- Mobile "More" Bottom Sheet ----
+function openMoreSheet(open) {
+  const sheet = $("mobile-more-sheet");
+  if (!sheet) return;
+  sheet.hidden = !open;
+  if (open) {
+    const unloadSrc = $("unload-btn");
+    if ($("more-action-unload-label") && unloadSrc) {
+      $("more-action-unload-label").textContent = unloadSrc.textContent || "Unload / Load";
+    }
+    if ($("more-action-unload") && unloadSrc) $("more-action-unload").disabled = unloadSrc.disabled;
+    if ($("more-action-kv") && $("kv-reset-btn")) $("more-action-kv").disabled = $("kv-reset-btn").disabled;
+  }
+  syncModalBodyLock();
+}
+if ($("dock-more-btn")) $("dock-more-btn").onclick = () => openMoreSheet(true);
+if ($("mobile-more-close")) $("mobile-more-close").onclick = () => openMoreSheet(false);
+if ($("mobile-more-sheet")) $("mobile-more-sheet").onclick = (e) => { if (e.target === $("mobile-more-sheet")) openMoreSheet(false); };
+if ($("more-action-settings")) $("more-action-settings").onclick = () => { openMoreSheet(false); openDrawer(true); };
+if ($("more-action-cmd")) $("more-action-cmd").onclick = () => { openMoreSheet(false); openCmdModal(true); };
+if ($("more-action-kv")) $("more-action-kv").onclick = () => { openMoreSheet(false); if ($("kv-reset-btn")) $("kv-reset-btn").click(); };
+if ($("more-action-unload")) $("more-action-unload").onclick = () => { openMoreSheet(false); if ($("unload-btn")) $("unload-btn").click(); };
+if ($("more-action-theme")) $("more-action-theme").onclick = () => { openMoreSheet(false); flipTheme(); };
+for (const b of document.querySelectorAll("#mobile-more-sheet [data-tab]")) {
+  b.onclick = () => { openMoreSheet(false); showTab(b.dataset.tab); };
+}
+
+// ---- Quick Command & Model Switcher Palette (Cmd/Ctrl+K) ----
+let _cmdItems = [];
+let _cmdIndex = 0;
+
+function _buildCommandList() {
+  const items = [
+    { group: "移動", title: "チャット (Chat)", sub: "Shortcut: 1", run: () => showTab("chat") },
+    { group: "移動", title: "モニター (Monitor)", sub: "Shortcut: 2", run: () => showTab("monitor") },
+    { group: "移動", title: "ベンチマーク (Eval)", sub: "Shortcut: 3", run: () => showTab("eval") },
+    { group: "移動", title: "設定・概要 (About)", sub: "Shortcut: 4", run: () => showTab("about") },
+  ];
+  if ($("tab-btn-images") && !$("tab-btn-images").hidden) {
+    items.push({ group: "移動", title: "画像生成 (Images)", sub: "タブ移動", run: () => showTab("images") });
+  }
+  if ($("tab-btn-experts") && !$("tab-btn-experts").hidden) {
+    items.push({ group: "移動", title: "Experts マップ", sub: "タブ移動", run: () => showTab("experts") });
+  }
+  items.push(
+    { group: "動作モード（1タップ）", title: "⚡ 高速モード", sub: "思考OFF・即答重視", run: () => applySimplePreset("fast", true) },
+    { group: "動作モード（1タップ）", title: "✨ 標準モード", sub: "速度と精度のバランス", run: () => applySimplePreset("balanced", true) },
+    { group: "動作モード（1タップ）", title: "🧠 じっくり思考モード", sub: "難問・設計向け", run: () => applySimplePreset("deep", true) },
+    { group: "動作モード（1タップ）", title: "🎯 厳密・再現モード", sub: "Temperature 0", run: () => applySimplePreset("exact", true) },
+  );
+  const models = mainModelsState?.models || [];
+  for (const m of models) {
+    const active = m.id === mainModelsState?.active_model;
+    items.push({
+      group: "モデル切替",
+      title: `${m.label || m.model_name || m.id}${active ? " (稼働中)" : ""}`,
+      sub: m.description || m.model_name || "",
+      run: () => { if (!active) switchMainModel(m.id, m.parallel); else toast("info", "すでに稼働中です", m.label || m.id, 2000); },
+    });
+  }
+  items.push(
+    { group: "クイック操作", title: "チャット＆モデル設定を開く", sub: "詳細設定・切替", run: () => openDrawer(true) },
+    { group: "クイック操作", title: "新しいチャットを開始", sub: "New chat", run: () => { showTab("chat"); if ($("new-btn")) $("new-btn").click(); } },
+    { group: "クイック操作", title: "ライト / ダークテーマ切替", sub: "Appearance", run: () => flipTheme() },
+    { group: "クイック操作", title: "KVキャッシュをリセット", sub: "KV Reset", run: () => { if ($("kv-reset-btn") && !$("kv-reset-btn").disabled) $("kv-reset-btn").click(); } },
+  );
+  return items;
+}
+
+function _renderCmdList(query = "") {
+  const list = $("cmd-list");
+  if (!list) return;
+  const q = query.trim().toLowerCase();
+  const all = _buildCommandList();
+  _cmdItems = q ? all.filter(it => (it.title + " " + it.sub + " " + it.group).toLowerCase().includes(q)) : all;
+  _cmdIndex = Math.min(_cmdIndex, Math.max(0, _cmdItems.length - 1));
+  const nodes = [];
+  let lastGroup = null;
+  _cmdItems.forEach((it, idx) => {
+    if (it.group !== lastGroup) {
+      lastGroup = it.group;
+      const g = document.createElement("div");
+      g.className = "cmd-group-label";
+      g.textContent = it.group;
+      nodes.push(g);
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "option";
+    btn.className = "cmd-item" + (idx === _cmdIndex ? " is-focused" : "");
+    btn.setAttribute("aria-selected", String(idx === _cmdIndex));
+    btn.innerHTML = `<span>${esc(it.title)}</span><span class="cmd-item__sub">${esc(it.sub)}</span>`;
+    btn.onclick = () => { openCmdModal(false); it.run(); };
+    nodes.push(btn);
+  });
+  if (!nodes.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted small";
+    empty.style.padding = "16px";
+    empty.textContent = "一致するコマンドがありません";
+    nodes.push(empty);
+  }
+  list.replaceChildren(...nodes);
+}
+
+function openCmdModal(open) {
+  const modal = $("cmd-modal");
+  if (!modal) return;
+  modal.hidden = !open;
+  syncModalBodyLock();
+  if (open) {
+    _cmdIndex = 0;
+    if ($("cmd-search")) $("cmd-search").value = "";
+    _renderCmdList("");
+    if ($("cmd-search")) $("cmd-search").focus();
+  }
+}
+if ($("cmd-palette-btn")) $("cmd-palette-btn").onclick = () => openCmdModal(true);
+if ($("cmd-close")) $("cmd-close").onclick = () => openCmdModal(false);
+if ($("cmd-modal")) $("cmd-modal").onclick = (e) => { if (e.target === $("cmd-modal")) openCmdModal(false); };
+if ($("cmd-search")) {
+  $("cmd-search").oninput = () => { _cmdIndex = 0; _renderCmdList($("cmd-search").value); };
+  $("cmd-search").onkeydown = (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); _cmdIndex = Math.min(_cmdItems.length - 1, _cmdIndex + 1); _renderCmdList($("cmd-search").value); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); _cmdIndex = Math.max(0, _cmdIndex - 1); _renderCmdList($("cmd-search").value); }
+    else if (e.key === "Enter" && _cmdItems[_cmdIndex]) { e.preventDefault(); const it = _cmdItems[_cmdIndex]; openCmdModal(false); it.run(); }
+  };
+}
+
+// ---- Global Keyboard Shortcuts (PC / Windows / macOS) ----
+document.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openCmdModal($("cmd-modal").hidden);
+    return;
+  }
+  if (e.key === "Escape") {
+    if ($("confirm-modal") && !$("confirm-modal").hidden) { _closeConfirm(false); return; }
+    if ($("cmd-modal") && !$("cmd-modal").hidden) { openCmdModal(false); return; }
+    if ($("mobile-more-sheet") && !$("mobile-more-sheet").hidden) { openMoreSheet(false); return; }
+    if ($("eval-modal") && !$("eval-modal").hidden) { closeEvalModal(); return; }
+    if ($("drawer") && $("drawer").dataset.open === "true") { openDrawer(false); return; }
+    return;
+  }
+  const tag = (document.activeElement && document.activeElement.tagName) || "";
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (document.activeElement && document.activeElement.isContentEditable);
+  const modalOpen = document.body.classList.contains("st-modal-lock");
+  if (!typing && !modalOpen && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const keyTabs = { "1": "chat", "2": "monitor", "3": "eval", "4": "about" };
+    if (keyTabs[e.key]) {
+      e.preventDefault();
+      showTab(keyTabs[e.key]);
+    }
+  }
+});
+
+// ---- Initial Preset Sync + W23-08 Auto-Mount Hook + Public StrataUI API ----
+syncPresetButtons();
+
+if (window.StrataModelSwitcher && typeof window.StrataModelSwitcher.mount === "function" && $("ms-trigger-host")) {
+  try {
+    $("ms-trigger-host").innerHTML = "";
+    window.strataModelSwitcher = window.StrataModelSwitcher.mount({
+      triggerHost: $("ms-trigger-host"),
+      panelHost: $("ms-panel-host") || document.body,
+      apiBase: "",
+      headersFn: headers,
+      onSettingsChange: (payload) => {
+        const s = (payload && payload.settings) ? payload.settings : (payload || {});
+        settings = Object.assign({}, settings, s);
+        if (payload && payload.chatPayloadPatch) {
+          window.__strataChatPayloadPatch = payload.chatPayloadPatch;
+        }
+        store.set("sampling", settings);
+        loadDrawer(settings);
+        syncPresetButtons();
+      },
+      onModelSwitched: () => { loadHealth(); loadMainModels(); if (typeof loadConfig === "function") loadConfig(); }
+    });
+  } catch (err) {
+    console.warn("StrataModelSwitcher mount skipped:", err);
+  }
+}
+
+window.StrataUI = {
+  openDrawer,
+  openCmdModal,
+  openMoreSheet,
+  confirm: strataConfirm,
+  toast,
+  showTab,
+  applyPreset: applySimplePreset,
+  getState: () => ({
+    tab,
+    preset: detectActivePreset(settings),
+    theme: document.documentElement.dataset.theme,
+    model: health?.model || mainModelsState?.current_model_name || "",
+  }),
+};
