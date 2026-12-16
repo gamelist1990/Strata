@@ -1242,6 +1242,8 @@ public:
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     /// CS-T: the GGUF in place assembles the missed experts on `fetch_threads_` threads.
     void prefetch(int64_t layer, const int64_t* experts, int64_t n) override;
+    /// W125: thread-safe zero-copy prefetch for ver_pp (100%-resident mmap via tl_zc_state, pread only uncached).
+    void prefetch_zc(int64_t layer, const int64_t* experts, int64_t n);
     int64_t prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) override;
     int64_t wait_landed(int64_t layer, const int64_t* experts, int64_t n, uint8_t* state) override;
     void prefetch_end() override;

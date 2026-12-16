@@ -2881,6 +2881,33 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
     }
 }
 
+void FileExpertSource::prefetch_zc(int64_t layer, const int64_t* experts, int64_t n) {
+    if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (io_fill_ && io_pf_ && direct_.empty()) {
+        prefetch(layer, experts, n);
+        return;
+    }
+    static const auto w28_cfg = strata::core::w28_03::DecodeCpuSyncOptConfig::from_env();
+    static const bool cold_zc_safe_only = [] {
+        const char* v = std::getenv("STRATA_COLD_ZC_SAFE_ONLY");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        const char* f = std::getenv("STRATA_W28_01_FIX");
+        return f != nullptr && f[0] == '0';
+    }();
+    const bool guard_tripped = cold_pipe_ && cold_pipe_->ready() && cold_pipe_->guard().circuit_tripped();
+    const bool zc_allowed = strata::core::w28_03::allow_zc_with_cold_guard(
+        cold_zc_safe_only, guard_tripped, w28_cfg.zc_mem_avail_guard);
+    std::vector<Fill> todo;
+    const auto t0 = std::chrono::steady_clock::now();
+    claim_todo(layer, experts, n, todo, nullptr, zc_allowed);
+    fill_many(todo);
+    if (io_pf_ && !todo.empty()) {
+        io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                              std::memory_order_relaxed);
+        io_crit_n_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 namespace {
 struct ZcThreadState {
     std::vector<int64_t> zc_keys;
@@ -2951,6 +2978,10 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (only_uncached && !cold[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) continue;
             if (!zc_ok.empty() && zc_ok[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) {
                 zc_st.zc_keys.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
+                if (n_expert_ <= 1024 && e >= 0 && e < 1024) {
+                    zc_st.zc_layer = layer;
+                    zc_st.zc_bitset[(size_t) e >> 6] |= (1ULL << ((size_t) e & 63));
+                }
                 continue;
             }
             size_t v = 0;

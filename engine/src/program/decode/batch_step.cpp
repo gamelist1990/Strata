@@ -156,7 +156,13 @@ public:
             auto lk = lock_mu();
             return real_->prefetch_begin(layer, experts, n, pending);
         }
-        prefetch(layer, experts, n);
+        // W125: ver_pp uses per-thread tl_zc_state + stage_mu_-protected fill_many for uncached only,
+        // eliminating redundant 1.78 MiB pread copies of 100%-resident experts without holding src_mu_.
+        if (fsrc_) {
+            fsrc_->prefetch_zc(layer, experts, n);
+        } else {
+            prefetch(layer, experts, n);
+        }
         for (int64_t i = 0; i < n; ++i) pending[i] = 0;
         return 0;
     }
@@ -182,12 +188,15 @@ public:
         return (forward_lifecycle_ && real_) ? real_->linux_file_defaults() : false;
     }
     bool zc_roles(int64_t layer, int64_t expert, const uint8_t** p) override {
-        if (forward_lifecycle_ && real_) {
-            // Wave 88: FileExpertSource::zc_roles() uses thread-local tl_zc_state(this),
-            // immutable role_ptr_/role_bytes_, and relaxed atomic counters only (lock-free safe).
+        if (real_) {
+            // Wave 88 + Wave 125: FileExpertSource::zc_roles() uses thread-local tl_zc_state(this),
+            // immutable role_ptr_/role_bytes_, and relaxed atomic counters only (lock-free safe
+            // for both primary ver and secondary ver_pp).
             if (fsrc_) return fsrc_->zc_roles(layer, expert, p);
-            auto lk = lock_mu();
-            return real_->zc_roles(layer, expert, p);
+            if (forward_lifecycle_) {
+                auto lk = lock_mu();
+                return real_->zc_roles(layer, expert, p);
+            }
         }
         (void) layer; (void) expert; (void) p;
         return false;
@@ -322,7 +331,7 @@ public:
         pp_dispatch_.ms_actq = 0.0;
         pp_dispatch_.ms_jobs = 0.0;
         pp_dispatch_.ms_run = 0.0;
-        pp_dispatch_.cold_mode = 0;
+        pp_dispatch_.cold_mode = (primary.cold_mode >= 3) ? 3 : 0;
         pp_dispatch_.cold_zc = 0;
         pp_dispatch_.cold_layers = 0;
         pp_dispatch_.cold_pending = 0;
