@@ -198,6 +198,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                 std::fflush(stderr);
             }
         }
+        (void) cudaDeviceSynchronize();
         if (!sp.relayout(want_p, xcache.device_slot(new_first), new_bytes, cerr, tail_p)) {
             return false;
         }
@@ -1320,6 +1321,17 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         }
         const std::vector<PSeg>& run_segs =
             strata::prefill::w32_04_coread_multi_enabled() ? active_segs : segs;
+#if !defined(STRATA_GPU_METAL)
+        for (const PSeg& sg : run_segs) {
+            strata::core::SessionState* s0 = !sg.stage_ss.empty() && sg.stage_ss[0] != nullptr ? sg.stage_ss[0] : &ss;
+            if (s0 != nullptr && s0->gdn_vmm && !s0->gdn_vmm_mapped) {
+                if (!batch.kv_ctl.kvg_ensure_session_gdn(*s0, main_cs, adapt_quiesce)) {
+                    ce = "prefill (co-read): failed to remap GDN VMM state";
+                    return false;
+                }
+            }
+        }
+#endif
         if (!run_segs.empty() && !ensure_kvg_lo_and_deep_pipe(ce)) return false;
         if (!run_segs.empty() && strata::core::prefill_vram::w102_vram_q8_loan_enabled()) {
             std::vector<int64_t> r_lens;

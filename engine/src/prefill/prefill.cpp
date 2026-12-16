@@ -10107,6 +10107,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const Seg& sg = segs[i];
         return (size_t) depth < sg.stage_ss.size() && sg.stage_ss[(size_t) depth] != nullptr ? sg.stage_ss[(size_t) depth] : m.ss;
     };
+#if !defined(STRATA_GPU_METAL)
+    // Wave 134: Backstop guarantee that every segment's VMM-backed GDN state (solo or batch slot unmapped by W24-V6)
+    // is mapped before layer-major prefill kernels touch ss->gdn_state (fixes co-read illegal memory access).
+    for (size_t i = 0; i < segs.size(); ++i) {
+        core::SessionState* ssi = ss_of(i);
+        if (ssi != nullptr && ssi->gdn_vmm && !ssi->gdn_vmm_mapped) {
+            if (!strata::core::session_gdn_vmm_ensure(*ssi, g, (void*) m.cs)) {
+                err = "prefill (layer-major): failed to remap GDN VMM state for segment " + std::to_string(i);
+                return false;
+            }
+        }
+    }
+#endif
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
