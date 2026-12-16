@@ -500,6 +500,31 @@ namespace {
 // and layer on the host before the pool can start; q8k_quant_avx2 writes the same bytes.  cpu_avx2_ok() too:
 // iq_avx2.cpp is compiled for AVX2 (an AVX-only CPU, or STRATA_FORCE_ISA=avx, keeps ggml's).  STRATA_NO_Q8K_AVX2=1:
 // ggml's on any CPU.
+// W113-C: Runtime 0-ULP bit-exact verification for Zen 4 AVX-512 VNNI q8k_quant_avx512 (kq_avx512.cpp).
+bool q8k_avx512_fast(int type) {
+    if (type != (int) kTQ8_K) return false;
+    static const bool ok = []() -> bool {
+        if (!cpu_avx512_ok() || std::getenv("STRATA_NO_Q8K_AVX2") != nullptr) return false;
+        constexpr int n = 2048;
+        std::vector<float> x(n, 0.0f);
+        uint32_t seed = 0x51213u;
+        // Block 0: all zeros (verify zero-block handling); Blocks 1..7: pseudo-random + exact ties.
+        for (int i = 256; i < n; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            x[(size_t) i] = ((float) ((int) (seed >> 8) % 2001) - 1000.f) * 0.001f;
+        }
+        x[260] = -1.5f; x[270] = 1.5f; // first-max sign tie
+        std::vector<uint8_t> got(row_size_of(kTQ8_K, n), 0xA5), want(row_size_of(kTQ8_K, n), 0xA5);
+        q8k_quant_avx512(x.data(), got.data(), n);
+        q8k_quant_avx2(x.data(), want.data(), n);
+        const bool match = std::memcmp(got.data(), want.data(), got.size()) == 0;
+        if (!match) {
+            std::fprintf(stderr, "strata: WARNING q8k_quant_avx512 parity mismatch; falling back\n");
+        }
+        return match;
+    }();
+    return ok;
+}
 bool q8k_avx2(int type) {
     static const bool on = cpu_avx2_ok() && std::getenv("STRATA_NO_Q8K_AVX2") == nullptr;
     return on && type == (int) kTQ8_K;
@@ -623,6 +648,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+    if (q8k_avx512_fast(f.gu_act)) { q8k_quant_avx512(x, dst, f.n_embd); return; }
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.gu_act == (int) kTQ8_K) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
@@ -641,6 +667,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+    if (q8k_avx512_fast(f.d_act)) { q8k_quant_avx512(h, dst, f.n_ff); return; }
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.d_act == (int) kTQ8_K) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
@@ -659,6 +686,7 @@ void native_quant_h_range(const NativeFmt& f, const float* h, void* dst, int r0,
     const int len = r1 - r0;
     const float* src = h + r0;
     uint8_t* out = (uint8_t*) dst + (size_t) (r0 / qblk) * qblk_bytes;
+    if (q8k_avx512_fast(f.d_act)) { q8k_quant_avx512(src, out, len); return; }
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.d_act == (int) kTQ8_K) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(src, out, len); return; }
@@ -1125,6 +1153,7 @@ void native_gu_quant_fused_range(const NativeFmt& f, const uint8_t* blob, const 
         const size_t hq_off = (size_t) (c0 / qblk) * qblk_bytes;
         for (int t = 0; t < nt; ++t) {
             uint8_t* dst = (uint8_t*) hq[t] + hq_off;
+            if (q8k_avx512_fast(f.d_act)) { q8k_quant_avx512(l1_ff[t], dst, len); continue; }
 #if defined(STRATA_OWN_CPU_QUANT)
             if (f.d_act == (int) kTQ8_K) {
                 if (const auto* k = q8k_avx512_kernel()) { k->fn(l1_ff[t], dst, len); continue; }

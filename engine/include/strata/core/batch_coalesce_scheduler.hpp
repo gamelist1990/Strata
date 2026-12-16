@@ -26,7 +26,7 @@ struct CoalesceSchedulerConfig {
     bool prioritize_ready_followers = true;   // STRATA_BATCH_PRIORITIZE_CO_READY: admit pre-warmed followers before unprefilled BGENs
     int64_t long_prompt_burst_min_tokens = 2048; // STRATA_BATCH_CO_LONG_MIN_TOKENS: hold initial burst wait (up to co_wait_ms) for long prompts
     int64_t solo_anchor_min_tokens = 2048;    // STRATA_SOLO_ANCHOR_MIN_TOKENS: min solo prefill length to save a suffix-free prefix anchor
-    int64_t solo_anchor_tail_margin = 128;    // W112-B: STRATA_SOLO_ANCHOR_TAIL_MARGIN (128 tok cuts post-anchor suffix prefill ~3x)
+    int64_t solo_anchor_tail_margin = 96;     // W113-A: STRATA_SOLO_ANCHOR_TAIL_MARGIN (96 tok leaves minimal suffix on Code16K)
     int64_t solo_anchor_grid = 64;            // W112-B: STRATA_SOLO_ANCHOR_GRID (64-tok 4-aligned grid)
     bool solo_gen_anchor = true;              // STRATA_SOLO_GEN_ANCHOR: W26-03 save suffix-free anchor on initial solo GEN (admit_slot < 0) in batch>=2 mode
 
@@ -65,7 +65,7 @@ struct CoalesceSchedulerConfig {
         cfg.solo_anchor_min_tokens =
             std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_MIN_TOKENS", 2048), 512, 65536);
         cfg.solo_anchor_tail_margin =
-            std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_TAIL_MARGIN", 128), 64, 4096);
+            std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_TAIL_MARGIN", 96), 64, 4096);
         const int64_t raw_grid = std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_GRID", 64), 4, 4096);
         cfg.solo_anchor_grid = std::max<int64_t>(4, raw_grid & ~int64_t{3});
         cfg.solo_gen_anchor = read_env_bool("STRATA_SOLO_GEN_ANCHOR", eff_batch >= 2);

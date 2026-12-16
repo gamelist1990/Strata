@@ -788,7 +788,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             segs[0].n = lead.n;
         }
         const auto cow_plan = strata::core::batch_coalesce::plan_cow_prefix_milestones(lead.pos0, raw_fol_lcp);
-        const std::vector<int64_t>& fol_lcp = cow_plan.follower_lcp;
+        std::vector<int64_t> fol_lcp = cow_plan.follower_lcp;
         const int64_t max_cow_lcp = cow_plan.max_matching_lcp;
         const size_t cow_count = cow_plan.matching_count;
         const bool do_cow_prefix = (cow_count > 0);
@@ -1072,6 +1072,89 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             std::fprintf(stderr, "strata batch: shared-prefix VMM CoW broadcast: up to %lld tokens aliased to %zu/%zu follower slot(s)\n",
                          (long long) max_cow_lcp, cow_count, used.size());
             std::fflush(stderr);
+        }
+        // W113-A: Post-anchor follower VMM CoW aliasing when lead already prefilled past the shared prefix
+        // (e.g. solo->batch promotion with lead.pos0 == r > anchor_pos, so plan_cow_prefix_milestones skipped followers).
+        if (shared_prefix_vmm && kvg.on && bslot_ss.size() == 1 && lead.pos0 > 0 && !prefix_anchors.empty()) {
+            const int64_t ss_cells = strata::core::session_kv_elastic_cells(ss);
+            const std::vector<uint64_t> lead_bh_pa = compute_block_hashes_i64(ids.data(), r);
+            auto take_chunk_pa = [&]() -> strata::core::VmmChunk {
+                if (kvg.spare.empty()) return 0;
+                const strata::core::VmmChunk h = kvg.spare.back();
+                kvg.spare.pop_back();
+                return h;
+            };
+            auto give_chunk_pa = [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); };
+            size_t pa_aliased = 0;
+            int64_t pa_max_lcp = 0;
+            for (size_t fi = 0; fi < used.size(); ++fi) {
+                if (fol_lcp[fi] > 0 || raw_fol_lcp[fi] < 256) continue;
+                const int64_t max_anc = std::min<int64_t>(raw_fol_lcp[fi], ss_cells);
+                const SharedPrefixAnchor* best_anc = nullptr;
+                int64_t best_anc_len = 0;
+                for (const SharedPrefixAnchor& anc : prefix_anchors) {
+                    const int64_t alen = (int64_t) anc.ids.size();
+                    if (alen >= 256 && alen <= max_anc && (alen & 3) == 0 && alen > best_anc_len &&
+                        fast_lcp_aligned4_i64_i32(ids.data(), lead_bh_pa, anc.ids.data(), anc.block_hashes, alen) == alen) {
+                        best_anc = &anc;
+                        best_anc_len = alen;
+                    }
+                }
+                if (best_anc == nullptr || best_anc_len < 256) continue;
+                const CoReq* c = used[fi];
+                strata::core::SessionState& dst_ss = *bslot_ss[0][(size_t) c->slot];
+                adapt_quiesce();
+                const int64_t cow_need = strata::core::session_kv_elastic_cow_need_chunks(ss, dst_ss, best_anc_len);
+                if (!batch.kv_ctl.kvg_reserve_spare(cow_need, &ss, adapt_quiesce)) {
+                    ensure_prefill_vram(prefill_floor_mib, segs[fi + 1].n, true, "post-anchor CoW");
+                    if (!batch.kv_ctl.kvg_reserve_spare(cow_need, &ss, adapt_quiesce)) continue;
+                }
+                if (!strata::core::session_kv_elastic_cow_alias(ss, dst_ss, best_anc_len, take_chunk_pa, nullptr, give_chunk_pa)) {
+                    continue;
+                }
+                if (!batch.kv_ctl.kvg_ensure_session(&dst_ss, (int64_t) c->ids.size() + 256, adapt_quiesce)) {
+                    ce = "post-anchor broadcast: follower elastic K/V could not grow";
+                    return false;
+                }
+                if (!strata::core::conversation_checkpoint_restore(best_anc->ck, dst_ss, g, ce)) {
+                    return false;
+                }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (batch_df2) {
+                    bool df2_restored = false;
+                    if (!batch.drain.slot_df2[(size_t) c->slot]->copy_prefix_state_from(
+                            df2, best_anc->ids.data(), best_anc_len, &df2_restored, ce)) {
+                        return false;
+                    }
+                    if (!df2_restored) {
+                        bool cold_stash = false;
+                        batch.drain.slot_df2[(size_t) c->slot]->begin_request(
+                            best_anc->ids.data(), best_anc_len, best_anc_len, &cold_stash);
+                        if (cold_stash && batch.drain.slot_df2[(size_t) c->slot]->last_missing >= 1024) {
+                            batch.drain.slot_df2[(size_t) c->slot]->reset();
+                        }
+                    }
+                }
+#endif
+                fol_lcp[fi] = best_anc_len;
+                PSeg& sg = segs[fi + 1];
+                sg.pos0 = best_anc_len;
+                sg.tokens += best_anc_len;
+                sg.n -= best_anc_len;
+                ++pa_aliased;
+                if (best_anc_len > pa_max_lcp) pa_max_lcp = best_anc_len;
+            }
+            if (pa_aliased > 0) {
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    ce = "post-anchor broadcast: post-alias sync failed";
+                    return false;
+                }
+                batch.kv_ctl.kvg_flush_spare();
+                std::fprintf(stderr,
+                             "strata batch: post-anchor VMM CoW broadcast: up to %lld tokens aliased to %zu/%zu follower slot(s)\n",
+                             (long long) pa_max_lcp, pa_aliased, used.size());
+                std::fflush(stderr);
+            }
         }
         // Pre-run_multi elastic KV invariant: verify every follower slot has mapped VMM cells covering its prompt.
         if (kvg.on && !bslot_ss.empty()) {
@@ -1984,7 +2067,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                     if (u > 0.0f) cands.push_back({u, (int32_t) l, (int32_t) e});
                 }
             }
-            const size_t kMaxDyn = 384;
+            const size_t kMaxDyn = 512;
             if (cands.size() > kMaxDyn) {
                 std::nth_element(cands.begin(), cands.begin() + kMaxDyn, cands.end(),
                                  [](const HotCand& a, const HotCand& b) { return a.u > b.u; });
@@ -1998,13 +2081,18 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             if (!prio.empty()) {
                 src.set_pc_lock_dynamic_priority(std::move(prio));
                 if (sr.domain_shifted) {
-                    src.start_post_prefill_rewarm_async("post-prefill-warmseed");
+                    src.start_post_prefill_rewarm_async("post-prefill-warmseed", true);
                 }
             }
         }
 #endif
     };
     if (prefill_warm_seeder.enabled()) prefill_warm_seeder.begin_prompt(b0);
+    if (a0 == b0 && !co_set.empty() && admit_slot >= 0 && req_imgs.empty()) {
+        const bool ok = run(a0, b0);
+        if (ok) apply_prefill_warm_seed();
+        return ok;
+    }
     int64_t piece = piece_now();
     if (piece <= 0) {
         const bool ok = run(a0, b0);

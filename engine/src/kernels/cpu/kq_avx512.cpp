@@ -3125,4 +3125,71 @@ void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, co
     }
 }
 
+// W113-C: 0-ULP bit-exact Zen 4 AVX-512 VNNI Q8_K activation quantizer (`quantize_row_q8_K`).
+// Computes 4x16-value `bsums` per iteration via a single `_mm512_dpbusd_epi32` with `ones_u8` + 64-byte store.
+void q8k_quant_avx512(const float* __restrict x, void* __restrict vy, int64_t k) {
+    block_q8_K* y = (block_q8_K*) vy;
+    const int64_t nb = k / QK_K;
+    const __m512i absm = _mm512_set1_epi32(0x7fffffff);
+    const __m512 magic = _mm512_set1_ps(12582912.0f);
+    const __m512i mant = _mm512_set1_epi32(0x007fffff);
+    const __m512i off = _mm512_set1_epi32(0x00400000);
+    const __m512i c127 = _mm512_set1_epi32(127);
+    const __m512i ones_u8 = _mm512_set1_epi8(1);
+    const __m512i zero_i = _mm512_setzero_si512();
+    const __m512i bsum_perm = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    for (int64_t i = 0; i < nb; ++i, x += QK_K) {
+        __m512 v[16];
+        __m512 vmax = _mm512_setzero_ps();
+        for (int j = 0; j < 16; ++j) {
+            v[j] = _mm512_loadu_ps(x + 16 * j);
+            const __m512 av = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v[j]), absm));
+            vmax = _mm512_max_ps(av, vmax);
+        }
+        const float amax = _mm512_reduce_max_ps(vmax);
+        if (amax == 0.0f) {
+            y[i].d = 0.0f;
+            std::memset(y[i].qs, 0, QK_K);
+            continue;
+        }
+        float mx = 0.0f;
+        const __m512 va = _mm512_set1_ps(amax);
+        for (int j = 0; j < 16; ++j) {
+            const __m512 av = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v[j]), absm));
+            const __mmask16 m = _mm512_cmp_ps_mask(av, va, _CMP_EQ_OQ);
+            if (m) {
+                mx = x[16 * j + __builtin_ctz((unsigned) m)];
+                break;
+            }
+        }
+        const float iscale = -127.0f / mx;
+        const __m512 vis = _mm512_set1_ps(iscale);
+        for (int g = 0; g < 4; ++g) {
+            __m128i q8[4];
+            for (int q = 0; q < 4; ++q) {
+                __m512 p = _mm512_mul_ps(vis, v[4 * g + q]);
+#if defined(__GNUC__) && !defined(__clang__)
+                __asm__("" : "+v"(p));
+#endif
+                const __m512 t = _mm512_add_ps(p, magic);
+                __m512i vi = _mm512_min_epi32(_mm512_sub_epi32(_mm512_and_si512(_mm512_castps_si512(t), mant), off), c127);
+                q8[q] = _mm512_cvtepi32_epi8(vi);
+            }
+            const __m256i q01 = _mm256_inserti128_si256(_mm256_castsi128_si256(q8[0]), q8[1], 1);
+            const __m256i q23 = _mm256_inserti128_si256(_mm256_castsi128_si256(q8[2]), q8[3], 1);
+            const __m512i q64 = _mm512_inserti64x4(_mm512_castsi256_si512(q01), q23, 1);
+            _mm512_storeu_si512((__m512i*) (y[i].qs + 64 * g), q64);
+            // 16 x 4-byte signed sums via VNNI, then reduce each 128-bit lane (4x int32 -> 1 int32).
+            const __m512i s16 = _mm512_dpbusd_epi32(zero_i, ones_u8, q64);
+            const __m512i s8 = _mm512_add_epi32(s16, _mm512_shuffle_epi32(s16, (_MM_PERM_ENUM) 0x4E));
+            const __m512i s4 = _mm512_add_epi32(s8, _mm512_shuffle_epi32(s8, (_MM_PERM_ENUM) 0xB1));
+            const __m128i packed_i32 = _mm512_castsi512_si128(_mm512_permutexvar_epi32(bsum_perm, s4));
+            const __m128i packed_i16 = _mm_packs_epi32(packed_i32, packed_i32);
+            _mm_storel_epi64((__m128i*) (y[i].bsums + 4 * g), packed_i16);
+        }
+        y[i].d = 1.0f / iscale;
+    }
+}
+
 }  // namespace strata::kernels::cpu

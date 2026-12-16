@@ -4663,6 +4663,13 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         std::lock_guard<std::mutex> lk(pc_lock_mu_);
         if (!pc_lock_cfg_.enabled || pc_lock_plan_.hot_mask.empty()) return 0;
         hot_mask = pc_lock_plan_.hot_mask;
+        // W113-B: Protect dynamic-priority warmseed experts from MADV_DONTNEED eviction during suffix prefills.
+        for (const auto& pr : pc_lock_dynamic_priority_) {
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_) {
+                const size_t didx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (didx < hot_mask.size()) hot_mask[didx] = 1;
+            }
+        }
     }
     static const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
     uint64_t released = 0;
@@ -4693,12 +4700,11 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
             mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
-        // W105 + W112-C: Do not over-evict warmed cold experts post-prefill when MemAvailable >= 2.0 GiB
-        // and pswpout did not rise — except if MemFree < 512 MiB, evict just enough strictly-cold prefill pages
-        // to restore MemFree >= 576 MiB so the zero-swap post-prefill hot-expert rewarm can run safely.
+        // W105 + W112-C + W113-B: Do not over-evict warmed experts post-prefill when MemAvailable >= 2.0 GiB
+        // and pswpout did not rise — only reclaim strictly-cold pages if MemFree < 384 MiB (target 448 MiB).
         if (mem_pre.valid_meminfo && !pswpout_rose && mem_pre.mem_available_bytes >= (2048ull << 20)) {
-            if (mem_pre.mem_free_bytes < (512ull << 20)) {
-                evict_cap = (576ull << 20) - mem_pre.mem_free_bytes;
+            if (mem_pre.mem_free_bytes < (384ull << 20)) {
+                evict_cap = (448ull << 20) - mem_pre.mem_free_bytes;
             } else {
                 evict_cap = 0;
             }
@@ -4726,7 +4732,9 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         released += r.length;
     };
-    for (int64_t l = 0; l < n_layers_ && released < evict_cap; ++l) {
+    const int64_t l_start = (n_layers_ > 0) ? (pc_lock_evict_cursor_.fetch_add(1, std::memory_order_relaxed) % n_layers_) : 0;
+    for (int64_t li = 0; li < n_layers_ && released < evict_cap; ++li) {
+        const int64_t l = (l_start + li) % n_layers_;
         for (int64_t e = 0; e < n_expert_ && released < evict_cap; ++e) {
             const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
             if (idx < hot_mask.size() && hot_mask[idx] != 0) {
@@ -4778,7 +4786,7 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
 #endif
 }
 
-void FileExpertSource::start_post_prefill_rewarm_async(const char* context) const {
+void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool skip_evict) const {
 #if defined(__linux__)
     if (unmapped_ || !direct_.empty()) return;
     pc_lock::ResidencyConfig cfg;
@@ -4799,7 +4807,7 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
     stop_pc_lock_rewarm();
     // Step 1: Synchronously evict strictly cold Prefill pages (inner full pages, never full-file MADV_DONTNEED).
     uint64_t hot_protected = 0;
-    const uint64_t cold_evicted = evict_cold_prefill_pages(&hot_protected);
+    const uint64_t cold_evicted = skip_evict ? 0 : evict_cold_prefill_pages(&hot_protected);
     const std::string ctx = context != nullptr ? context : "post-prefill";
 
     // Step 2: Launch asynchronous MADV_WILLNEED background re-warming of hot non-VRAM Decode experts
@@ -4837,7 +4845,8 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
             if (v > 4096) v = 4096;
             return (uint64_t) v << 20;
         }();
-        constexpr uint64_t kW107RewarmMinMemFreeBytes = 512ull << 20;  // 512 MiB
+        // W113-B: When MemAvail >= 3.5 GiB (clean Linux page cache) & zero-swap gate holds, allow 384 MiB MemFree floor.
+        const uint64_t kW107RewarmMinMemFreeBytes = (base_mem.valid_meminfo && base_mem.mem_available_bytes >= (3584ull << 20)) ? (384ull << 20) : (512ull << 20);
         constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
         if (eff_rewarm_budget > kW107RewarmMaxBytes) {
             eff_rewarm_budget = kW107RewarmMaxBytes;

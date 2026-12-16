@@ -23,6 +23,9 @@ void kq512_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void kq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1, bool direct = false);
 
+/// W113-C: 0-ULP bit-exact AVX-512 VNNI Q8_K activation quantizer (matches `q8k_quant_avx2` / `quantize_row_q8_K_ref` byte-for-byte).
+void q8k_quant_avx512(const float* x, void* vy, int64_t k);
+
 /// Quantize `K` floats (multiple of 32) into 36-byte `block_q8_1` {fp32 d, int8 qs[32]} matching `i8_expert.cuh` bit-for-bit.
 void i8_cpu_avx512_quantize(const float* x, void* dst_q8_1, int K);
 /// True when the CPU runs this file's kernels (cpu_avx512_ok(): F/BW/VL/DQ/VNNI/VBMI) and both weight types are in {8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K}.

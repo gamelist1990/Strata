@@ -1164,7 +1164,7 @@ public:
     /// Wave 8 Agent 03: Evict cold Prefill pages and launch asynchronous MADV_WILLNEED background
     /// re-warming of hot non-VRAM Decode experts sized dynamically to `MemTotal - RSS - 1.5 GiB`
     /// under strict Zero-Swap gating (`pswpout delta == 0`).
-    void start_post_prefill_rewarm_async(const char* context = nullptr) const;
+    void start_post_prefill_rewarm_async(const char* context = nullptr, bool skip_evict = false) const;
     /// Wave 8 Agent 03: Cancel and join any in-flight background re-warming thread (safe before unmap/close).
     void stop_pc_lock_rewarm() const;
     /// Wave 8 Agent 03: Query Linux `mincore()` residency across all hot non-VRAM Decode experts.
@@ -1687,6 +1687,7 @@ private:
     mutable std::atomic<bool> pc_lock_cancel_{false};
     mutable std::atomic<bool> pc_lock_active_{false};
     mutable std::vector<std::pair<int32_t, int32_t>> pc_lock_dynamic_priority_;
+    mutable std::atomic<int64_t> pc_lock_evict_cursor_{0};
     uint64_t pc_lock_advise_willneed(int64_t layer, int64_t expert) const;
     pc_lock::MincoreResidency pc_lock_expert_residency(int64_t layer, int64_t expert) const;
 };
