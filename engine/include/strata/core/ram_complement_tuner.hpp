@@ -23,7 +23,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kConstrainedHostThresholdBytes = 24ull * kGiB;
 constexpr uint64_t kSmallConstrainedHostThresholdBytes = 17ull * kGiB;
-constexpr uint64_t kSmallHostMaxComplementBytes = 4198ull * kMiB;      // 4.10 GiB cap on <=17 GiB hosts (W50)
+constexpr uint64_t kSmallHostMaxComplementBytes = 3840ull * kMiB;  // W110-A: 3.75 GiB cap on <=17 GiB hosts for zero pswpout on Q3_K 32K      // 4.10 GiB cap on <=17 GiB hosts (W50)
 // Wave 14 Agent 02: Hard >= 1.8 GiB (1844 MiB) runtime MemAvailable guard + startup/prefill reserves
 // guaranteeing pswpout delta == 0 across B=2..8 on 14.4 GiB hosts.
 constexpr uint64_t kHardRuntimeFloorBytes = 1844ull * kMiB;             // 1.80 GiB hard floor
@@ -137,7 +137,7 @@ struct TunerConfig {
         c.small_host_max_complement_bytes =
             (explicit_max_comp != nullptr && *explicit_max_comp != '\0')
                 ? c.max_complement_bytes
-                : env_u64_allow_zero("STRATA_RAM_SMALL_HOST_COMPLEMENT_MAX_MIB", 4198ull) * kMiB;
+                : env_u64_allow_zero("STRATA_RAM_SMALL_HOST_COMPLEMENT_MAX_MIB", 3840ull) * kMiB;
         c.safety_margin_bytes = env_u64("STRATA_RAM_COMPLEMENT_MARGIN_MIB", 32ull) * kMiB;
         c.pin_step_bytes = env_u64("STRATA_RAM_PIN_STEP_MIB", 256ull) * kMiB;
         c.auto_adapt2 = env_bool("STRATA_RAM_ADAPT_AUTO", true);

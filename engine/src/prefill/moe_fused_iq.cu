@@ -159,7 +159,7 @@ constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) s
               //   sum w x = d_x (d_w sum q a + m_w sum a):
               // the activation blocks carry sum a per 32 values in their eight spare bytes (quant_act_nat_kernel and
               // the H epilogue write it for every path; no other format reads it)
-              T_Q4_K = (int) strata::quant::Type::Q4_K, T_Q5_K = (int) strata::quant::Type::Q5_K, T_Q5_0 = (int) strata::quant::Type::Q5_0, T_Q5_1 = (int) strata::quant::Type::Q5_1, T_Q8_0 = (int) strata::quant::Type::Q8_0,
+              T_Q3_K = (int) strata::quant::Type::Q3_K, T_Q4_K = (int) strata::quant::Type::Q4_K, T_Q5_K = (int) strata::quant::Type::Q5_K, T_Q5_0 = (int) strata::quant::Type::Q5_0, T_Q5_1 = (int) strata::quant::Type::Q5_1, T_Q8_0 = (int) strata::quant::Type::Q8_0,
               // CUDA opt-in (STRATA_PF_FUSED_Q6K=1): UD-Q6_K_XL's gate/up (47 layers; UD-Q5_K_XL's one Q6_K layer): w = d sc (q - 32), an
               // int8 scale per 16 values, no minimum
               T_Q6_K = (int) strata::quant::Type::Q6_K,
@@ -179,19 +179,20 @@ __host__ __device__ constexpr bool iq_down_format(int t) {
 // 8 up).  The kernels are the same source as sm_80+'s (the Turing MMAs are m8n8k16, mma32 / mma16 below); the block gets 64 KB of shared memory there, so a format is set up only if its
 // instance fits (setup_ww), and its 64-row (WW 4) instance only if that fits too (t75_w4).  kT75Formats is the list of formats taken on Turing (a commit adds one format at a time).
 __host__ __device__ constexpr int t75_slot(int t) {
-    return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : -1;
+    return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : t == T_Q3_K ? 7 : -1;
 }
 __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
 constexpr unsigned kT75IqDown = kKqDownGeo ? (t75_bit(T_IQ2_XXS, false) | t75_bit(T_IQ2_XS, false) | t75_bit(T_IQ2_S, false) |
                                               t75_bit(T_IQ3_XXS, false) | t75_bit(T_IQ3_S, false)) : 0u;
+constexpr unsigned kT75Q3KDown = kKqDownGeo ? t75_bit(T_Q3_K, false) : 0u;
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
-                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true) | kT75IqDown;
+                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true) | t75_bit(T_Q3_K, true) | kT75IqDown | kT75Q3KDown;
 // the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
-              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
+              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q3_K) == 110 && sizeof(block_q4_K) == 144 &&
               sizeof(block_q5_K) == 176 && sizeof(block_q5_0) == 22 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 &&
               sizeof(block_q6_K) == 210 && sizeof(block_nvfp4) == 36,
               "the block layouts this file decodes");
@@ -199,15 +200,15 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
-         : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
+         : t == T_IQ4_XS ? 136 : t == T_Q3_K ? 110 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
          : t == T_Q6_K ? 210 : t == T_NVFP4 ? 36 : t == T_TQ2_T ? 34 : t == T_TQK6 ? 26 : t == T_TQK7 ? 30 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
+    return t == T_Q3_K ? 9 : t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
 }
-__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K || t == T_NVFP4; }
+__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q3_K || t == T_Q6_K || t == T_NVFP4; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : is_tq(t) ? 2048 * 2 : 0;   // (the trellis types: the int8 codebook tq_lut_i8, 2,048 points of two int8)
@@ -595,6 +596,23 @@ template <int T, int NW, bool REUSE_D = false> __device__ __forceinline__ void l
 #pragma unroll
         for (int k = 0; k < 8; ++k) w[k] = ld32(bp + 2 + 4 * k);
         w[8] = ld16(bp);
+    } else if constexpr (T == T_Q3_K) {
+        // W110-C: hmask[32], qs[64], scales[12], d (110 bytes: 2-byte aligned only).
+        // Sub-block ib (0..7) = 32 values: half n = ib >> 2, quarter j = ib & 3 (shift = 2*j).
+        // Decodes directly to 32 signed int8 codes (-4..3) in w[0..7] + packed {d, sc0, sc1} in w[8].
+        const int n = ib >> 2, sh = 2 * (ib & 3);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t q2 = (ld32(bp + 32 + 32 * n + 4 * k) >> sh) & 0x03030303u;
+            const uint32_t hb = ((ld32(bp + 4 * k) >> ib) & 0x01010101u) << 2;
+            const uint32_t a = q2 | hb;
+            w[k] = ((a | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+        }
+        const uint8_t* sc = bp + 96;
+        const int is0 = 2 * ib, is1 = is0 + 1;
+        const int sc0 = ((is0 < 8 ? (sc[is0] & 0xF) : (sc[is0 - 8] >> 4)) | (((sc[8 + (is0 & 3)] >> (2 * (is0 >> 2))) & 3) << 4)) - 32;
+        const int sc1 = ((is1 < 8 ? (sc[is1] & 0xF) : (sc[is1 - 8] >> 4)) | (((sc[8 + (is1 & 3)] >> (2 * (is1 >> 2))) & 3) << 4)) - 32;
+        w[8] = ld16(bp + 108) | ((uint32_t) (uint8_t) (int8_t) sc0 << 16) | ((uint32_t) (uint8_t) (int8_t) sc1 << 24);
     } else if constexpr (T == T_Q6_K) {
         // ql[128], qh[64], scales[16] (int8), d (210 bytes: 2-byte aligned only).  Sub-block ib = values 32 ib.. of the 256: half
         // n = ib / 4, quarter r = ib % 4 (ggml's dequantize_row_q6_K): low nibbles from ql[64 n + 32 (r & 1) ..] (bits 4 (r >> 1)..),
@@ -734,6 +752,12 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #pragma unroll
         for (int k = 0; k < 8; ++k) q[k] = w[k];
         s0 = s1 = half_at(w[8]);
+    } else if constexpr (T == T_Q3_K) {   // W110-C: w = d sc (q - 4): signed int8 codes (-4..3) in w[0..7], per-16 scales in w[8]
+#pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = w[k];
+        const float d = half_at(w[8]);
+        s0 = d * (float) (int8_t) (w[8] >> 16);
+        s1 = d * (float) (int8_t) (w[8] >> 24);
     } else if constexpr (T == T_Q6_K) {   // w = d sc (q - 32): the signed codes, an int8 scale per 16 values, no minimum
         const int r = (int) w[17], sl = 4 * (r >> 1), sh = 2 * r;
 #pragma unroll
@@ -1123,7 +1147,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 #endif
         // gate/up in Q2_0 (64-value blocks): a block per stage, as the down rows read theirs; in Q8_0 (32-value blocks, CUDA
         // STRATA_PF_FUSED_Q8GU=1): two blocks a stage, as the Q8_0 down rows read theirs
-        constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
+        constexpr bool GU256 = (GU || ((WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
         constexpr bool B128 = is_tq(WT);   // (CUDA, STRATA_PF_FUSED_TQ=1) 128-value blocks, gate/up and down: a block per two stages, sub-blocks 0-3
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (B128) return wrow + (s >> 1) * BS;
@@ -3499,6 +3523,13 @@ template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
     occ = o;
     d.t75_set |= t75_bit(T, GU);
 }
+bool w110_fused_q3k_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_W110_FUSED_Q3K");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
 bool w104_fused_2cta_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_W104_FUSED_2CTA");
@@ -3664,10 +3695,12 @@ const DevInfo& dev_info() {
             t75_setup<T_IQ2_XXS, true>(d, occ); t75_setup<T_IQ2_XS, true>(d, occ); t75_setup<T_IQ2_S, true>(d, occ);
             t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
             t75_setup<T_IQ4_NL, false>(d, occ);
+            if (w110_fused_q3k_enabled()) t75_setup<T_Q3_K, true>(d, occ);
             if constexpr (kKqDownGeo) {
                 int iq_occ = 1 << 20;
                 t75_setup<T_IQ2_XXS, false>(d, iq_occ); t75_setup<T_IQ2_XS, false>(d, iq_occ); t75_setup<T_IQ2_S, false>(d, iq_occ);
                 t75_setup<T_IQ3_XXS, false>(d, iq_occ); t75_setup<T_IQ3_S, false>(d, iq_occ);
+                if (w110_fused_q3k_enabled()) t75_setup<T_Q3_K, false>(d, iq_occ);
                 if (iq_occ < (1 << 20)) d.occ_iq_down = iq_occ;
             }
             if (w104_fused_2cta_enabled()) {
@@ -3676,10 +3709,12 @@ const DevInfo& dev_info() {
                 t75_setup_nt<T_IQ3_S, true>(d);
                 t75_setup_nt<T_IQ4_XS, true>(d);
                 t75_setup_nt<T_IQ4_NL, false>(d);
+                if (w110_fused_q3k_enabled()) t75_setup_nt<T_Q3_K, true>(d);
                 if constexpr (kKqDownGeo) {
                     t75_setup_nt<T_IQ2_XXS, false>(d);
                     t75_setup_nt<T_IQ3_XXS, false>(d);
                     t75_setup_nt<T_IQ3_S, false>(d);
+                    if (w110_fused_q3k_enabled()) t75_setup_nt<T_Q3_K, false>(d);
                 }
                 if (d.t75_nt_occ2 != 0) {
                     d.t75_nt256 = true;
@@ -3880,6 +3915,7 @@ bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if !defined(__HIPCC__)
            || (t == T_Q2_0 && (dev_info().t75 || dev_info().q2n))   // Q2_0 gate/up: the Turing opt-in, or STRATA_PF_FUSED_Q2N=1 on sm_80+
+           || (t == T_Q3_K && dev_info().t75 && (dev_info().t75_set & t75_bit(T_Q3_K, true)) != 0)   // W110-C: Q3_K gate/up on sm_75
            || ((t == T_Q4_K || t == T_Q5_K) && dev_info().kq)       // STRATA_PF_FUSED_KQ=1 and its kernels set up
            || (t == T_Q8_0 && dev_info().q8gu)                      // STRATA_PF_FUSED_Q8GU=1 and its kernels set up
            || (t == T_Q6_K && dev_info().q6k)                       // STRATA_PF_FUSED_Q6K=1 and its kernels set up
@@ -4035,6 +4071,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
 #else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
+    if (t == T_Q3_K) return kKqDownGeo && d.t75 && (d.t75_set & t75_bit(T_Q3_K, false)) != 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_IQ4_XS) return d.iq4xs_d;
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
@@ -4050,7 +4087,7 @@ bool d_covered_on(int t, const DevInfo& d) {
 // Turing: whether the pair has set-up kernels here - the canonical Q2_0 pair, or an i-quant gate/up of kT75Formats (t75_set) with an IQ4_NL (t75_set) or Q2_0 down
 // (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0)
 bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
-    if (gu_type == T_Q2_0) return d_type == T_Q2_0;
+    if (gu_type == T_Q2_0) return d_type == T_Q2_0 || (kKqDownGeo && d_type == T_Q3_K && (d.t75_set & t75_bit(T_Q3_K, false)) != 0);
     if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8));
     if (gu_type == T_Q6_K) return d.q6k && d_type == T_Q8_0;
     if (gu_type == T_Q8_0) return d.q8gu && d_type == T_Q8_0;
@@ -4403,7 +4440,7 @@ bool native_supported(int gu_type, int d_type) {
         return d.ok && strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true), d_type == T_IQ4_NL || d_type == T_Q2_0 || (d_type == T_IQ4_XS && d.iq4xs_d), gu_type) && !d.t75 &&
                d_covered_on(d_type, d);
     }
-    if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in (STRATA_PF_FUSED=1 as well) takes the Q2_0 / Q2_0 pair only
+    if (gu_type == T_Q2_0 && d_type != T_Q2_0 && !(kKqDownGeo && d_type == T_Q3_K && dev_info().t75 && (dev_info().t75_set & t75_bit(T_Q3_K, false)) != 0)) return false;   // Q2_0 / Q2_0 (or Q2_0 / Q3_K on sm_75 W110-C)
 #endif
 #if defined(__HIPCC__)
     // The trellis pairs on gfx12 (opt-in STRATA_PF_FUSED_TQ=1; gu_covered checked it above) and on gfx1151 (tq_hip_pair): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T only, with
@@ -4861,6 +4898,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_IQ2_XXS: launch_t75_2cta<T_IQ2_XXS, true>(g_gu2, b, g, tb, xa, src, ha, nullptr, s); break;
             case T_IQ3_XXS: launch_t75_2cta<T_IQ3_XXS, true>(g_gu2, b, g, tb, xa, src, ha, nullptr, s); break;
             case T_IQ3_S: launch_t75_2cta<T_IQ3_S, true>(g_gu2, b, g, tb, xa, src, ha, nullptr, s); break;
+            case T_Q3_K: launch_t75_2cta<T_Q3_K, true>(g_gu2, b, g, tb, xa, src, ha, nullptr, s); break;
             default: launch_t75_2cta<T_IQ4_XS, true>(g_gu2, b, g, tb, xa, src, ha, nullptr, s); break;
         }
     } else
@@ -4872,6 +4910,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         case T_IQ3_XXS: launch<T_IQ3_XXS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ3_S: launch<T_IQ3_S, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_Q2_0: launch<T_Q2_0, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+#if !defined(__HIPCC__)
+        case T_Q3_K: launch<T_Q3_K, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+#endif
 #if !defined(__HIPCC__)   // (STRATA_PF_FUSED_Q8GU=1, gu_covered checked d.q8gu above; a HIP build returns above and has no such instance)
         case T_Q8_0:
             launch<T_Q8_0, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_q8gu), b, g, tb,
@@ -4918,6 +4959,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
 #endif
     if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
+#if !defined(__HIPCC__)
+    else if (kKqDownGeo && g.d_type == T_Q3_K) {
+        if (d.t75_nt256 && (d.t75_nt_occ2 & t75_bit(T_Q3_K, false)) != 0) {
+            const unsigned g_d2 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * 2);
+            launch_t75_2cta<T_Q3_K, false>(g_d2, b, g, tb, ha, src, nullptr, dm, s);
+        } else {
+            const unsigned g_q3 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iq_down);
+            launch<T_Q3_K, false>(ww, g_q3, b, g, tb, ha, src, nullptr, dm, s);
+        }
+    }
+#endif
 #if !defined(__HIPCC__)   // (a HIP build returns above; no Q5_0 instance of native_kernel in its code objects)
     else if (g.d_type == T_Q5_0) {   // STRATA_PF_FUSED_Q50=1 (d_covered_on checked d.q50 above); its own occupancy
         const unsigned g_q = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_q50);
