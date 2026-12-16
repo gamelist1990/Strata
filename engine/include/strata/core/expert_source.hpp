@@ -1153,6 +1153,9 @@ public:
     void log_zeroswap_v2_summary(const char* reason = "close") const;
     /// Wave 8 Agent 03: Configure the Zero-Swap Hot-Expert Page-Cache Residency Manager plan.
     void configure_pc_lock_plan(pc_lock::HotResidencyPlan plan);
+    /// W112-C: Set prompt-specific top non-VRAM hot experts (from post-prefill routing usage) to prioritize
+    /// ahead of the static startup profile during zero-swap (MemFree >= 512 MiB, pswpout == 0) MADV_WILLNEED rewarm.
+    void set_pc_lock_dynamic_priority(std::vector<std::pair<int32_t, int32_t>> priority_experts) const;
     bool pc_lock_ready() const;
     bool is_pc_lock_hot(int64_t layer, int64_t expert) const;
     /// Wave 8 Agent 03: Evict strictly cold Prefill pages (inner full pages via MADV_DONTNEED +
@@ -1683,6 +1686,7 @@ private:
     mutable std::thread pc_lock_thread_;
     mutable std::atomic<bool> pc_lock_cancel_{false};
     mutable std::atomic<bool> pc_lock_active_{false};
+    mutable std::vector<std::pair<int32_t, int32_t>> pc_lock_dynamic_priority_;
     uint64_t pc_lock_advise_willneed(int64_t layer, int64_t expert) const;
     pc_lock::MincoreResidency pc_lock_expert_residency(int64_t layer, int64_t expert) const;
 };

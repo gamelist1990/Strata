@@ -4451,6 +4451,11 @@ void FileExpertSource::configure_pc_lock_plan(pc_lock::HotResidencyPlan plan) {
     pc_lock_plan_ = std::move(plan);
 }
 
+void FileExpertSource::set_pc_lock_dynamic_priority(std::vector<std::pair<int32_t, int32_t>> priority_experts) const {
+    std::lock_guard<std::mutex> lk(pc_lock_mu_);
+    pc_lock_dynamic_priority_ = std::move(priority_experts);
+}
+
 bool FileExpertSource::pc_lock_ready() const {
     std::lock_guard<std::mutex> lk(pc_lock_mu_);
     return pc_lock_cfg_.enabled && !pc_lock_plan_.hot_mask.empty();
@@ -4688,9 +4693,15 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
             mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
-        // W105: Do not over-evict warmed cold experts post-prefill when MemAvailable >= 2.0 GiB and pswpout did not rise.
+        // W105 + W112-C: Do not over-evict warmed cold experts post-prefill when MemAvailable >= 2.0 GiB
+        // and pswpout did not rise — except if MemFree < 512 MiB, evict just enough strictly-cold prefill pages
+        // to restore MemFree >= 576 MiB so the zero-swap post-prefill hot-expert rewarm can run safely.
         if (mem_pre.valid_meminfo && !pswpout_rose && mem_pre.mem_available_bytes >= (2048ull << 20)) {
-            evict_cap = 0;
+            if (mem_pre.mem_free_bytes < (512ull << 20)) {
+                evict_cap = (576ull << 20) - mem_pre.mem_free_bytes;
+            } else {
+                evict_cap = 0;
+            }
         }
         if (evict_cap == 0) {
             if (hot_protected_out != nullptr) *hot_protected_out = (uint64_t) n_layers_ * (uint64_t) n_expert_;
@@ -4774,9 +4785,15 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
     std::vector<std::pair<int32_t, int32_t>> hot_experts;
     {
         std::lock_guard<std::mutex> lk(pc_lock_mu_);
-        if (!pc_lock_cfg_.enabled || pc_lock_plan_.hot_experts.empty()) return;
+        if (!pc_lock_cfg_.enabled || (pc_lock_plan_.hot_experts.empty() && pc_lock_dynamic_priority_.empty())) return;
         cfg = pc_lock_cfg_;
-        hot_experts = pc_lock_plan_.hot_experts;
+        if (!pc_lock_dynamic_priority_.empty()) {
+            hot_experts.reserve(pc_lock_dynamic_priority_.size() + pc_lock_plan_.hot_experts.size());
+            hot_experts.insert(hot_experts.end(), pc_lock_dynamic_priority_.begin(), pc_lock_dynamic_priority_.end());
+            hot_experts.insert(hot_experts.end(), pc_lock_plan_.hot_experts.begin(), pc_lock_plan_.hot_experts.end());
+        } else {
+            hot_experts = pc_lock_plan_.hot_experts;
+        }
     }
     // Cancel any previous in-flight re-warming wave before starting a fresh post-prefill cycle.
     stop_pc_lock_rewarm();
@@ -4812,10 +4829,10 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
         // and skip/stop immediately if live MemFree < 512 MiB so QLC NVMe queues and kswapd stay clean.
         static const uint64_t kW107RewarmMaxBytes = []() -> uint64_t {
             const char* e = std::getenv("STRATA_W107_REWARM_MAX_MIB");
-            if (!e || !e[0]) return 192ull << 20;
+            if (!e || !e[0]) return 256ull << 20;
             char* end = nullptr;
             long long v = std::strtoll(e, &end, 10);
-            if (end == e) return 192ull << 20;
+            if (end == e) return 256ull << 20;
             if (v <= 0) return 0ull;
             if (v > 4096) v = 4096;
             return (uint64_t) v << 20;

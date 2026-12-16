@@ -16,7 +16,7 @@ namespace strata::core::batch_coalesce {
 struct CoalesceSchedulerConfig {
     int64_t co_wait_ms = 150;            // STRATA_BATCH_CO_WAIT_MS: adaptive idle-to-burst coalescing hard cap (ms)
     int64_t co_gap_ms = 40;              // STRATA_BATCH_CO_GAP_MS: early-fire inter-arrival quiet gap (ms)
-    int64_t co_wait_active_ms = 80;      // STRATA_BATCH_CO_WAIT_ACTIVE_MS: mid-decode burst hard cap (ms)
+    int64_t co_wait_active_ms = 150;     // W112-B: STRATA_BATCH_CO_WAIT_ACTIVE_MS: mid-decode burst hard cap (ms)
     int max_co_slots = 8;                // STRATA_BATCH_CO_MAX_SLOTS: max total slots in one co_run
     int64_t max_co_tokens = 262144;      // STRATA_BATCH_CO_MAX_TOKENS: max total tokens in one co_run
     int64_t co_pending_ttl_sec = 30;     // STRATA_BATCH_CO_PENDING_TTL_SEC: follower hold TTL (s)
@@ -26,8 +26,8 @@ struct CoalesceSchedulerConfig {
     bool prioritize_ready_followers = true;   // STRATA_BATCH_PRIORITIZE_CO_READY: admit pre-warmed followers before unprefilled BGENs
     int64_t long_prompt_burst_min_tokens = 2048; // STRATA_BATCH_CO_LONG_MIN_TOKENS: hold initial burst wait (up to co_wait_ms) for long prompts
     int64_t solo_anchor_min_tokens = 2048;    // STRATA_SOLO_ANCHOR_MIN_TOKENS: min solo prefill length to save a suffix-free prefix anchor
-    int64_t solo_anchor_tail_margin = 256;    // STRATA_SOLO_ANCHOR_TAIL_MARGIN: tokens left before prompt end so unique suffixes never break LCP
-    int64_t solo_anchor_grid = 256;           // STRATA_SOLO_ANCHOR_GRID: 4-aligned grid spacing for solo prefix anchors
+    int64_t solo_anchor_tail_margin = 128;    // W112-B: STRATA_SOLO_ANCHOR_TAIL_MARGIN (128 tok cuts post-anchor suffix prefill ~3x)
+    int64_t solo_anchor_grid = 64;            // W112-B: STRATA_SOLO_ANCHOR_GRID (64-tok 4-aligned grid)
     bool solo_gen_anchor = true;              // STRATA_SOLO_GEN_ANCHOR: W26-03 save suffix-free anchor on initial solo GEN (admit_slot < 0) in batch>=2 mode
 
     static int64_t read_env_i64(const char* name, int64_t fallback) {
@@ -51,7 +51,7 @@ struct CoalesceSchedulerConfig {
         cfg.co_wait_ms = std::clamp<int64_t>(read_env_i64("STRATA_BATCH_CO_WAIT_MS", eff_batch >= 2 ? 150 : 0), 0, 1000);
         cfg.co_gap_ms = std::clamp<int64_t>(read_env_i64("STRATA_BATCH_CO_GAP_MS", eff_batch >= 2 ? 40 : 0), 0, 500);
         cfg.co_wait_active_ms =
-            std::clamp<int64_t>(read_env_i64("STRATA_BATCH_CO_WAIT_ACTIVE_MS", eff_batch >= 2 ? 80 : 0), 0, 500);
+            std::clamp<int64_t>(read_env_i64("STRATA_BATCH_CO_WAIT_ACTIVE_MS", eff_batch >= 2 ? 150 : 0), 0, 500);
         const int64_t env_slots = read_env_i64("STRATA_BATCH_CO_MAX_SLOTS", eff_batch);
         cfg.max_co_slots = (int) std::clamp<int64_t>(env_slots <= 0 ? eff_batch : env_slots, 1, std::min(eff_batch, 16));
         cfg.max_co_tokens = std::max<int64_t>(1024, read_env_i64("STRATA_BATCH_CO_MAX_TOKENS", 262144));
@@ -65,8 +65,8 @@ struct CoalesceSchedulerConfig {
         cfg.solo_anchor_min_tokens =
             std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_MIN_TOKENS", 2048), 512, 65536);
         cfg.solo_anchor_tail_margin =
-            std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_TAIL_MARGIN", 256), 64, 4096);
-        const int64_t raw_grid = std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_GRID", 256), 4, 4096);
+            std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_TAIL_MARGIN", 128), 64, 4096);
+        const int64_t raw_grid = std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_GRID", 64), 4, 4096);
         cfg.solo_anchor_grid = std::max<int64_t>(4, raw_grid & ~int64_t{3});
         cfg.solo_gen_anchor = read_env_bool("STRATA_SOLO_GEN_ANCHOR", eff_batch >= 2);
         return cfg;
@@ -303,8 +303,10 @@ inline HarvestStats harvest_coalesce_queue(
         // `co_gap_ms` (40 ms) cut off the initial wait before the first follower finishes HTTP/tokenization.
         // Once >= 1 follower has joined (or for short prompts / mid-decode arrivals), `co_gap_ms` still
         // early-fires promptly after the trailing quiet gap.
+        // W112-B: Also hold initial burst wait for long-prompt post-anchor followers arriving while
+        // slot 0/1 is decoding (`batch_active == true`) so sibling suffixes coalesce into one run_multi pass.
         const bool hold_initial_burst =
-            !batch_active && co_set_io.empty() && lead_tokens >= cfg.long_prompt_burst_min_tokens;
+            co_set_io.empty() && lead_tokens >= cfg.long_prompt_burst_min_tokens;
         const auto gap_deadline =
             (gap_ms > 0 && !hold_initial_burst) ? (last_arrival + std::chrono::milliseconds(gap_ms)) : hard_deadline;
         if (gap_ms > 0 && !hold_initial_burst && now >= gap_deadline) {

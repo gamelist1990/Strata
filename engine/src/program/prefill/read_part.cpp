@@ -1418,6 +1418,16 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             kva_floors.note(ids.data(), sp.kva_floor());
             if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp.kva_floor());
         }
+        // Wave 18 Agent 05: Release idle pinned/pageable prefill host scratch (Stager ring,
+        // cpu_x/cpu_rows/cpu_ones/cpu_toks, idle lm.R_host) and oversized CPU pool prefill scratch
+        // immediately after prefill completes so Decode keeps maximum DDR5 residency (pswpout == 0).
+        if (run_ok) {
+            const uint64_t pf_freed = sp.release_idle_host_scratch();
+            const uint64_t pool_freed = pool.trim_idle_scratch();
+            if ((pf_freed > 0 || pool_freed > 0) && heap_compact_cfg.enabled) {
+                (void) strata::core::heap_compact::compact_heap("post-prefill", heap_compact_cfg);
+            }
+        }
 #if defined(__linux__)
         // Wave 8 Agent 03 + Wave 6/7: Post-prefill Zero-Swap Hot-Expert Page-Cache Residency Manager.
         // Evicts strictly cold Prefill pages (inner full pages via MADV_DONTNEED) and launches
@@ -1454,16 +1464,6 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             (void) src.enforce_zeroswap_guard_v2(true, "post-prefill");
         }
 #endif
-        // Wave 18 Agent 05: Release idle pinned/pageable prefill host scratch (Stager ring,
-        // cpu_x/cpu_rows/cpu_ones/cpu_toks, idle lm.R_host) and oversized CPU pool prefill scratch
-        // immediately after prefill completes so Decode keeps maximum DDR5 residency (pswpout == 0).
-        if (run_ok) {
-            const uint64_t pf_freed = sp.release_idle_host_scratch();
-            const uint64_t pool_freed = pool.trim_idle_scratch();
-            if ((pf_freed > 0 || pool_freed > 0) && heap_compact_cfg.enabled) {
-                (void) strata::core::heap_compact::compact_heap("post-prefill", heap_compact_cfg);
-            }
-        }
         return run_ok;
     };
     // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): the prompt is read on a
@@ -1966,6 +1966,43 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         if (sr.tail_total == 0) return;
         warm_seed_done_this_req = true;
         run_warm_seed_swaps(sr, "cold-prefill", eff_b);
+#if defined(__linux__)
+        // W112-C: Prioritize top non-VRAM experts from post-prefill routing usage for zero-swap MADV_WILLNEED rewarm
+        // (especially effective on DOMAIN_SHIFT prompts where static startup profile misses decode experts).
+        if (srcp == &src && o.mmap_experts && !src.unbuffered() && src.pc_lock_ready() &&
+            g.n_layers > 0 && g.n_expert > 0 &&
+            batch.dispatch.usage.size() >= (size_t) g.n_layers * (size_t) g.n_expert &&
+            host_res.size() >= (size_t) g.n_layers * (size_t) g.n_expert) {
+            struct HotCand { float u; int32_t l; int32_t e; };
+            std::vector<HotCand> cands;
+            cands.reserve(512);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const size_t base = (size_t) l * (size_t) g.n_expert;
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    if (host_res[base + (size_t) e] >= 0) continue; // already in VRAM
+                    const float u = batch.dispatch.usage[base + (size_t) e];
+                    if (u > 0.0f) cands.push_back({u, (int32_t) l, (int32_t) e});
+                }
+            }
+            const size_t kMaxDyn = 384;
+            if (cands.size() > kMaxDyn) {
+                std::nth_element(cands.begin(), cands.begin() + kMaxDyn, cands.end(),
+                                 [](const HotCand& a, const HotCand& b) { return a.u > b.u; });
+                cands.resize(kMaxDyn);
+            }
+            std::sort(cands.begin(), cands.end(),
+                      [](const HotCand& a, const HotCand& b) { return a.u > b.u; });
+            std::vector<std::pair<int32_t, int32_t>> prio;
+            prio.reserve(cands.size());
+            for (const auto& c : cands) prio.emplace_back(c.l, c.e);
+            if (!prio.empty()) {
+                src.set_pc_lock_dynamic_priority(std::move(prio));
+                if (sr.domain_shifted) {
+                    src.start_post_prefill_rewarm_async("post-prefill-warmseed");
+                }
+            }
+        }
+#endif
     };
     if (prefill_warm_seeder.enabled()) prefill_warm_seeder.begin_prompt(b0);
     int64_t piece = piece_now();
