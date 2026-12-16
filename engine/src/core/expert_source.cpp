@@ -4483,14 +4483,17 @@ uint64_t FileExpertSource::advise_decode_entry_dynamic_priority(size_t max_exper
     }
 
     const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
-    const uint64_t min_free_bytes =
-        (base_mem.valid_meminfo && base_mem.mem_available_bytes >= (3584ull << 20)) ? (384ull << 20) : (512ull << 20);
+    // W115-B: Unconditional 512 MiB MemFree floor to guarantee pswpout == 0 across all suites
+    // (including 32K KV + 3840 MiB RAM complement), and tighten cap to 32 experts / 32 MiB when MemFree < 768 MiB.
+    constexpr uint64_t min_free_bytes = 512ull << 20;
     pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
     if (!base_mem.valid_meminfo || base_mem.mem_free_bytes < min_free_bytes || !gate.allow_continue(base_mem)) {
         return 0;
     }
 
-    constexpr uint64_t kMaxBytes = 96ull << 20;
+    const bool tight_mem = (base_mem.mem_free_bytes < (768ull << 20));
+    const uint64_t max_bytes = tight_mem ? (32ull << 20) : (96ull << 20);
+    const size_t max_target_count = tight_mem ? std::min<size_t>(targets.size(), 32u) : targets.size();
     constexpr uint64_t kCheckStrideBytes = 16ull << 20;
     uint64_t bytes_issued = 0;
     uint64_t last_check_bytes = 0;
@@ -4498,8 +4501,8 @@ uint64_t FileExpertSource::advise_decode_entry_dynamic_priority(size_t max_exper
     uint64_t skipped_ram = 0;
     bool aborted = false;
 
-    for (size_t idx = 0; idx < targets.size(); ++idx) {
-        if (bytes_issued >= kMaxBytes) break;
+    for (size_t idx = 0; idx < max_target_count; ++idx) {
+        if (bytes_issued >= max_bytes) break;
         if ((idx & 7u) == 0 || (bytes_issued - last_check_bytes) >= kCheckStrideBytes) {
             const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
             last_check_bytes = bytes_issued;
@@ -4943,11 +4946,16 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
             if (v > 4096) v = 4096;
             return (uint64_t) v << 20;
         }();
-        // W113-B: When MemAvail >= 3.5 GiB (clean Linux page cache) & zero-swap gate holds, allow 384 MiB MemFree floor.
-        const uint64_t kW107RewarmMinMemFreeBytes = (base_mem.valid_meminfo && base_mem.mem_available_bytes >= (3584ull << 20)) ? (384ull << 20) : (512ull << 20);
+        // W115-B: Unconditional 512 MiB MemFree floor on post-prefill rewarm (and 128 MiB cap when MemFree < 768 MiB)
+        // so combined W114-C decode-entry WILLNEED + post-prefill-warmseed never triggers kswapd (pswpout == 0).
+        constexpr uint64_t kW107RewarmMinMemFreeBytes = 512ull << 20;
         constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
-        if (eff_rewarm_budget > kW107RewarmMaxBytes) {
-            eff_rewarm_budget = kW107RewarmMaxBytes;
+        const uint64_t tight_rewarm_cap =
+            (base_mem.valid_meminfo && base_mem.mem_free_bytes < (768ull << 20))
+                ? std::min<uint64_t>(kW107RewarmMaxBytes, 128ull << 20)
+                : kW107RewarmMaxBytes;
+        if (eff_rewarm_budget > tight_rewarm_cap) {
+            eff_rewarm_budget = tight_rewarm_cap;
         }
         bool aborted_swap = false;
         if (base_mem.valid_meminfo && base_mem.mem_free_bytes < kW107RewarmMinMemFreeBytes) {

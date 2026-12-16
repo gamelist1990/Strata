@@ -698,9 +698,19 @@ std::unique_ptr<strata::core::Verifier> ServeRunner::try_init_pp(int try_t, std:
                 (void) ver.evict_batch_graphs_for_prefill(target_mib, ev_n, ev_e);
                 if (ev_n > 0 && on_batch_graphs_evicted) on_batch_graphs_evicted(ev_n);
             });
-            const size_t min_post_init_mib = decode_vram_floor_mib > 0
+            // W115-A: Apply pingpong_w114_slack_mib() (16 MiB default) consistently to the post-init
+            // decode floor+headroom check while preserving >= 596 MiB safety (>= 512 MiB decode hard floor).
+            const size_t raw_post_init_mib = decode_vram_floor_mib > 0
                 ? (decode_vram_floor_mib +
                    (size_t) strata::core::prefill_vram::effective_graph_instantiate_headroom_mib(o.batch) + 20u)
+                : 0u;
+            const size_t pp_slack_mib = strata::program::batch_groups::pingpong_w114_slack_mib();
+            const size_t relaxed_post_init_mib =
+                (raw_post_init_mib > pp_slack_mib) ? (raw_post_init_mib - pp_slack_mib) : 0u;
+            const size_t safe_post_init_min =
+                (decode_vram_floor_mib >= 512u) ? 596u : decode_vram_floor_mib;
+            const size_t min_post_init_mib = decode_vram_floor_mib > 0
+                ? std::max<size_t>(safe_post_init_min, relaxed_post_init_mib)
                 : 0u;
             if (min_post_init_mib > 0) {
                 size_t fb = 0, tb = 0;

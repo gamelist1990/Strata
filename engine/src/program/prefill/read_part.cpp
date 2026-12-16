@@ -223,15 +223,35 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         const int64_t target_mib =
             strata::core::prefill_vram::prefill_pre_evict_target_mib(floor_mib, prompt_tokens, co_read);
         batch.kv_ctl.kvg_flush_spare();
-        if (pp_auto_on && ver_pp) {
-            release_ver_pp("prefill VRAM reclaim");
-            pp_auto_ctrl.note_released();
-            pp_auto_ctrl.note_batch_idle();
-        }
         int ev_n = 0, ev_pp = 0; std::string ev_e;
         (void) ver.evict_batch_graphs_for_prefill((size_t) target_mib, ev_n, ev_e);
         if (ev_n > 0 && on_batch_graphs_evicted) on_batch_graphs_evicted(ev_n);
         if (ver_pp) (void) ver_pp->evict_batch_graphs_for_prefill((size_t) target_mib, ev_pp, ev_e);
+        if (pp_auto_on && ver_pp) {
+            // W115-C: Preserve live ver_pp across mid-decode coalesced/follower admissions when
+            // free VRAM after graph eviction stays well above prefill floor (>= max(floor+160, 480) MiB)
+            // and sibling decoding slots are paused or queued in co_set, avoiding vram_decl & recapture stalls.
+            int paused_decode_slots = 0;
+            for (const auto& sl : bs) {
+                if (sl.active) ++paused_decode_slots;
+            }
+            size_t fb_pp_keep = 0, tb_pp_keep = 0;
+            const bool have_fb = (cudaMemGetInfo(&fb_pp_keep, &tb_pp_keep) == cudaSuccess);
+            const uint64_t keep_min_bytes =
+                (uint64_t) std::max<int64_t>(floor_mib + 160, 480) * strata::core::prefill_vram::kMiB;
+            const bool sized_ok = (o.batch < 6) || (ver_pp->max_t() >= 8);
+            const bool preserve_live_pp = have_fb && (fb_pp_keep >= keep_min_bytes) &&
+                                          sized_ok && (paused_decode_slots >= 2 || !co_set.empty());
+            if (preserve_live_pp) {
+                std::fprintf(stderr,
+                             "strata serve: W115-C: preserved live ver_pp (max_t=%d, free=%zu MiB, paused=%d, co=%zu) across %s\n",
+                             ver_pp->max_t(), (size_t) (fb_pp_keep >> 20), paused_decode_slots, co_set.size(), tag);
+            } else {
+                release_ver_pp("prefill VRAM reclaim");
+                pp_auto_ctrl.note_released();
+                pp_auto_ctrl.note_batch_idle();
+            }
+        }
         if (ev_n + ev_pp > 0) {
             std::fprintf(stderr, "strata batch: pre-evicted %d CUDA graph(s) for %s (target %lld MiB)\n",
                          ev_n + ev_pp, tag, (long long) target_mib);

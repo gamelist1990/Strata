@@ -10189,15 +10189,27 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // hysteresis, or 584/616 MiB legacy) after all evictions/reclaims, preventing < 560/580 MiB breaches
     // without false-refusing in the 600..615 MiB healthy deadband.
     if (strict_vram_floor_refuse_ && hyst_wm.hard_floor_mib > 0) {
+        static const int64_t kW115StrictSlackMib = []() -> int64_t {
+            const char* e = std::getenv("STRATA_W114_VER_PP_SLACK_MIB");
+            if (!e || !e[0]) return 16;
+            char* end = nullptr;
+            long long v = std::strtoll(e, &end, 10);
+            if (end == e) return 16;
+            if (v < 0) v = 0;
+            if (v > 32) v = 32;
+            return (int64_t) v;
+        }();
         size_t fb_chk = 0, tb_chk = 0;
-        if (cudaMemGetInfo(&fb_chk, &tb_chk) == cudaSuccess &&
-            strata::core::graph_vram_hysteresis::GraphVramHysteresisState::should_strict_refuse(
-                (int64_t) (fb_chk >> 20), hyst_wm, hyst_on)) {
-            capture_oom_ = true;
-            const int64_t thr_mib = hyst_on ? hyst_wm.evict_low_mib : hyst_wm.reclaim_high_mib;
-            err = std::string(what) + "free VRAM " + std::to_string(fb_chk >> 20) +
-                  " MiB < strict decode floor+headroom " + std::to_string(thr_mib) + " MiB";
-            return false;
+        if (cudaMemGetInfo(&fb_chk, &tb_chk) == cudaSuccess) {
+            const int64_t raw_thr_mib = hyst_on ? hyst_wm.evict_low_mib : hyst_wm.reclaim_high_mib;
+            const int64_t safe_floor_mib = std::max<int64_t>(560, hyst_wm.hard_floor_mib);
+            const int64_t thr_mib = std::max<int64_t>(safe_floor_mib, raw_thr_mib - kW115StrictSlackMib);
+            if ((int64_t) (fb_chk >> 20) < thr_mib) {
+                capture_oom_ = true;
+                err = std::string(what) + "free VRAM " + std::to_string(fb_chk >> 20) +
+                      " MiB < strict decode floor+headroom " + std::to_string(thr_mib) + " MiB";
+                return false;
+            }
         }
     }
     cudaGraphExec_t got = nullptr;

@@ -243,6 +243,23 @@ inline size_t pingpong_estimated_vram_mib(int pp_max_t, size_t active_graphs = 2
     return arena_mib + graphs_mib;
 }
 
+/// W114-B / W115-A: Shared ver_pp rung & post-init acquisition slack (default 16 MiB, clamped [0, 32]).
+/// Applied consistently to both pingpong_acquire_required_free_mib() and ServeRunner::try_init_pp()
+/// while strictly preserving >= 596 MiB acquisition safety (>= 512 MiB decode hard floor).
+inline size_t pingpong_w114_slack_mib() {
+    static const size_t kSlack = []() -> size_t {
+        const char* e = std::getenv("STRATA_W114_VER_PP_SLACK_MIB");
+        if (!e || !e[0]) return 16u;
+        char* end = nullptr;
+        long long v = std::strtoll(e, &end, 10);
+        if (end == e) return 16u;
+        if (v < 0) v = 0;
+        if (v > 32) v = 32;
+        return (size_t) v;
+    }();
+    return kSlack;
+}
+
 /// Minimum free VRAM (MiB) required BEFORE lazily acquiring `ver_pp` so post-init + first
 /// simultaneous half-batch `cudaGraphInstantiate` (both `ver` and `ver_pp`) never dips below `floor_mib` (560/580 MiB).
 inline size_t pingpong_acquire_required_free_mib(size_t floor_mib, int pp_max_t,
@@ -259,19 +276,8 @@ inline size_t pingpong_acquire_required_free_mib(size_t floor_mib, int pp_max_t,
         : 0u;
     const size_t raw_req =
         floor_mib + pingpong_estimated_vram_mib(pp_max_t, eff_graphs) + instantiate_headroom_mib + extra_b68_pp8;
-    // W114-B: Relax ver_pp rung acquisition slack by 16 MiB (STRATA_W114_VER_PP_SLACK_MIB)
-    // while strictly preserving >= 596 MiB acquisition safety (>= 512 MiB decode hard floor).
-    static const size_t kW114SlackMib = []() -> size_t {
-        const char* e = std::getenv("STRATA_W114_VER_PP_SLACK_MIB");
-        if (!e || !e[0]) return 16u;
-        char* end = nullptr;
-        long long v = std::strtoll(e, &end, 10);
-        if (end == e) return 16u;
-        if (v < 0) v = 0;
-        if (v > 32) v = 32;
-        return (size_t) v;
-    }();
-    const size_t relaxed = (raw_req > kW114SlackMib) ? (raw_req - kW114SlackMib) : 0u;
+    const size_t slack_mib = pingpong_w114_slack_mib();
+    const size_t relaxed = (raw_req > slack_mib) ? (raw_req - slack_mib) : 0u;
     const size_t safe_min = (floor_mib >= 512u) ? 596u : floor_mib;
     return std::max<size_t>(safe_min, relaxed);
 }
@@ -390,9 +396,11 @@ inline PingPongMaxTLadder compute_pingpong_max_t_ladder(int ver_max_t, int verif
     }
     if (start_t > 12) push(12);
     if (start_t > 8) push(8);
-    // Wave 19/21 (w19_06 / w21_06): Always include compact 4-token fallback rung so tight-VRAM
-    // B=2..8 decode can acquire a lean ver_pp (~26 MiB arena) while preserving >= 560/580 MiB floor.
-    const int compact_t = std::max(min_half, std::min(hard_hi, 4));
+    // Wave 19/21 (w19_06 / w21_06) + W115-A: For B >= 6, enforce min_t >= 8 (never trap at max_t=4
+    // where avg ~7+ verify rows exceed half-batch capacity and collapse PP from ~90% to ~27%).
+    const int compact_t = (batch >= 6 && hard_hi >= 8)
+        ? std::max(min_half, 8)
+        : std::max(min_half, std::min(hard_hi, 4));
     if (start_t > compact_t) push(compact_t);
     if (out.count == 0) push(min_half);
     return out;

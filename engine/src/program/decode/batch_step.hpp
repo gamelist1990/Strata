@@ -128,6 +128,7 @@ struct BatchStepContext {
     BatchCallback<double()> pp_total_pool_ms;
     batch_groups::PingPongAutoController& pp_auto_ctrl;
     BatchCallback<void(const char*)> release_ver_pp;
+    BatchCallback<bool()> has_queued_followers;
     bool& nan_flush;
     core::VramHitLiveTuner& vram_live_tuner;
     core::BatchWarmSeedAggregator& batch_warm_agg;

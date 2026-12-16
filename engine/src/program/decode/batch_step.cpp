@@ -3181,9 +3181,16 @@ retry_batch_df2:
                 pp_auto_ctrl.note_acquired(acquire_ver_pp(win_cpu_miss_ms, hit_ratio, adapt_quiesce));
                 w42_vram_cache.invalidate();
             } else if (pp_act == strata::program::batch_groups::PingPongAutoAction::ReleasePingPong) {
-                release_ver_pp(pp_auto_ctrl.last_release_reason());
-                pp_auto_ctrl.note_released();
-                w42_vram_cache.invalidate();
+                // W115-C: Hold live ver_pp across transient 1-slot gaps when sibling followers are already queued.
+                const char* rel_reason = pp_auto_ctrl.last_release_reason();
+                const bool transient_solo_with_followers =
+                    (rel_reason != nullptr && std::strcmp(rel_reason, "solo concurrency") == 0 &&
+                     has_queued_followers());
+                if (!transient_solo_with_followers) {
+                    release_ver_pp(rel_reason);
+                    pp_auto_ctrl.note_released();
+                    w42_vram_cache.invalidate();
+                }
             }
         }
     }
