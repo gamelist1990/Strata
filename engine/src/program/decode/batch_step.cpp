@@ -70,6 +70,10 @@ public:
         if (fsrc_ && fsrc_->complement_ready()) {
             if (const uint8_t* rb = fsrc_->resident_blob(layer, expert)) return rb;
         }
+        if (!forward_lifecycle_ && fsrc_) {
+            // W127: ver_pp reads resident/override/stage_buf_ under stage_mu_ without blocking on ver's src_mu_.
+            return fsrc_->staged_blob_pp(layer, expert);
+        }
         auto lk = lock_mu();
         return real_->blob(layer, expert);
     }
@@ -1874,9 +1878,17 @@ retry_batch_df2:
             return std::chrono::duration<double, std::milli>(b0 - a0).count();
         };
         double stage_ms = 0.0, kick_ms = 0.0;
+        const bool pp_dual_pool_pre =
+            strata::program::batch_groups::w45_pp_dual_pool_enabled() &&
+            dispatch.pool != nullptr &&
+            dispatch.src != nullptr &&
+            !multi_gpu && !remote_opt &&
+            dispatch.peer == nullptr &&
+            dispatch.remote_count == 0 &&
+            stage_count() == 0;
         const bool pp_warm = ver.batch_graph_cached(rows, pp_rows0) &&
                              ver_pp->batch_graph_cached(rows + pp_rows0, pp_rows1);
-        if (pp_warm && !pp_dedup) {
+        if (pp_warm && (!pp_dedup || pp_dual_pool_pre)) {
             const Clock::time_point tp_s0 = Clock::now();
             win_ok = ver.batch_stage_slot_rows(rows, pp_rows0, tok, pos, err);
             const Clock::time_point tp_k0 = Clock::now();

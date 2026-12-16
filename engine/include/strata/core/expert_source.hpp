@@ -1244,6 +1244,8 @@ public:
     void prefetch(int64_t layer, const int64_t* experts, int64_t n) override;
     /// W125: thread-safe zero-copy prefetch for ver_pp (100%-resident mmap via tl_zc_state, pread only uncached).
     void prefetch_zc(int64_t layer, const int64_t* experts, int64_t n);
+    /// W127: thread-safe blob lookup for ver_pp (resident_blob / override / staged_blob; skips ver's cold_layer_ptrs_).
+    const uint8_t* staged_blob_pp(int64_t layer, int64_t expert);
     int64_t prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) override;
     int64_t wait_landed(int64_t layer, const int64_t* experts, int64_t n, uint8_t* state) override;
     void prefetch_end() override;

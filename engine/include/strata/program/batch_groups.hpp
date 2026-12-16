@@ -510,7 +510,7 @@ inline int resolve_w46_pp_pool_spin_us(const char* env_spin = nullptr) {
         const int us = std::atoi(env_spin);
         return us >= 0 ? std::min(us, 500000) : 0;
     }
-    return 0;
+    return 400;  // W127: 400 us spin bridges inter-layer GPU gaps, eliminating ~280 futex wakeups/win on ver_pp
 }
 
 /// Wave 47 (W47-DEC-PLE-CACHE): Keep `ver_pp` active across C6/C8 decode windows (>= 95% PP)

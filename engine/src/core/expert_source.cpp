@@ -2819,6 +2819,17 @@ void FileExpertSource::stage_free_events() {
     stage_idx_.clear();
 }
 
+const uint8_t* FileExpertSource::staged_blob_pp(int64_t layer, int64_t expert) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (complement_ready_) {
+        if (const uint8_t* rb = resident_blob(idx)) return rb;
+    }
+    if (!override_.empty() && override_[idx] != nullptr) return override_[idx];
+    if (!staged()) return mapped_blob(layer, expert);
+    return staged_blob(layer, expert);
+}
+
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     const int64_t key = layer * n_expert_ + expert;
     size_t v = 0;
@@ -3416,6 +3427,37 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
         }
     }
 #endif
+    // W127: Reuse persistent io_workers_ (with host cooperation) instead of spawning/joining std::thread per layer.
+    if (todo.size() >= 2 && io_pf_ && !io_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            for (const Fill& f : todo) io_demand_.push_back(f);
+            io_demand_inflight_ += todo.size();
+        }
+        io_cv_.notify_all();
+        for (;;) {
+            Fill f{};
+            bool got = false;
+            {
+                std::unique_lock<std::mutex> lk(io_mu_);
+                if (!io_demand_.empty()) {
+                    f = io_demand_.front();
+                    io_demand_.pop_front();
+                    got = true;
+                } else {
+                    io_demand_cv_.wait(lk, [&] { return io_demand_inflight_ == 0 || io_quit_; });
+                    break;
+                }
+            }
+            if (got) {
+                (void) fill_stage(f.v, f.layer, f.e, f.dst);
+                std::lock_guard<std::mutex> lk(io_mu_);
+                if (io_demand_inflight_ > 0) --io_demand_inflight_;
+                if (io_demand_inflight_ == 0) io_demand_cv_.notify_all();
+            }
+        }
+        return;
+    }
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
     std::atomic<size_t> next{0};
     const bool dec = tl_decode;
@@ -4986,7 +5028,7 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
         // pc-lock (post-prefill) + pc-lock (post-prefill-warmseed); reset only at decode-entry start.
         static const uint64_t kW116CombinedZeroEvictMaxBytes = []() -> uint64_t {
             const char* e = std::getenv("STRATA_W116_COMBINED_WILLNEED_MIB");
-            if (!e || !e[0]) return 96ull << 20;
+            if (!e || !e[0]) return 32ull << 20;
             char* end = nullptr;
             long long v = std::strtoll(e, &end, 10);
             if (end == e) return 96ull << 20;
@@ -4997,7 +5039,7 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
         const uint64_t prev_decode_willneed =
             last_decode_entry_willneed_bytes_.load(std::memory_order_acquire);
         const uint64_t kW107RewarmMinMemFreeBytes =
-            (cold_evicted == 0) ? (640ull << 20) : (512ull << 20);
+            (cold_evicted == 0) ? (1024ull << 20) : (768ull << 20);
         constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
         uint64_t tight_rewarm_cap =
             (base_mem.valid_meminfo && base_mem.mem_free_bytes < (768ull << 20))
