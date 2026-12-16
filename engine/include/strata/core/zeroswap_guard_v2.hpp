@@ -402,8 +402,17 @@ public:
         } else {
             if (snap.swap_total_bytes > 0 && prev_swap_free_bytes_ > snap.swap_free_bytes) {
                 raw_swap_drop_bytes = prev_swap_free_bytes_ - snap.swap_free_bytes;
-                sustained_swap_drop_bytes_ += raw_swap_drop_bytes;
-                ++sustained_swap_drop_streak_;
+                // W108 Patch A: Ignore <16 MiB SwapFree jitter when MemAvailable >= 2048 MiB.
+                constexpr uint64_t kW108JitterAvailBytes = 2048ull << 20;
+                constexpr uint64_t kW108JitterMinBytes = 16ull << 20;
+                if (snap.mem_available_bytes >= kW108JitterAvailBytes &&
+                    raw_swap_drop_bytes < kW108JitterMinBytes) {
+                    sustained_swap_drop_bytes_ = 0;
+                    sustained_swap_drop_streak_ = 0;
+                } else {
+                    sustained_swap_drop_bytes_ += raw_swap_drop_bytes;
+                    ++sustained_swap_drop_streak_;
+                }
             } else {
                 sustained_swap_drop_bytes_ = 0;
                 sustained_swap_drop_streak_ = 0;
@@ -520,9 +529,39 @@ public:
             (eff_pswpout_ceiling == 0 || snap.mem_available_bytes == 0 ||
              snap.mem_available_bytes < eff_pswpout_ceiling);
         const bool pswpout_under_pressure = pswpout_rose && under_pressure_ceiling;
-        // W33-01: Compound MemFree + MemAvailable guard (prevents over-firing in healthy 3.2-4.0 GiB MemAvail).
-        const bool memfree_low = strata::core::w31_02::should_trigger_memfree_low(
+        // W105: Gate MemFreeLow so it does NOT fire when MemAvailable >= 1536 MiB and swap_drop == 0
+        // (stops false-positive cold-expert evictions while 4.5-5.1 GiB RAM is available;
+        // keeps actual swap-drop, pswpout, and genuine low-MemAvailable (<1536 MiB) protection 100% intact).
+        const uint64_t raw_swap_drop_bytes =
+            (has_prev_swap_ && snap.swap_total_bytes > 0 && prev_swap_free_bytes_ > snap.swap_free_bytes)
+                ? (prev_swap_free_bytes_ - snap.swap_free_bytes)
+                : 0ull;
+        // W108 Patch A: Ignore <16 MiB SwapDrop jitter at MemAvail >= 2048 MiB and suppress
+        // memfree-low cold-trim whenever MemAvail >= 2560 MiB, while preserving the unconditional
+        // safety cliff (MemFree < 128 MiB or MemAvail < 1024 MiB) and pswpout_under_pressure.
+        constexpr uint64_t kW105MemFreeLowMaxAvailBytes = 1536ull << 20;
+        constexpr uint64_t kW108SwapJitterAvailBytes = 2048ull << 20;
+        constexpr uint64_t kW108SwapJitterMinBytes = 16ull << 20;
+        constexpr uint64_t kW108MemFreeLowSuppressAvailBytes = 2560ull << 20;
+        constexpr uint64_t kW108SafetyCliffMemFreeBytes = 128ull << 20;
+        constexpr uint64_t kW108SafetyCliffMemAvailBytes = 1024ull << 20;
+        const bool w108_safety_cliff =
+            (snap.mem_free_bytes > 0 && snap.mem_free_bytes < kW108SafetyCliffMemFreeBytes) ||
+            (snap.mem_available_bytes > 0 && snap.mem_available_bytes < kW108SafetyCliffMemAvailBytes);
+        const uint64_t eff_swap_drop_bytes =
+            (snap.mem_available_bytes >= kW108SwapJitterAvailBytes &&
+             raw_swap_drop_bytes < kW108SwapJitterMinBytes)
+                ? 0ull
+                : raw_swap_drop_bytes;
+        const bool memfree_low_raw = strata::core::w31_02::should_trigger_memfree_low(
             snap.mem_available_bytes, snap.mem_free_bytes, w31_cfg);
+        const bool w108_suppress_high_avail =
+            !w108_safety_cliff && (snap.mem_available_bytes >= kW108MemFreeLowSuppressAvailBytes);
+        const bool w108_suppress_mid_avail =
+            !w108_safety_cliff &&
+            (snap.mem_available_bytes >= kW105MemFreeLowMaxAvailBytes) &&
+            (eff_swap_drop_bytes == 0) && !pswpout_rose;
+        const bool memfree_low = memfree_low_raw && !w108_suppress_high_avail && !w108_suppress_mid_avail;
 
         if (!pswpout_under_pressure && !mem_emergency && !memfree_low) {
             GuardDecision dec = evaluate(snap, now_ms);

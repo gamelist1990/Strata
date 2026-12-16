@@ -57,8 +57,8 @@ bool AdaptiveTierController::adapt(const std::vector<float>& usage_snap) {
     std::vector<std::pair<float, int32_t>> cand, vict;
     static const float kkt_ssd_w = [] {
         const char* env = std::getenv("STRATA_ADAPT_KKT_SSD_WEIGHT");
-        float val = (env && env[0]) ? (float) std::atof(env) : 1.0f;
-        return (std::isfinite(val) && val >= 1.0f && val <= 16.0f) ? val : 1.0f;
+        float val = (env && env[0]) ? (float) std::atof(env) : 3.0f;
+        return (std::isfinite(val) && val >= 1.0f && val <= 16.0f) ? val : 3.0f;
     }();
     const size_t ref_blob_bytes = g.n_layers > 0
         ? (size_t) strata::kernels::cpu::expert_layout().blob_bytes(0) : 0u;
@@ -301,8 +301,8 @@ bool AdaptiveTierController::adapt(const std::vector<float>& usage_snap) {
 void AdaptiveTierController::a_pick() {
     static const float kkt_ssd_w_a = [] {
         const char* env = std::getenv("STRATA_ADAPT_KKT_SSD_WEIGHT");
-        float val = (env && env[0]) ? (float) std::atof(env) : 1.0f;
-        return (std::isfinite(val) && val >= 1.0f && val <= 16.0f) ? val : 1.0f;
+        float val = (env && env[0]) ? (float) std::atof(env) : 3.0f;
+        return (std::isfinite(val) && val >= 1.0f && val <= 16.0f) ? val : 3.0f;
     }();
     aswaps.clear();
     const size_t ref_blob_bytes = g.n_layers > 0
@@ -331,7 +331,7 @@ void AdaptiveTierController::a_pick() {
         eff_a_cap = (int64_t) a_usb4_policy.cap_swaps_for_batch(
             (int) eff_a_cap, ref_blob_bytes, has_d2h_exch,
             vram_live_tuner.active_batch_slots(), vram_live_tuner.ema_window_ms(),
-            async_round_wins);
+            async_round_wins, vram_live_tuner.ema_hit());
     }
     const float eff_a_min_gain = vram_live_tuner.effective_min_gain(o.adapt_min_gain);
     const float eff_a_min_cand = vram_live_tuner.effective_min_cand_usage(2.0f);

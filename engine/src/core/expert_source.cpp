@@ -1107,14 +1107,28 @@ namespace {
 // in 3 of 5 runs on that PC (with --adapt-swaps 0).  Unset: nothing here runs.
 void advise_mapped_experts(void* view, size_t bytes, const std::string& path) {
 #if defined(__linux__)
-    static const bool on = [] {
+    static const bool seq_on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
         return v != nullptr && v[0] == '1';
     }();
-    if (!on) return;
-    const int rc = madvise(view, bytes, MADV_SEQUENTIAL);
-    std::fprintf(stderr, "FileExpertSource: STRATA_EXPERTS_SEQ_READAHEAD=1: %s is read with sequential read-ahead%s\n",
-                 path.c_str(), rc == 0 ? "" : " (madvise failed: the default read-ahead stays)");
+    if (seq_on) {
+        const int rc = madvise(view, bytes, MADV_SEQUENTIAL);
+        std::fprintf(stderr, "FileExpertSource: STRATA_EXPERTS_SEQ_READAHEAD=1: %s is read with sequential read-ahead%s\n",
+                     path.c_str(), rc == 0 ? "" : " (madvise failed: the default read-ahead stays)");
+        return;
+    }
+    static const bool rand_on = [] {
+        const char* v = std::getenv("STRATA_W105_MADV_RANDOM");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    if (rand_on) {
+        const int rc = madvise(view, bytes, MADV_RANDOM);
+        static std::atomic<int> s_w105_logged{0};
+        if (s_w105_logged.fetch_add(1, std::memory_order_relaxed) < 2) {
+            std::fprintf(stderr, "FileExpertSource: W105 MADV_RANDOM applied to %s (%.1f MiB, rc=%d)\n",
+                         path.c_str(), (double) bytes / 1048576.0, rc);
+        }
+    }
 #else
     (void) view;
     (void) bytes;
@@ -4674,6 +4688,10 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
             mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
+        // W105: Do not over-evict warmed cold experts post-prefill when MemAvailable >= 2.0 GiB and pswpout did not rise.
+        if (mem_pre.valid_meminfo && !pswpout_rose && mem_pre.mem_available_bytes >= (2048ull << 20)) {
+            evict_cap = 0;
+        }
         if (evict_cap == 0) {
             if (hot_protected_out != nullptr) *hot_protected_out = (uint64_t) n_layers_ * (uint64_t) n_expert_;
             return 0;
@@ -4774,29 +4792,61 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context) cons
     pc_lock_active_.store(true, std::memory_order_release);
     pc_lock_thread_ = std::thread([this, cfg, hot_experts = std::move(hot_experts), cold_evicted, hot_protected, ctx]() {
         const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
-        const uint64_t dyn_budget = pc_lock::compute_mem_avail_bounded_rewarm_budget(
+        uint64_t dyn_budget = pc_lock::compute_mem_avail_bounded_rewarm_budget(
             base_mem.mem_total_bytes, base_mem.rss_bytes, base_mem.mem_available_bytes, cfg);
+        // W105: Raise dyn_budget to max(0.75 GiB, MemAvail - 2.0 GiB), keeping >= 2.0 GiB OS safety headroom.
+        constexpr uint64_t kW105MinDynBudgetBytes = 768ull << 20;   // 0.75 GiB
+        constexpr uint64_t kW105OsHeadroomBytes   = 2048ull << 20;  // 2.0 GiB
+        if (base_mem.valid_meminfo && base_mem.mem_available_bytes > kW105OsHeadroomBytes) {
+            const uint64_t avail_budget = base_mem.mem_available_bytes - kW105OsHeadroomBytes;
+            dyn_budget = std::max<uint64_t>(dyn_budget, std::max<uint64_t>(kW105MinDynBudgetBytes, avail_budget));
+        }
         static const auto w31_cfg = strata::core::w31_02::ZeroSwapColdFixConfig::from_env();
         const uint64_t base_rewarm_budget = strata::core::w31_02::compute_pclock_rewarm_budget(
             dyn_budget, cold_evicted, base_mem.mem_available_bytes, base_mem.mem_free_bytes, base_mem.valid_meminfo, w31_cfg);
-        const uint64_t eff_rewarm_budget = strata::prefill::w42::compute_pclock_rewarm_budget_w46(
+        uint64_t eff_rewarm_budget = strata::prefill::w42::compute_pclock_rewarm_budget_w46(
             base_rewarm_budget, dyn_budget, cold_evicted,
             base_mem.mem_available_bytes, base_mem.mem_free_bytes, base_mem.valid_meminfo,
             cfg.swap_floor_mem_avail_bytes);
+        // W107 Patch A: Cap per-prefill MADV_WILLNEED rewarm to <= 192 MiB (env STRATA_W107_REWARM_MAX_MIB)
+        // and skip/stop immediately if live MemFree < 512 MiB so QLC NVMe queues and kswapd stay clean.
+        static const uint64_t kW107RewarmMaxBytes = []() -> uint64_t {
+            const char* e = std::getenv("STRATA_W107_REWARM_MAX_MIB");
+            if (!e || !e[0]) return 192ull << 20;
+            char* end = nullptr;
+            long long v = std::strtoll(e, &end, 10);
+            if (end == e) return 192ull << 20;
+            if (v <= 0) return 0ull;
+            if (v > 4096) v = 4096;
+            return (uint64_t) v << 20;
+        }();
+        constexpr uint64_t kW107RewarmMinMemFreeBytes = 512ull << 20;  // 512 MiB
+        constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
+        if (eff_rewarm_budget > kW107RewarmMaxBytes) {
+            eff_rewarm_budget = kW107RewarmMaxBytes;
+        }
+        bool aborted_swap = false;
+        if (base_mem.valid_meminfo && base_mem.mem_free_bytes < kW107RewarmMinMemFreeBytes) {
+            eff_rewarm_budget = 0;
+            aborted_swap = true;
+        }
         pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
         uint64_t bytes_covered = 0;
         uint64_t bytes_issued = 0;
+        uint64_t last_mf_check_bytes = 0;
         uint64_t issued_experts = 0;
         uint64_t already_hot = 0;
         uint64_t skipped_ram = 0;
-        bool aborted_swap = false;
 
         for (size_t idx = 0; idx < hot_experts.size(); ++idx) {
             if (pc_lock_cancel_.load(std::memory_order_acquire)) break;
             if (eff_rewarm_budget == 0 || bytes_issued >= eff_rewarm_budget) break;
-            if (w31_cfg.enabled || (idx & 3u) == 0) {
+            const bool need_mf_check = (bytes_issued - last_mf_check_bytes) >= kW107MemFreeCheckStrideBytes;
+            if (w31_cfg.enabled || (idx & 3u) == 0 || need_mf_check) {
                 const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
-                if (!gate.allow_continue(cur)) {
+                last_mf_check_bytes = bytes_issued;
+                if ((cur.valid_meminfo && cur.mem_free_bytes < kW107RewarmMinMemFreeBytes) ||
+                    !gate.allow_continue(cur)) {
                     aborted_swap = true;
                     break;
                 }

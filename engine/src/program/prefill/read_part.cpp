@@ -291,18 +291,23 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         // temporarily unmap up to STRATA_W29_01_VMM_YIELD_MAX_CHUNKS (default 44 = 88 MiB) from ExpertCache
         // strictly inside [safe_floor_slot, safe_ceil_slot) (never touching `borrow` or `kvg`-owned slots)
         // and restore them immediately after prefill completes.
+        const bool w102_on = strata::core::prefill_vram::w102_vram_q8_loan_enabled();
         if (cudaMemGetInfo(&fb_pf, &tb_pf) == cudaSuccess && fb_pf < target_bytes &&
-            xcache.vmm_range() != nullptr && xcache.prefill_yielded_vmm_chunks() == 0) {
+            xcache.vmm_range() != nullptr && (xcache.prefill_yielded_vmm_chunks() == 0 || w102_on)) {
             // W69: Clamp prefill loan below kvg.lo FIRST so lend_first is already at its final
             // position before W29-01 computes [safe_floor_slot, safe_ceil_slot) — 0 overlap AND full yield range!
             { std::string kvg_ce; (void) ensure_kvg_lo_and_deep_pipe(kvg_ce); }
+            (void) cudaMemGetInfo(&fb_pf, &tb_pf);
             const int64_t kvg_ceil =
                 (kvg.on && kvg.from_cache) ? (int64_t) kvg.lo : (int64_t) xcache.slots();
             const int64_t borrow_ceil =
                 (!o.no_prefill_borrow && lend_first >= 0) ? (int64_t) lend_first : (int64_t) xcache.slots();
             const int64_t safe_ceil_slot = std::min<int64_t>(kvg_ceil, borrow_ceil);
+            const int64_t floor_frac_slot = (w102_on && prompt_tokens >= 14000)
+                ? (safe_ceil_slot * 3 / 8)
+                : (safe_ceil_slot / 2);
             const int64_t safe_floor_slot = std::max<int64_t>(
-                kvg.on && kvg.from_cache ? kvg.floor : 0, safe_ceil_slot / 2);
+                kvg.on && kvg.from_cache ? kvg.floor : 0, floor_frac_slot);
             const uint64_t gran = strata::core::vmm_granularity();
             const int64_t c_floor = (gran > 0 && safe_floor_slot < safe_ceil_slot)
                 ? (int64_t) ((xcache.slot_offset(safe_floor_slot) + gran - 1) / gran)
@@ -310,17 +315,23 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             const int64_t c_ceil = (gran > 0 && safe_floor_slot < safe_ceil_slot)
                 ? (int64_t) (xcache.slot_offset(safe_ceil_slot) / gran)
                 : 0;
+            const int64_t already_yielded = xcache.prefill_yielded_vmm_chunks();
             const int64_t safe_chunks = std::max<int64_t>(0, c_ceil - c_floor);
+            const int64_t rem_max_chunks = std::max<int64_t>(
+                0, strata::prefill::w29_01_vmm_yield_max_chunks() - already_yielded);
             const int64_t yield_chunks = strata::prefill::compute_w29_01_vmm_yield_chunks(
                 fb_pf, target_bytes, safe_chunks, 0, gran, prompt_tokens,
-                strata::prefill::w29_01_vmm_yield_max_chunks(),
+                rem_max_chunks,
                 strata::prefill::w67_vmm_yield_min_tokens());
             if (yield_chunks > 0) {
                 adapt_quiesce();
                 std::vector<int32_t> pf_evicted;
                 std::string perr;
-                const int64_t yielded = xcache.vmm_prefill_yield_chunks(
-                    yield_chunks, safe_floor_slot, safe_ceil_slot, pf_evicted, perr);
+                const int64_t yielded = w102_on
+                    ? xcache.vmm_prefill_yield_more_chunks(
+                          yield_chunks, safe_floor_slot, safe_ceil_slot, pf_evicted, perr)
+                    : xcache.vmm_prefill_yield_chunks(
+                          yield_chunks, safe_floor_slot, safe_ceil_slot, pf_evicted, perr);
                 if (yielded > 0) {
                     for (int32_t idx : pf_evicted) {
                         if (idx >= 0 && (size_t) idx < host_res.size())
@@ -958,6 +969,11 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                     if (srcp == &src && o.mmap_experts && !src.unbuffered()) src.set_zeroswap_prefill_active(true);
 #endif
                     bool cow_run_ok = ensure_kvg_lo_and_deep_pipe(ce);
+                    if (cow_run_ok && strata::core::prefill_vram::w102_vram_q8_loan_enabled() &&
+                        need_prefill >= 14000 &&
+                        !vram_already_meets_target(prefill_floor_mib, need_prefill, true)) {
+                        ensure_prefill_vram(prefill_floor_mib, need_prefill, true, "W102 post-clamp topup");
+                    }
                     if (cow_run_ok) {
                         if (strata::prefill::w32_04_should_use_run_multi_suffix(need_prefill, cur_pos > 0)) {
                             PSeg pseg;
@@ -1202,6 +1218,15 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         const std::vector<PSeg>& run_segs =
             strata::prefill::w32_04_coread_multi_enabled() ? active_segs : segs;
         if (!run_segs.empty() && !ensure_kvg_lo_and_deep_pipe(ce)) return false;
+        if (!run_segs.empty() && strata::core::prefill_vram::w102_vram_q8_loan_enabled()) {
+            std::vector<int64_t> r_lens;
+            r_lens.reserve(run_segs.size());
+            for (const auto& sg : run_segs) r_lens.push_back(sg.n);
+            const int64_t r_vram_tok = strata::core::batch_coalesce::compute_co_run_vram_tokens(r_lens);
+            if (r_vram_tok >= 14000 && !vram_already_meets_target(prefill_floor_mib, r_vram_tok, true)) {
+                ensure_prefill_vram(prefill_floor_mib, r_vram_tok, true, "W102 post-clamp topup");
+            }
+        }
         bool co_ok = run_segs.empty() ? true : sp.run_multi(run_segs, ce);
 #if defined(__linux__)
         if (srcp == &src && o.mmap_experts && !src.unbuffered()) src.set_zeroswap_prefill_active(false);

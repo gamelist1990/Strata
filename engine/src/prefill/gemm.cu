@@ -902,17 +902,44 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
 // operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
+__device__ __forceinline__ uint16_t bf16_to_f16_one(uint16_t b) {
+    float f = __uint_as_float((uint32_t) b << 16);
+    if (f > 65504.0f && !isinf(f)) f = 65504.0f;
+    else if (f < -65504.0f && !isinf(f)) f = -65504.0f;
+    return __half_as_ushort(__float2half_rn(f));
+}
 __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float f = __uint_as_float((uint32_t) in[i] << 16);
-        if (f > 65504.0f && !isinf(f)) f = 65504.0f;
-        else if (f < -65504.0f && !isinf(f)) f = -65504.0f;
-        out[i] = __float2half_rn(f);
+    if (i < n) out[i] = __ushort_as_half(bf16_to_f16_one(in[i]));
+}
+__global__ void bf16_to_f16_vec8_kernel(const uint4* __restrict__ in, uint4* __restrict__ out, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const uint4 v = in[i];
+        const uint32_t r0 = (uint32_t) bf16_to_f16_one((uint16_t) (v.x & 0xffffu)) |
+                            ((uint32_t) bf16_to_f16_one((uint16_t) (v.x >> 16)) << 16);
+        const uint32_t r1 = (uint32_t) bf16_to_f16_one((uint16_t) (v.y & 0xffffu)) |
+                            ((uint32_t) bf16_to_f16_one((uint16_t) (v.y >> 16)) << 16);
+        const uint32_t r2 = (uint32_t) bf16_to_f16_one((uint16_t) (v.z & 0xffffu)) |
+                            ((uint32_t) bf16_to_f16_one((uint16_t) (v.z >> 16)) << 16);
+        const uint32_t r3 = (uint32_t) bf16_to_f16_one((uint16_t) (v.w & 0xffffu)) |
+                            ((uint32_t) bf16_to_f16_one((uint16_t) (v.w >> 16)) << 16);
+        out[i] = make_uint4(r0, r1, r2, r3);
     }
 }
 void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
+    if ((((uintptr_t) in | (uintptr_t) out) & 15u) == 0 && n >= 8) {
+        const int64_t n8 = n >> 3;
+        bf16_to_f16_vec8_kernel<<<(unsigned) ((n8 + 255) / 256), 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), n8);
+        const int64_t rem = n & 7;
+        if (rem > 0) {
+            const int64_t off = n8 << 3;
+            bf16_to_f16_kernel<<<1, (unsigned) rem, 0, st>>>(in + off, reinterpret_cast<__half*>(out + off), rem);
+        }
+        return;
+    }
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
 #if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
@@ -1205,15 +1232,32 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         // weight is converted in tiles of N rows (the whole weight when it fits, as before) and X in slices; a card with
         // no room even for a tile says so.  A single output row stays cuBLAS's GEMV for path 1 (faster than the
         // conversions).  Every tile is a disjoint block of Y, so each gets the caller's beta.
+        const bool nocache = mxfp8_nocache_;
+        mxfp8_nocache_ = false;
         const int mult = path == 2 ? 2 : 1;   // 2-byte elements per converted value
+        const bool need_tc_x = (path == 2) || !x_f16;
+        constexpr int64_t kBf16WCacheElems = 8ll << 20;   // 16 MiB ring buffer inside tc_w_ (holds 1 full layer)
         int64_t w_rows = N;
         int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+        // Try to keep a 16 MiB ring buffer in tc_w_ for path==1 so each layer's BF16 weights convert once.
+        if (path == 1 && !nocache && N * K <= kBf16WCacheElems && tc_w_elems_ < kBf16WCacheElems) {
+            if (tc_w_ != nullptr) cudaStreamSynchronize((cudaStream_t) stream_);
+            if (grow(tc_w_, tc_w_elems_, kBf16WCacheElems)) {
+                bf16_wcache_.clear();
+                bf16_wcache_head_ = 0;
+            }
+        }
         bool fit = false;
         for (;;) {
-            if (grow(tc_w_, tc_w_elems_, mult * w_rows * K) && grow(tc_x_, tc_x_elems_, mult * x_rows * K)) { fit = true; break; }
-            if (w_rows <= 64 && x_rows <= 64) break;
+            const bool w_need_grow = tc_w_elems_ < mult * w_rows * K;
+            if (w_need_grow && tc_w_ != nullptr) cudaStreamSynchronize((cudaStream_t) stream_);
+            const bool w_ok = grow(tc_w_, tc_w_elems_, mult * w_rows * K);
+            if (w_ok && w_need_grow) { bf16_wcache_.clear(); bf16_wcache_head_ = 0; }
+            const bool x_ok = !need_tc_x || grow(tc_x_, tc_x_elems_, mult * x_rows * K);
+            if (w_ok && x_ok) { fit = true; break; }
+            if (w_rows <= 64 && (!need_tc_x || x_rows <= 64)) break;
             w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
-            x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
+            if (need_tc_x) x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
         }
         if (!fit && path == 2) {   // Pascal has no BF16 cuBLAS call to fall back to; Volta keeps its raw one below
             std::fprintf(stderr, "prefill gemm: no GPU memory left for the %s conversion buffers of a %lld x %lld BF16 weight "
@@ -1239,14 +1283,45 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     }
 #endif
                 } else {
-                    bf16_to_f16(W + n0 * K, tc_w_, nn * K, (cudaStream_t) stream_);
+                    uint16_t* w_f16 = tc_w_;
+                    const int64_t w_elems = nn * K;
+                    if (!nocache && w_rows == N && tc_w_elems_ >= kBf16WCacheElems && w_elems <= kBf16WCacheElems) {
+                        const uint16_t* const w_key = W + n0 * K;
+                        int64_t hit_off = -1;
+                        for (const Bf16WCacheEntry& e : bf16_wcache_) {
+                            if (e.w == w_key && e.elems == w_elems) { hit_off = e.off; break; }
+                        }
+                        if (hit_off >= 0) {
+                            w_f16 = tc_w_ + hit_off;
+                        } else {
+                            const int64_t w_al = (w_elems + 7) & ~7ll;
+                            if (bf16_wcache_head_ + w_al > kBf16WCacheElems) bf16_wcache_head_ = 0;
+                            const int64_t off = bf16_wcache_head_;
+                            const int64_t end = off + w_al;
+                            size_t keep = 0;
+                            for (size_t i = 0; i < bf16_wcache_.size(); ++i) {
+                                const int64_t eo = bf16_wcache_[i].off;
+                                const int64_t ee = eo + ((bf16_wcache_[i].elems + 7) & ~7ll);
+                                if (ee <= off || eo >= end) bf16_wcache_[keep++] = bf16_wcache_[i];
+                            }
+                            bf16_wcache_.resize(keep);
+                            w_f16 = tc_w_ + off;
+                            bf16_to_f16(w_key, w_f16, w_elems, (cudaStream_t) stream_);
+                            bf16_wcache_.push_back({w_key, w_elems, off});
+                            bf16_wcache_head_ = end;
+                        }
+                    } else {
+                        bf16_wcache_.clear();
+                        bf16_wcache_head_ = 0;
+                        bf16_to_f16(W + n0 * K, tc_w_, w_elems, (cudaStream_t) stream_);
+                    }
                     for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
                         const int64_t n = std::min<int64_t>(x_rows, T - t0);
                         if (x_f16) {   // already the converted values (the same slices: the same GEMMs)
-                            f16(X + t0 * K, tc_w_, Y + t0 * ldy + n0, n, nn, K, ldy, beta);
+                            f16(X + t0 * K, w_f16, Y + t0 * ldy + n0, n, nn, K, ldy, beta);
                         } else {
                             bf16_to_f16(X + t0 * K, tc_x_, n * K, (cudaStream_t) stream_);
-                            f16(tc_x_, tc_w_, Y + t0 * ldy + n0, n, nn, K, ldy, beta);
+                            f16(tc_x_, w_f16, Y + t0 * ldy + n0, n, nn, K, ldy, beta);
                         }
                     }
                 }

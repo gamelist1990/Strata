@@ -138,13 +138,16 @@ struct Usb4SwapCapPolicy {
     /// of the async round wall time so `cudaEventQuery` completes with zero decode stall.
     int cap_swaps_for_batch(int requested, size_t blob_bytes, bool has_d2h_exchange,
                             int active_batch_slots, double observed_window_ms = 0.0,
-                            int async_round_windows = 1) const {
+                            int async_round_windows = 1, float vram_hit = 1.0f) const {
         if (requested <= 0) return 0;
-        if (explicit_per_win_env || active_batch_slots < 4) {
+        if (explicit_per_win_env || active_batch_slots < 2) {
             return cap_swaps(requested, blob_bytes, has_d2h_exchange);
         }
         const int span = std::clamp(async_round_windows, 1, 2);
-        const int hb_ceil = std::clamp(max_swaps_high_batch, std::clamp(max_swaps_per_window, 1, 8), 24);
+        const int eff_hb = (active_batch_slots >= 4)
+            ? ((vram_hit < 0.90f) ? std::max(max_swaps_high_batch, 16) : max_swaps_high_batch)
+            : 8;
+        const int hb_ceil = std::clamp(eff_hb, std::clamp(max_swaps_per_window, 1, 8), 24);
         int cap = std::min(requested, hb_ceil);
         if (blob_bytes > 0 && link_gbps > 0.0) {
             const double default_win_ms = (active_batch_slots >= 6) ? 45.0 : 25.0;

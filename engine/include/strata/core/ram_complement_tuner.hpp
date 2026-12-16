@@ -1391,7 +1391,24 @@ inline bool w48_should_trigger_early_memfree_low(uint64_t mem_total_bytes,
                                                  uint64_t pswpout_delta = 0) noexcept {
     if (!cfg.enabled || cfg.memfree_trigger_bytes == 0) return false;
     if (mem_total_bytes == 0 || mem_total_bytes >= kConstrainedHostThresholdBytes) return false;
-    if (pswpout_delta == 0) {
+    // W109-A: Match W108 zeroswap_guard_v2 MemAvail >= 2560 MiB suppression + < 16 MiB (4096 pages)
+    // pswpout jitter gate at MemAvail >= 2048 MiB, preserving the unconditional safety cliff
+    // (MemFree < 128 MiB or MemAvail < 1024 MiB).
+    constexpr uint64_t kW109SwapJitterAvailBytes = 2048ull * kMiB;
+    constexpr uint64_t kW109SwapJitterMinPages = (16ull * kMiB) / 4096ull;
+    constexpr uint64_t kW109SuppressAvailBytes = 2560ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemFreeBytes = 128ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemAvailBytes = 1024ull * kMiB;
+    const bool safety_cliff =
+        (mem_free_bytes > 0 && mem_free_bytes < kW109SafetyCliffMemFreeBytes) ||
+        (mem_avail_bytes > 0 && mem_avail_bytes < kW109SafetyCliffMemAvailBytes);
+    const uint64_t eff_pswpout_delta =
+        (!safety_cliff && mem_avail_bytes >= kW109SwapJitterAvailBytes &&
+         pswpout_delta < kW109SwapJitterMinPages)
+            ? 0ull
+            : pswpout_delta;
+    if (!safety_cliff && eff_pswpout_delta == 0) {
+        if (mem_avail_bytes >= kW109SuppressAvailBytes) return false;
         if (mem_avail_bytes > 0 && cfg.memavail_ceiling_bytes > 0 &&
             mem_avail_bytes >= cfg.memavail_ceiling_bytes) {
             return false;
@@ -1409,7 +1426,25 @@ inline bool w48_should_suppress_memfree_low(uint64_t mem_avail_bytes,
                                             uint64_t mem_free_bytes,
                                             const W48ZeroSwapEarlyConfig& cfg,
                                             uint64_t pswpout_delta = 0) noexcept {
-    if (pswpout_delta > 0) return false;
+    // W109-A: Match W108 zeroswap_guard_v2 MemAvail >= 2560 MiB suppression + < 16 MiB (4096 pages)
+    // pswpout jitter gate at MemAvail >= 2048 MiB, while never suppressing at the safety cliff
+    // (MemFree < 128 MiB or MemAvail < 1024 MiB).
+    constexpr uint64_t kW109SwapJitterAvailBytes = 2048ull * kMiB;
+    constexpr uint64_t kW109SwapJitterMinPages = (16ull * kMiB) / 4096ull;
+    constexpr uint64_t kW109SuppressAvailBytes = 2560ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemFreeBytes = 128ull * kMiB;
+    constexpr uint64_t kW109SafetyCliffMemAvailBytes = 1024ull * kMiB;
+    const bool safety_cliff =
+        (mem_free_bytes > 0 && mem_free_bytes < kW109SafetyCliffMemFreeBytes) ||
+        (mem_avail_bytes > 0 && mem_avail_bytes < kW109SafetyCliffMemAvailBytes);
+    if (safety_cliff) return false;
+    const uint64_t eff_pswpout_delta =
+        (mem_avail_bytes >= kW109SwapJitterAvailBytes &&
+         pswpout_delta < kW109SwapJitterMinPages)
+            ? 0ull
+            : pswpout_delta;
+    if (eff_pswpout_delta > 0) return false;
+    if (mem_avail_bytes >= kW109SuppressAvailBytes) return true;
     const uint64_t avail_ceil = cfg.memavail_ceiling_bytes > 0 ? cfg.memavail_ceiling_bytes : (5632ull * kMiB);
     if (mem_avail_bytes >= avail_ceil) return true;
     if (!cfg.enabled) {

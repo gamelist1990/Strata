@@ -1303,15 +1303,20 @@ public:
         return e != nullptr && e[0] != '\0';
     }
 
-    static int zero_stall_usb4_swap_cap() noexcept {
+    static int zero_stall_usb4_swap_cap(int active_batch_slots = 1) noexcept {
         const char* e = std::getenv("STRATA_USB4_MAX_SWAPS_PER_WIN");
-        return std::clamp((e != nullptr && e[0] != '\0') ? std::atoi(e) : 4, 1, 8);
+        const int def_cap = (active_batch_slots >= 2) ? 8 : 4;
+        return std::clamp((e != nullptr && e[0] != '\0') ? std::atoi(e) : def_cap, 1, 8);
     }
 
     int effective_zero_stall_usb4_cap() const noexcept {
-        const int base_cap = zero_stall_usb4_swap_cap();
+        const int base_cap = zero_stall_usb4_swap_cap(active_batch_slots_);
         if (zero_stall_usb4_explicit_env() || active_batch_slots_ < 4) return base_cap;
-        return std::max(base_cap, std::clamp(cfg_.high_batch_usb4_swaps, 4, 24));
+        int hb = std::clamp(cfg_.high_batch_usb4_swaps, 4, 24);
+        if (ema_init_ && ema_hit_ < 0.90f) {
+            hb = std::max(hb, 16);
+        }
+        return std::max(base_cap, std::clamp(hb, 4, 24));
     }
 
     int effective_swap_budget(int base_steady_swaps) const {

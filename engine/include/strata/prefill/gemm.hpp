@@ -64,6 +64,8 @@ public:
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
     void set_f16_io(bool on) { f16_io_ = on; }
+    /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
+    void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -131,6 +133,10 @@ private:
     int64_t tc_w_elems_ = 0;
     uint16_t* tc_x_ = nullptr;
     int64_t tc_x_elems_ = 0;
+    // Wave 103: lightweight per-layer FP16 weight ring cache inside tc_w_ (16 MiB) for sm_75 bf16_path()==1.
+    struct Bf16WCacheEntry { const uint16_t* w; int64_t elems; int64_t off; };
+    std::vector<Bf16WCacheEntry> bf16_wcache_;
+    int64_t bf16_wcache_head_ = 0;
     bool native_mmq(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                     int64_t ldy);
     /// A padded X (ldx > K) that no kernel above took: its T rows copied to a contiguous FP16 buffer of stride K, grown
@@ -144,6 +150,7 @@ private:
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    bool mxfp8_nocache_ = false;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

@@ -786,7 +786,7 @@ struct PingPongAutoConfig {
     bool w45_thrash_relax = true;           ///< STRATA_W45_PP_THRASH_RELAX: relax thrash guard under healthy VRAM
     bool w47_pp_keep = true;                ///< STRATA_W47_PP_KEEP: avoid premature sub-min-batch release under healthy VRAM
     bool w48_b2_pp = true;                  ///< STRATA_W48_B2_PP: unlock ver_pp for B=2 when VRAM >= 540 MiB and CPU miss > 0
-    double pp_healthy_max_cpu_ms = 300.0;   ///< STRATA_W45_PP_HEALTHY_MAX_CPU_MS: W50 relaxed thrash ceiling under healthy VRAM (300 ms)
+    double pp_healthy_max_cpu_ms = 650.0;   ///< STRATA_W45_PP_HEALTHY_MAX_CPU_MS: W106 relaxed thrash ceiling under healthy VRAM (650 ms)
     int pp_thrash_confirm_windows = 4;      ///< Consecutive thrashing windows required under healthy VRAM
     double vram_hit_high = 0.97;            ///< STRATA_PP_AUTO_HIT_HIGH: high VRAM hit threshold (97%)
     int warmup_windows = 1;                 ///< STRATA_PP_AUTO_WARMUP_WINS: cold-start warmup windows before enter count
@@ -838,10 +838,11 @@ struct PingPongAutoConfig {
         // Exact post-init VRAM floor + hysteresis watermarks are strictly enforced in try_init_pp() & verify.
         const size_t acq_graphs =
             strata::core::w34_02::enabled() ? strata::core::w34_02::kPingPongAcquireGraphs : 1u;
-        // Wave 51 (W51-DEC-C6-PP-UNLOCK): For B=6 under default 540 MiB floor, allow acquisition
-        // down to the 512 MiB hard floor + 66 MiB ver_pp estimate (578 MiB) so C6 Std (536..590 MiB
-        // free) unlocks ver_pp while preserving 512 MiB hard floor and 540/560 MiB keep watermarks.
-        if (batch == 6 && c.vram_floor_mib == 540u) {
+        // Wave 51 (W51-DEC-C6-PP-UNLOCK) + Wave 109-B (Q3_K B=4 PP unlock):
+        // For B>=4 under default 540 MiB floor, allow acquisition down to the 512 MiB hard floor
+        // + 66 MiB ver_pp estimate (578 MiB) so B=4/B=6 workloads (e.g. 4-PAR-CODE16K on Q3_K)
+        // unlock ver_pp while strictly preserving the 512 MiB hard floor and 540/560 MiB keep watermarks.
+        if (batch >= 4 && c.vram_floor_mib == 540u) {
             c.vram_acquire_floor_mib = 512u;
             c.vram_acquire_margin_mib = pingpong_estimated_vram_mib(pp_min_t, acq_graphs);
         } else {
@@ -1091,13 +1092,18 @@ public:
             // Under W45 dual-pool parallelism and healthy VRAM headroom, use the relaxed threshold
             // (default 150 ms/win) so W44-B workloads acquire and sustain PP >= 95%.
             const size_t acq_req_mib = cfg_.min_free_to_acquire_mib();
+            const size_t acq_keep_mib = cfg_.min_free_to_keep_mib();
             const bool vram_acq_healthy =
-                (free_vram_mib == 0 || acq_req_mib == 0 || (free_vram_mib + reclaimable_vram_mib) >= acq_req_mib);
+                (free_vram_mib == 0 || acq_req_mib == 0 ||
+                 (acq_keep_mib > 0 && free_vram_mib >= acq_keep_mib) ||
+                 (free_vram_mib + reclaimable_vram_mib) >= acq_req_mib);
             const double acq_thrash_ms =
                 (cfg_.w45_thrash_relax && vram_acq_healthy && cfg_.max_pp_cpu_ms > 0.0)
                     ? std::max(cfg_.max_pp_cpu_ms, cfg_.pp_healthy_max_cpu_ms)
                     : cfg_.max_pp_cpu_ms;
-            if (acq_thrash_ms > 0.0 && (stats_.ema_cpu_miss_ms > acq_thrash_ms || cpu_ms > acq_thrash_ms * 2.0)) {
+            if (acq_thrash_ms > 0.0 &&
+                !(vram_acq_healthy && cpu_ms < acq_thrash_ms) &&
+                (stats_.ema_cpu_miss_ms > acq_thrash_ms || cpu_ms > acq_thrash_ms * 2.0)) {
                 consec_heavy_ = 0;
                 consec_light_ = 0;
                 return PingPongAutoAction::Hold;
