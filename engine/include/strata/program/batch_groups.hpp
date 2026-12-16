@@ -585,9 +585,13 @@ inline PingPongReclaimPlan plan_pingpong_acquire_reclaim(const PingPongReclaimIn
         strata::core::w34_02::pingpong_acquire_headroom_mib(in.batch, in.use_hysteresis_headroom);
     const int top_t = in.ladder.vals[0];
     const int min_t = in.ladder.min_t();
+    // W116-C: For B >= 6, target pref_t <= 12 (instead of <= 8) during Tier 2/3 reclaim so
+    // 6-PAR-SP16K acquires ver_pp max_t=12 (~+14 MiB vs max_t=8, still ~607 MiB free >= 512 MiB floor)
+    // and avoids deferring DFlash2 rows across half-batch boundaries.
+    const int pref_cap = (in.batch >= 6) ? 12 : 8;
     int pref_t = min_t;
     for (int i = 0; i < in.ladder.count; ++i) {
-        if (in.ladder.vals[i] <= 8) {
+        if (in.ladder.vals[i] <= pref_cap) {
             pref_t = in.ladder.vals[i];
             break;
         }

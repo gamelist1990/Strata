@@ -1311,10 +1311,17 @@ public:
 
     int effective_zero_stall_usb4_cap() const noexcept {
         const int base_cap = zero_stall_usb4_swap_cap(active_batch_slots_);
-        if (zero_stall_usb4_explicit_env() || active_batch_slots_ < 4) return base_cap;
+        if (zero_stall_usb4_explicit_env() || active_batch_slots_ < 2) return base_cap;
+        if (active_batch_slots_ < 4) {
+            // W116-A: Allow up to 16 swaps/round at B=2..3 when VRAM hit < 92% (10 otherwise).
+            const int b2_cap = (ema_init_ && ema_hit_ < 0.92f) ? 16 : 10;
+            return std::max(base_cap, b2_cap);
+        }
         int hb = std::clamp(cfg_.high_batch_usb4_swaps, 4, 24);
-        if (ema_init_ && ema_hit_ < 0.90f) {
-            hb = std::max(hb, 16);
+        if (ema_init_ && ema_hit_ < 0.92f) {
+            hb = std::max(hb, 20);
+        } else {
+            hb = std::max(hb, 14);
         }
         return std::max(base_cap, std::clamp(hb, 4, 24));
     }
@@ -1347,20 +1354,32 @@ public:
     int effective_async_round_swaps(int base_steady_swaps, int async_round_windows) const {
         const bool zero_stall = zero_stall_usb4_cap_active();
         const int usb4_cap = effective_zero_stall_usb4_cap();
-        if (!cfg_.enabled || state_ == VramTunerState::Steady) {
+        const int span = std::clamp(async_round_windows, 1, 2);
+        if (!cfg_.enabled) {
             return zero_stall ? std::min(base_steady_swaps, usb4_cap) : base_steady_swaps;
         }
-        const int span = std::clamp(async_round_windows, 1, 2);
+        if (state_ == VramTunerState::Steady) {
+            // W116-A: Even in Steady state, when VRAM hit < 92% at B>=2, allow multi-window round scaling
+            // up to usb4_cap so mid-coverage Q3_K caches converge past 92% without waiting for Burst.
+            if (active_batch_slots_ >= 2 && ema_init_ && ema_hit_ < 0.92f) {
+                const int scaled = base_steady_swaps * span;
+                return zero_stall ? std::min(scaled, usb4_cap) : std::min(scaled, 20);
+            }
+            return zero_stall ? std::min(base_steady_swaps, usb4_cap) : base_steady_swaps;
+        }
         const int cap = zero_stall
             ? usb4_cap
             : ((active_batch_slots_ >= 2 && state_ == VramTunerState::Burst)
-                ? std::max(16, cfg_.batch_burst_swaps) : 12);
+                ? std::max(20, cfg_.batch_burst_swaps) : (ema_init_ && ema_hit_ < 0.92f ? 20 : 12));
         return std::min(cap, effective_swap_budget(base_steady_swaps) * span);
     }
 
     int64_t effective_adapt_every(int64_t base_every) const {
-        if (!cfg_.enabled || !in_burst_) return base_every;
-        return 1;
+        if (!cfg_.enabled) return base_every;
+        if (in_burst_) return 1;
+        // W116-A: Accelerate adapt cadence (4 -> 2) while VRAM hit < 92% on mid-coverage caches.
+        if (base_every > 2 && ema_init_ && ema_hit_ < 0.92f) return 2;
+        return base_every;
     }
 
     float effective_ema_decay(float base_decay) const {

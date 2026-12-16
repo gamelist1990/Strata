@@ -38,7 +38,9 @@ constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kConstrainedHostBytes = 24ull * kGiB;
 // Wave 18 Agent 05: Tightened from 24 (48 slabs = 61.9 MiB) to 10 (20 slabs = 25.8 MiB, -36.1 MiB)
 // because live a8 runs STRATA_ADAPT_MAX_SSD_SWAPS=4 and STRATA_PCIE_SWAP_BUDGET_PER_WIN=2 (<= 8 swaps/round).
-constexpr int64_t kDefaultAdaptExchangeCap = 10;           // 2 * 10 = 20 slabs (~25.8 MiB vs 61.9 MiB / 495 MiB)
+// W116-A: Raise default adapt exchange cap 10 -> 20 (40 slabs = ~51.6 MiB Shmem, +25.8 MiB vs W18)
+// so mid-coverage Q3_K caches can promote up to 20 hot experts/round asynchronously with zero stall.
+constexpr int64_t kDefaultAdaptExchangeCap = 20;           // 2 * 20 = 40 slabs (~51.6 MiB vs 495 MiB)
 constexpr int64_t kDefaultEmbedStageRows = 512;            // 512 * 4 KiB = 2.0 MiB BF16 pinned staging
 // Wave 18 Agent 05: Cap Prefill::Stager SSD ring (128 -> 24 = 30.9 MiB vs 165.0 MiB, -134.1 MiB peak;
 // released to 0 B when prefill is idle, -165.0 MiB Decode) & threads (32 -> 8 on constrained hosts).

@@ -4483,9 +4483,10 @@ uint64_t FileExpertSource::advise_decode_entry_dynamic_priority(size_t max_exper
     }
 
     const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
-    // W115-B: Unconditional 512 MiB MemFree floor to guarantee pswpout == 0 across all suites
-    // (including 32K KV + 3840 MiB RAM complement), and tighten cap to 32 experts / 32 MiB when MemFree < 768 MiB.
-    constexpr uint64_t min_free_bytes = 512ull << 20;
+    last_decode_entry_willneed_bytes_.store(0, std::memory_order_release);
+    // W115-B / W116-B: Unconditional 600 MiB MemFree floor on decode-entry WILLNEED to preserve
+    // kswapd headroom for subsequent post-prefill-warmseed under strict pswpout == 0.
+    constexpr uint64_t min_free_bytes = 600ull << 20;
     pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
     if (!base_mem.valid_meminfo || base_mem.mem_free_bytes < min_free_bytes || !gate.allow_continue(base_mem)) {
         return 0;
@@ -4544,6 +4545,7 @@ uint64_t FileExpertSource::advise_decode_entry_dynamic_priority(size_t max_exper
             bytes_issued += exp_bytes;
         }
     }
+    last_decode_entry_willneed_bytes_.store(bytes_issued, std::memory_order_release);
     if (issued_experts > 0 || aborted) {
         std::fprintf(stderr,
                      "FileExpertSource: W114-C decode-entry WILLNEED: issued=%llu/%zu (%.1f MiB, skipped_ram=%llu%s)\n",
@@ -4946,14 +4948,34 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
             if (v > 4096) v = 4096;
             return (uint64_t) v << 20;
         }();
-        // W115-B: Unconditional 512 MiB MemFree floor on post-prefill rewarm (and 128 MiB cap when MemFree < 768 MiB)
-        // so combined W114-C decode-entry WILLNEED + post-prefill-warmseed never triggers kswapd (pswpout == 0).
-        constexpr uint64_t kW107RewarmMinMemFreeBytes = 512ull << 20;
+        // W115-B / W116-B: Unify W114-C decode-entry WILLNEED + post-prefill-warmseed under a single
+        // <= 128 MiB combined cap (with 640 MiB MemFree floor) whenever cold_evicted == 0 so kswapd
+        // never triggers residual pswpout (strictly pswpout == 0 across all suites).
+        static const uint64_t kW116CombinedZeroEvictMaxBytes = []() -> uint64_t {
+            const char* e = std::getenv("STRATA_W116_COMBINED_WILLNEED_MIB");
+            if (!e || !e[0]) return 128ull << 20;
+            char* end = nullptr;
+            long long v = std::strtoll(e, &end, 10);
+            if (end == e) return 128ull << 20;
+            if (v <= 0) return 0ull;
+            if (v > 512) v = 512;
+            return (uint64_t) v << 20;
+        }();
+        const uint64_t prev_decode_willneed =
+            last_decode_entry_willneed_bytes_.exchange(0, std::memory_order_acq_rel);
+        const uint64_t kW107RewarmMinMemFreeBytes =
+            (cold_evicted == 0) ? (640ull << 20) : (512ull << 20);
         constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
-        const uint64_t tight_rewarm_cap =
+        uint64_t tight_rewarm_cap =
             (base_mem.valid_meminfo && base_mem.mem_free_bytes < (768ull << 20))
                 ? std::min<uint64_t>(kW107RewarmMaxBytes, 128ull << 20)
                 : kW107RewarmMaxBytes;
+        if (cold_evicted == 0) {
+            const uint64_t rem = (kW116CombinedZeroEvictMaxBytes > prev_decode_willneed)
+                ? (kW116CombinedZeroEvictMaxBytes - prev_decode_willneed)
+                : 0ull;
+            tight_rewarm_cap = std::min<uint64_t>(tight_rewarm_cap, rem);
+        }
         if (eff_rewarm_budget > tight_rewarm_cap) {
             eff_rewarm_budget = tight_rewarm_cap;
         }

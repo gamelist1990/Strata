@@ -144,9 +144,11 @@ struct Usb4SwapCapPolicy {
             return cap_swaps(requested, blob_bytes, has_d2h_exchange);
         }
         const int span = std::clamp(async_round_windows, 1, 2);
+        // W116-A: Allow faster async promotion (up to 20 @ B>=4, 16 @ B=2..3) while VRAM hit < 92%,
+        // still strictly bounded by the zero-stall PCIe duty check (by_bw) below.
         const int eff_hb = (active_batch_slots >= 4)
-            ? ((vram_hit < 0.90f) ? std::max(max_swaps_high_batch, 16) : max_swaps_high_batch)
-            : 8;
+            ? ((vram_hit < 0.92f) ? std::max(max_swaps_high_batch, 20) : std::max(max_swaps_high_batch, 14))
+            : ((vram_hit < 0.92f) ? 16 : 10);
         const int hb_ceil = std::clamp(eff_hb, std::clamp(max_swaps_per_window, 1, 8), 24);
         int cap = std::min(requested, hb_ceil);
         if (blob_bytes > 0 && link_gbps > 0.0) {

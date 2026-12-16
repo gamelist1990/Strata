@@ -1690,6 +1690,7 @@ private:
     mutable std::atomic<bool> pc_lock_active_{false};
     mutable std::vector<std::pair<int32_t, int32_t>> pc_lock_dynamic_priority_;
     mutable std::atomic<int64_t> pc_lock_evict_cursor_{0};
+    mutable std::atomic<uint64_t> last_decode_entry_willneed_bytes_{0};
     uint64_t pc_lock_advise_willneed(int64_t layer, int64_t expert) const;
     pc_lock::MincoreResidency pc_lock_expert_residency(int64_t layer, int64_t expert) const;
 };
