@@ -26,7 +26,7 @@ struct CoalesceSchedulerConfig {
     bool prioritize_ready_followers = true;   // STRATA_BATCH_PRIORITIZE_CO_READY: admit pre-warmed followers before unprefilled BGENs
     int64_t long_prompt_burst_min_tokens = 2048; // STRATA_BATCH_CO_LONG_MIN_TOKENS: hold initial burst wait (up to co_wait_ms) for long prompts
     int64_t solo_anchor_min_tokens = 2048;    // STRATA_SOLO_ANCHOR_MIN_TOKENS: min solo prefill length to save a suffix-free prefix anchor
-    int64_t solo_anchor_tail_margin = 96;     // W113-A: STRATA_SOLO_ANCHOR_TAIL_MARGIN (96 tok leaves minimal suffix on Code16K)
+    int64_t solo_anchor_tail_margin = 64;     // W114-A: STRATA_SOLO_ANCHOR_TAIL_MARGIN (64 tok trims B=2 post-anchor suffix)
     int64_t solo_anchor_grid = 64;            // W112-B: STRATA_SOLO_ANCHOR_GRID (64-tok 4-aligned grid)
     bool solo_gen_anchor = true;              // STRATA_SOLO_GEN_ANCHOR: W26-03 save suffix-free anchor on initial solo GEN (admit_slot < 0) in batch>=2 mode
 
@@ -65,7 +65,7 @@ struct CoalesceSchedulerConfig {
         cfg.solo_anchor_min_tokens =
             std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_MIN_TOKENS", 2048), 512, 65536);
         cfg.solo_anchor_tail_margin =
-            std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_TAIL_MARGIN", 96), 64, 4096);
+            std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_TAIL_MARGIN", 64), 64, 4096);
         const int64_t raw_grid = std::clamp<int64_t>(read_env_i64("STRATA_SOLO_ANCHOR_GRID", 64), 4, 4096);
         cfg.solo_anchor_grid = std::max<int64_t>(4, raw_grid & ~int64_t{3});
         cfg.solo_gen_anchor = read_env_bool("STRATA_SOLO_GEN_ANCHOR", eff_batch >= 2);
@@ -495,10 +495,11 @@ inline constexpr int64_t plan_solo_prefix_anchor_pos(
     if ((r - q_eff) < cfg.solo_anchor_min_tokens || r < cfg.solo_anchor_min_tokens) return 0;
     const int64_t grid = std::max<int64_t>(4, cfg.solo_anchor_grid & ~int64_t{3});
     const int64_t margin = std::max<int64_t>(64, cfg.solo_anchor_tail_margin);
-    if (r <= margin + 256) return 0;
+    // W114-A: Tighten alignment guard from 256 -> 64 tokens so solo anchors land ~64 tokens behind lead.
+    if (r <= margin + 64) return 0;
     const int64_t raw = r - margin;
     const int64_t aligned = (raw / grid) * grid;
-    if (aligned < 256 || aligned <= q_eff + 256 || aligned >= r) return 0;
+    if (aligned < 64 || aligned <= q_eff + 64 || aligned >= r) return 0;
     return aligned;
 }
 

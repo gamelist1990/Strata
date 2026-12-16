@@ -257,7 +257,23 @@ inline size_t pingpong_acquire_required_free_mib(size_t floor_mib, int pp_max_t,
     const size_t extra_b68_pp8 = strata::core::w36_decode::b68_pp8_reserve_enabled()
         ? strata::core::w36_decode::b68_pp8_extra_reserve_mib(batch, pp_max_t)
         : 0u;
-    return floor_mib + pingpong_estimated_vram_mib(pp_max_t, eff_graphs) + instantiate_headroom_mib + extra_b68_pp8;
+    const size_t raw_req =
+        floor_mib + pingpong_estimated_vram_mib(pp_max_t, eff_graphs) + instantiate_headroom_mib + extra_b68_pp8;
+    // W114-B: Relax ver_pp rung acquisition slack by 16 MiB (STRATA_W114_VER_PP_SLACK_MIB)
+    // while strictly preserving >= 596 MiB acquisition safety (>= 512 MiB decode hard floor).
+    static const size_t kW114SlackMib = []() -> size_t {
+        const char* e = std::getenv("STRATA_W114_VER_PP_SLACK_MIB");
+        if (!e || !e[0]) return 16u;
+        char* end = nullptr;
+        long long v = std::strtoll(e, &end, 10);
+        if (end == e) return 16u;
+        if (v < 0) v = 0;
+        if (v > 32) v = 32;
+        return (size_t) v;
+    }();
+    const size_t relaxed = (raw_req > kW114SlackMib) ? (raw_req - kW114SlackMib) : 0u;
+    const size_t safe_min = (floor_mib >= 512u) ? 596u : floor_mib;
+    return std::max<size_t>(safe_min, relaxed);
 }
 
 /// Tier-aware graph instantiation headroom (MiB) matching Wave 14 (w14_06): 36 MiB at B>=6, 24 MiB at B<=5.

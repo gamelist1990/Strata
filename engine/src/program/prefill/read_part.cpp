@@ -2080,6 +2080,9 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             for (const auto& c : cands) prio.emplace_back(c.l, c.e);
             if (!prio.empty()) {
                 src.set_pc_lock_dynamic_priority(std::move(prio));
+                // W114-C: Immediately queue non-blocking posix_fadvise(WILLNEED) for top-64 dynamic-priority
+                // non-VRAM experts at decode entry (ZeroSwapRewarmGate-guarded, pswpout == 0).
+                (void) src.advise_decode_entry_dynamic_priority(64);
                 if (sr.domain_shifted) {
                     src.start_post_prefill_rewarm_async("post-prefill-warmseed", true);
                 }

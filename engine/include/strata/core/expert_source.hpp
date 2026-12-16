@@ -1156,6 +1156,8 @@ public:
     /// W112-C: Set prompt-specific top non-VRAM hot experts (from post-prefill routing usage) to prioritize
     /// ahead of the static startup profile during zero-swap (MemFree >= 512 MiB, pswpout == 0) MADV_WILLNEED rewarm.
     void set_pc_lock_dynamic_priority(std::vector<std::pair<int32_t, int32_t>> priority_experts) const;
+    /// W114-C: Non-blocking posix_fadvise(POSIX_FADV_WILLNEED) for top-N dynamic-priority non-VRAM experts at decode entry (ZeroSwapRewarmGate-guarded).
+    uint64_t advise_decode_entry_dynamic_priority(size_t max_experts = 64) const;
     bool pc_lock_ready() const;
     bool is_pc_lock_hot(int64_t layer, int64_t expert) const;
     /// Wave 8 Agent 03: Evict strictly cold Prefill pages (inner full pages via MADV_DONTNEED +

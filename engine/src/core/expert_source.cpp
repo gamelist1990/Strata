@@ -4456,6 +4456,104 @@ void FileExpertSource::set_pc_lock_dynamic_priority(std::vector<std::pair<int32_
     pc_lock_dynamic_priority_ = std::move(priority_experts);
 }
 
+uint64_t FileExpertSource::advise_decode_entry_dynamic_priority(size_t max_experts) const {
+#if defined(__linux__)
+    if (unmapped_ || !direct_.empty() || max_experts == 0) return 0;
+    static const size_t kEnvMax = []() -> size_t {
+        const char* e = std::getenv("STRATA_W114_DECODE_ENTRY_WILLNEED");
+        if (!e || !e[0]) return 64u;
+        char* end = nullptr;
+        long long v = std::strtoll(e, &end, 10);
+        if (end == e) return 64u;
+        if (v <= 0) return 0u;
+        if (v > 256) v = 256;
+        return (size_t) v;
+    }();
+    const size_t limit = std::min<size_t>(max_experts, kEnvMax);
+    if (limit == 0) return 0;
+
+    pc_lock::ResidencyConfig cfg;
+    std::vector<std::pair<int32_t, int32_t>> targets;
+    {
+        std::lock_guard<std::mutex> lk(pc_lock_mu_);
+        if (!pc_lock_cfg_.enabled || pc_lock_dynamic_priority_.empty()) return 0;
+        cfg = pc_lock_cfg_;
+        const size_t take = std::min<size_t>(limit, pc_lock_dynamic_priority_.size());
+        targets.assign(pc_lock_dynamic_priority_.begin(), pc_lock_dynamic_priority_.begin() + (ptrdiff_t) take);
+    }
+
+    const pc_lock::SystemMemorySample base_mem = pc_lock::sample_system_memory();
+    const uint64_t min_free_bytes =
+        (base_mem.valid_meminfo && base_mem.mem_available_bytes >= (3584ull << 20)) ? (384ull << 20) : (512ull << 20);
+    pc_lock::ZeroSwapRewarmGate gate(cfg, base_mem);
+    if (!base_mem.valid_meminfo || base_mem.mem_free_bytes < min_free_bytes || !gate.allow_continue(base_mem)) {
+        return 0;
+    }
+
+    constexpr uint64_t kMaxBytes = 96ull << 20;
+    constexpr uint64_t kCheckStrideBytes = 16ull << 20;
+    uint64_t bytes_issued = 0;
+    uint64_t last_check_bytes = 0;
+    uint64_t issued_experts = 0;
+    uint64_t skipped_ram = 0;
+    bool aborted = false;
+
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+        if (bytes_issued >= kMaxBytes) break;
+        if ((idx & 7u) == 0 || (bytes_issued - last_check_bytes) >= kCheckStrideBytes) {
+            const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
+            last_check_bytes = bytes_issued;
+            if ((cur.valid_meminfo && cur.mem_free_bytes < min_free_bytes) || !gate.allow_continue(cur)) {
+                aborted = true;
+                break;
+            }
+        }
+        const int64_t layer = targets[idx].first;
+        const int64_t expert = targets[idx].second;
+        if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) continue;
+        if (has_resident_or_planned(layer, expert)) {
+            ++skipped_ram;
+            continue;
+        }
+        uint64_t exp_bytes = 0;
+        if (!role_ptr_.empty()) {
+            for (int r = 0; r < 3; ++r) {
+                const size_t i = (size_t) (3 * layer + r);
+                if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+                const uint64_t per = role_bytes_[i];
+                const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+                const size_t f = (size_t) role_file_[i];
+                if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr || maps_[f].fd < 0 || per == 0) continue;
+                const uint64_t foff = (uint64_t) (p - maps_[f].base);
+                (void) ::posix_fadvise(maps_[f].fd, (off_t) foff, (off_t) per, POSIX_FADV_WILLNEED);
+                exp_bytes += per;
+            }
+        } else if (const uint8_t* b = mapped_blob(layer, expert)) {
+            const uint64_t blob_b = layer_blob_bytes_[(size_t) layer];
+            if (fd_ >= 0 && blob_b > 0) {
+                const uint64_t foff = (uint64_t) (b - base_);
+                (void) ::posix_fadvise(fd_, (off_t) foff, (off_t) blob_b, POSIX_FADV_WILLNEED);
+                exp_bytes += blob_b;
+            }
+        }
+        if (exp_bytes > 0) {
+            ++issued_experts;
+            bytes_issued += exp_bytes;
+        }
+    }
+    if (issued_experts > 0 || aborted) {
+        std::fprintf(stderr,
+                     "FileExpertSource: W114-C decode-entry WILLNEED: issued=%llu/%zu (%.1f MiB, skipped_ram=%llu%s)\n",
+                     (unsigned long long) issued_experts, targets.size(), (double) bytes_issued / 1048576.0,
+                     (unsigned long long) skipped_ram, aborted ? ", STOPPED by zero-swap gate" : "");
+    }
+    return bytes_issued;
+#else
+    (void) max_experts;
+    return 0;
+#endif
+}
+
 bool FileExpertSource::pc_lock_ready() const {
     std::lock_guard<std::mutex> lk(pc_lock_mu_);
     return pc_lock_cfg_.enabled && !pc_lock_plan_.hot_mask.empty();
