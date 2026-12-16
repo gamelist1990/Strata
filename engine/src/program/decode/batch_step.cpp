@@ -1,4 +1,5 @@
 #include "batch_step.hpp"
+#include "strata/spec/ubtree.hpp"
 #include "strata/decode/w37_spec64.hpp"
 #include "strata/decode/w39_spec_unlock.hpp"
 #include "strata/decode/w42_dflash2_boost.hpp"
@@ -1489,6 +1490,18 @@ retry_batch_df2:
     const size_t saved_next_slot = next_slot;
     const size_t start_slot = (batch_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
     bool hsc_bucketed_packed = false;
+    const bool w130_tree_on = batch_df2 && ver.can_batch_tree();
+    int32_t w130_par[strata::kernels::kVerifyMaxT] = {};
+    uint32_t w130_anc[strata::kernels::kVerifyMaxT] = {};
+    int32_t w130_dep[strata::kernels::kVerifyMaxT] = {};
+    bool w130_slot_branched[64] = {};
+#if defined(STRATA_HAVE_DFLASH2)
+    if (w130_tree_on) {
+        for (auto& dsl : slot_df2) {
+            if (dsl && !dsl->tree_mode()) dsl->set_tree_mode(true, true, 8);
+        }
+    }
+#endif
     if (batch_df2 && g_hsc_cfg.enabled && g_hsc_bucket_cfg.enabled &&
         nact_all > 0 && nact_all <= win_cap && nact_all <= strata::spec::HybridChainBucketPlan::kMaxSlots) {
         int b_ids[strata::spec::HybridChainBucketPlan::kMaxSlots] = {};
@@ -1536,26 +1549,86 @@ retry_batch_df2:
                 nrow[A] = b_nr;
                 valid_nrow[A] = v_nr;
                 active[A++] = b;
-                rows[S] = b;
-                tok[S] = q.x;
-                pos[S] = q.p;
-                ++S;
-                for (int j = 0; j < v_ex; ++j) {
-                    rows[S] = b;
-                    tok[S] = b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) j] : q.draft[(size_t) j];
-                    pos[S] = q.p + 1 + j;
-                    ++S;
+                bool packed_tree = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                // W130v2: Free-Pad UBTree Packing inside existing b_nr rows (0 extra T, 0 extra graphs, ver_pp compatible).
+                // Uses already-paid bucketed rows [0..min(b_nr, tp.T)) for real DFlash2 UBTree nodes whenever tp branches
+                // or fills wasted pad rows (tree_n > v_nr), without artificially gating on p0 < 0.72.
+                static const bool w130_linear_only = [] {
+                    const char* e = std::getenv("STRATA_BATCH_TREE_LINEAR_ONLY");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+                if (w130_tree_on && !w130_linear_only && b_nr >= 3 && b < 64 && !used_sfx[b] && !used_ptr[b] &&
+                    (size_t) b < slot_df2.size() && slot_df2[(size_t) b] && q.draft_ready) {
+                    strata::spec::TreePlan tp{};
+                    slot_df2[(size_t) b]->last_tree(tp);
+                    const int tree_n = std::min(b_nr, tp.T);
+                    if (tree_n >= std::max(3, v_nr) && tp.tok[0] == q.x && tp.parent[0] == -1) {
+                        bool has_branch = false;
+                        for (int j = 1; j < tree_n; ++j) {
+                            if (tp.parent[j] != j - 1) { has_branch = true; break; }
+                        }
+                        if (has_branch || tree_n > v_nr) {
+                            for (int j = 0; j < tree_n; ++j) {
+                                rows[S] = b;
+                                tok[S] = tp.tok[j];
+                                pos[S] = q.p + tp.depth[j];
+                                w130_par[S] = tp.parent[j];
+                                w130_anc[S] = (uint32_t) tp.anc_mask[j];
+                                w130_dep[S] = tp.depth[j];
+                                ++S;
+                            }
+                            valid_nrow[A - 1] = tree_n;
+                            const int32_t pad_tok = tp.tok[tree_n - 1];
+                            int32_t prev_p = tree_n - 1;
+                            uint32_t prev_a = (uint32_t) tp.anc_mask[tree_n - 1];
+                            int32_t prev_d = tp.depth[tree_n - 1];
+                            for (int j = tree_n; j < b_nr; ++j) {
+                                rows[S] = b;
+                                tok[S] = pad_tok;
+                                pos[S] = q.p + prev_d + 1;
+                                w130_par[S] = prev_p;
+                                prev_a |= (j < 31 ? (1u << j) : 0u);
+                                w130_anc[S] = prev_a;
+                                w130_dep[S] = ++prev_d;
+                                prev_p = j;
+                                ++S;
+                            }
+                            if (has_branch) w130_slot_branched[b] = true;
+                            packed_tree = true;
+                        }
+                    }
                 }
-                // Padded tail rows [v_ex, b_ex): valid in-vocab token & consecutive pos for QSA/GDN/MoE/LM-Head;
-                // strictly masked out in verification (kp < valid_nrow[a]), commit_slot_prefixes, #879, and telemetry.
-                const int32_t pad_tok = (v_ex > 0)
-                    ? (b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) (v_ex - 1)] : q.draft[(size_t) (v_ex - 1)])
-                    : q.x;
-                for (int j = v_ex; j < b_ex; ++j) {
+#endif
+                if (!packed_tree) {
                     rows[S] = b;
-                    tok[S] = pad_tok;
-                    pos[S] = q.p + 1 + j;
+                    tok[S] = q.x;
+                    pos[S] = q.p;
+                    w130_par[S] = -1;
+                    w130_anc[S] = 1u;
+                    w130_dep[S] = 0;
                     ++S;
+                    for (int j = 0; j < v_ex; ++j) {
+                        rows[S] = b;
+                        tok[S] = b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) j] : q.draft[(size_t) j];
+                        pos[S] = q.p + 1 + j;
+                        w130_par[S] = j;
+                        w130_anc[S] = (j + 1 < 31) ? ((1u << (j + 2)) - 1u) : ~0u;
+                        w130_dep[S] = 1 + j;
+                        ++S;
+                    }
+                    const int32_t pad_tok = (v_ex > 0)
+                        ? (b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) (v_ex - 1)] : q.draft[(size_t) (v_ex - 1)])
+                        : q.x;
+                    for (int j = v_ex; j < b_ex; ++j) {
+                        rows[S] = b;
+                        tok[S] = pad_tok;
+                        pos[S] = q.p + 1 + j;
+                        w130_par[S] = j;
+                        w130_anc[S] = (j + 1 < 31) ? ((1u << (j + 2)) - 1u) : ~0u;
+                        w130_dep[S] = 1 + j;
+                        ++S;
+                    }
                 }
             }
         }
@@ -1578,11 +1651,17 @@ retry_batch_df2:
             rows[S] = b;
             tok[S] = q.x;
             pos[S] = q.p;
+            w130_par[S] = -1;
+            w130_anc[S] = 1u;
+            w130_dep[S] = 0;
             ++S;
             for (int j = 0; j < extra; ++j) {
                 rows[S] = b;
                 tok[S] = b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) j] : q.draft[(size_t) j];
                 pos[S] = q.p + 1 + j;
+                w130_par[S] = j;
+                w130_anc[S] = (j + 1 < 31) ? ((1u << (j + 2)) - 1u) : ~0u;
+                w130_dep[S] = 1 + j;
                 ++S;
             }
         }
@@ -1874,6 +1953,13 @@ retry_batch_df2:
         const uint64_t mask1 = (pp_rows0 < 64) ? (head_active_mask >> pp_rows0) : ~0ull;
         ver.set_head_active_mask(mask0 != 0ull ? mask0 : ~0ull);
         ver_pp->set_head_active_mask(mask1 != 0ull ? mask1 : ~0ull);
+        if (w130_tree_on) {
+            bool br0 = false, br1 = false;
+            for (int a = 0; a < pp_split; ++a) if (active[a] < 64 && w130_slot_branched[active[a]]) br0 = true;
+            for (int a = pp_split; a < A; ++a) if (active[a] < 64 && w130_slot_branched[active[a]]) br1 = true;
+            ver.batch_set_slot_trees(w130_par, w130_anc, w130_dep, pp_rows0, br0);
+            ver_pp->batch_set_slot_trees(w130_par + pp_rows0, w130_anc + pp_rows0, w130_dep + pp_rows0, pp_rows1, br1);
+        }
         auto pp_msd = [](Clock::time_point a0, Clock::time_point b0) {
             return std::chrono::duration<double, std::milli>(b0 - a0).count();
         };
@@ -2087,6 +2173,11 @@ retry_batch_df2:
     }
     if (!pp_used) {
         ver.set_head_active_mask(head_active_mask);
+        if (w130_tree_on) {
+            bool br_all = false;
+            for (int a = 0; a < A; ++a) if (active[a] < 64 && w130_slot_branched[active[a]]) br_all = true;
+            ver.batch_set_slot_trees(w130_par, w130_anc, w130_dep, S, br_all);
+        }
         win_ok = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
     }
     if (!win_ok || dispatch.failed) {
@@ -2190,15 +2281,51 @@ retry_batch_df2:
     // Accept the proposal only when the target picked it and there is room to emit both tokens.
     strata::core::verify_tail::SmallBuf<int, 64> keep;
     keep.assign_fill(bs.size(), 0);
+    constexpr int kW130PathStride = 16;
+    std::vector<int32_t> w130_paths(bs.size() * (size_t) kW130PathStride, 0);
+    bool w130_any_branch_win = false;
+    static int64_t w130_total_branch_wins = 0;
+    static int64_t w130_total_branched_slots = 0;
     for (int a = 0; a < A; ++a) {
         const int b = active[a], i = first[a];
         const BSlot& sl = bs[(size_t) b];
-        int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
-        while (batch_mtp && kp < valid_nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
-               !batch_eos_lookup.is_eos((int64_t) outb[i + kp - 1]) &&
-               sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context)
-            ++kp;
-        keep[b] = kp;
+        int32_t* p_b = w130_paths.data() + (size_t) b * (size_t) kW130PathStride;
+        p_b[0] = 0;
+        if (w130_tree_on && b < 64 && w130_slot_branched[b]) {
+            ++w130_total_branched_slots;
+            int cur = 0;
+            int kp = 1;
+            while (batch_mtp && kp < valid_nrow[a] && kp < kW130PathStride && !sl.stop &&
+                   !batch_eos_lookup.is_eos((int64_t) outb[i + cur]) &&
+                   sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) &&
+                   sl.p + kp + 2 <= o.max_context) {
+                int next_node = -1;
+                for (int c = cur + 1; c < valid_nrow[a]; ++c) {
+                    if (w130_par[i + c] == cur && tok[i + c] == outb[i + cur]) {
+                        next_node = c;
+                        break;
+                    }
+                }
+                if (next_node < 0) break;
+                cur = next_node;
+                p_b[kp] = cur;
+                if (cur != kp) {
+                    w130_any_branch_win = true;
+                    ++w130_total_branch_wins;
+                }
+                ++kp;
+            }
+            keep[b] = kp;
+        } else {
+            int kp = 1;
+            while (batch_mtp && kp < valid_nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
+                   !batch_eos_lookup.is_eos((int64_t) outb[i + kp - 1]) &&
+                   sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context) {
+                if (kp < kW130PathStride) p_b[kp] = kp;
+                ++kp;
+            }
+            keep[b] = kp;
+        }
     }
     if (batch_df2 && !in_prompt_read) {
         const double ms_cuda0_obs = std::max(0.2, verify_ms_obs - win_cpu_miss_ms);
@@ -2227,7 +2354,7 @@ retry_batch_df2:
         return v != nullptr ? v[0] != '0' : true;
 #endif
     }();
-    const bool async_commit_active = batch_mtp && batch_async_commit;
+    const bool async_commit_active = batch_mtp && batch_async_commit && !w130_any_branch_win;
     bool commit_ok = false;
     if (pp_used) {
         strata::core::verify_tail::SmallBuf<int, 64> keep0, keep1;
@@ -2235,15 +2362,35 @@ retry_batch_df2:
         keep1.assign_fill(bs.size(), 0);
         for (int a = 0; a < pp_split; ++a) keep0[active[a]] = keep[active[a]];
         for (int a = pp_split; a < A; ++a) keep1[active[a]] = keep[active[a]];
-        commit_ok = async_commit_active
-            ? (ver.commit_slot_prefixes_async(keep0.data(), err) && ver_pp->commit_slot_prefixes_async(keep1.data(), err))
-            : (batch_mtp
-                ? (ver.commit_slot_prefixes(keep0.data(), err) && ver_pp->commit_slot_prefixes(keep1.data(), err))
-                : (ver.commit_slots(err) && ver_pp->commit_slots(err)));
+        commit_ok = w130_any_branch_win
+            ? (ver.commit_slot_trees(w130_paths.data(), keep0.data(), kW130PathStride, err) &&
+               ver_pp->commit_slot_trees(w130_paths.data(), keep1.data(), kW130PathStride, err))
+            : (async_commit_active
+                ? (ver.commit_slot_prefixes_async(keep0.data(), err) && ver_pp->commit_slot_prefixes_async(keep1.data(), err))
+                : (batch_mtp
+                    ? (ver.commit_slot_prefixes(keep0.data(), err) && ver_pp->commit_slot_prefixes(keep1.data(), err))
+                    : (ver.commit_slots(err) && ver_pp->commit_slots(err))));
     } else {
-        commit_ok = async_commit_active
-            ? ver.commit_slot_prefixes_async(keep.data(), err)
-            : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err));
+        commit_ok = w130_any_branch_win
+            ? ver.commit_slot_trees(w130_paths.data(), keep.data(), kW130PathStride, err)
+            : (async_commit_active
+                ? ver.commit_slot_prefixes_async(keep.data(), err)
+                : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)));
+    }
+    if (commit_ok && w130_any_branch_win) {
+        for (int a = 0; a < A; ++a) {
+            const int b = active[a], i = first[a], kp = keep[b];
+            const int32_t* p_b = w130_paths.data() + (size_t) b * (size_t) kW130PathStride;
+            for (int k = 1; k < kp; ++k) {
+                if (p_b[k] != k) {
+                    tok[i + k] = tok[i + p_b[k]];
+                    outb[i + k] = outb[i + p_b[k]];
+                }
+            }
+            if (kp > 0 && p_b[kp - 1] != kp - 1) {
+                outb[i + kp - 1] = outb[i + p_b[kp - 1]];
+            }
+        }
     }
     if (!commit_ok) {
         std::printf("ERR %s\n", err.c_str());
@@ -3413,6 +3560,8 @@ retry_batch_df2:
                          (long long) ddr, (long long) dcu, (long long) dcr, dcm, dcu > 0 ? dcm / (double) dcu : 0.0);
         }
 #endif
+        if (w130_total_branched_slots > 0)
+            std::fprintf(stderr, "strata batch: [W130-tree] branched_slots=%lld branch1_wins=%lld\n", (long long) w130_total_branched_slots, (long long) w130_total_branch_wins);
         if (batch_mtp)
             std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                          (long long) timings.bt_accepted, (long long) timings.bt_tokens,

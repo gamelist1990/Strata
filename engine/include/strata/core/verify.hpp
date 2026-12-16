@@ -353,6 +353,12 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// W130: Stage per-slot local tree topology (parent_local, anc_local, depth_local) for next batch window.
+    void batch_set_slot_trees(const int32_t* parent_local, const uint32_t* anc_local, const int32_t* depth_local, int S, bool has_branch = true);
+    /// W130: Commit per-slot winning tree paths (fast-paths to commit_slot_prefixes when all paths are contiguous).
+    bool commit_slot_trees(const int32_t* paths, const int* keep, int path_stride, std::string& err);
+    static bool batch_tree_enabled() noexcept;
+    bool can_batch_tree() const noexcept { return batch_tree_enabled() && !h_L_single_layer_; }
     /// Asynchronous split of commit_slot_prefixes: launches the batch commit graph on cs_ (and updates
     /// host PLE history) without blocking the host so per-slot drafting (DFlash2/MTP) can overlap on its own stream.
     /// Must be paired with commit_slot_prefixes_wait() before the next batch window or state read.
@@ -732,7 +738,7 @@ private:
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
-        k.push_back(ar_off_ ? 1 : 0);
+        k.push_back((ar_off_ ? 1 : 0) | (batch_window_is_tree_ ? 2 : 0));
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -1065,6 +1071,13 @@ private:
     bool launched_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
     cudaGraphExec_t commit_tree_exec_ = nullptr;
     int32_t *h_tree_parent_ = nullptr, *m_tree_parent_ = nullptr, *d_tree_parent_ = nullptr;
+    bool batch_tree_rec_ = false;
+    bool batch_window_is_tree_ = false;
+    bool batch_tree_staged_ = false;
+    int batch_tree_staged_s_ = 0;
+    int32_t batch_tree_parent_[strata::kernels::kVerifyMaxT] = {};
+    uint32_t batch_tree_anc_[strata::kernels::kVerifyMaxT] = {};
+    int32_t batch_tree_depth_[strata::kernels::kVerifyMaxT] = {};
     uint32_t *h_tree_anc_ = nullptr, *m_tree_anc_ = nullptr, *d_tree_anc_ = nullptr;
     int32_t* step_tree_attn_ = nullptr;
     int32_t *h_tree_commit_ = nullptr, *m_tree_commit_ = nullptr, *d_tree_commit_ = nullptr;
