@@ -649,7 +649,11 @@ std::optional<int> setup_batch_draft(const DraftInputs& input, const DraftHooks&
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
+                const int w145_mtp_steps = [] {
+                    const char* e = std::getenv("STRATA_BATCH_MTP_STEPS");
+                    return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(7, std::atoi(e))) : 1;
+                }();
+                d->set_max_drafts(piped_mtp ? pm_drafts : std::min(w145_mtp_steps, std::max(1, pm_drafter_rows() - 1)));
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }

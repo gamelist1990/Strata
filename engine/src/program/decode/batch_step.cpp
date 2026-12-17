@@ -1637,7 +1637,12 @@ retry_batch_df2:
         for (size_t offset = 0; offset < bs.size(); ++offset) {
             const int b = (int) ((start_slot + offset) % bs.size());
             if (!bs[(size_t) b].active) continue;
-            const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+            static const int w145_batch_mtp_steps = [] {
+                const char* e = std::getenv("STRATA_BATCH_MTP_STEPS");
+                return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(7, std::atoi(e))) : 1;
+            }();
+            const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                                        : batch_mtp ? std::min(w145_batch_mtp_steps, std::max(0, std::min<int>(bs[(size_t) b].n_drafts, win_cap - S - 1))) : 0;
             if (S + 1 + extra > win_cap) break;
             BSlot& q = bs[(size_t) b];
             if (batch_mtp && !q.draft_ready && !batch_df2) {
@@ -2544,7 +2549,11 @@ retry_batch_df2:
         const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && (stage_count() == 0);
+    static const int w145_batch_mtp_steps_fused = [] {
+        const char* e = std::getenv("STRATA_BATCH_MTP_STEPS");
+        return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(7, std::atoi(e))) : 1;
+    }();
+    const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && (stage_count() == 0) && (w145_batch_mtp_steps_fused <= 1);
     struct PendingSlotMtp {
         int b = -1;
         int first = 0;
@@ -2891,12 +2900,22 @@ retry_batch_df2:
                 // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                 const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                const int mtp_T = std::max(1, std::min<int>(valid_nrow[t], slot_mtp[(size_t) b]->max_t()));
                 if (cudaMemcpyAsync(mtp_rows((size_t) b),
                                     slot_ver.final_R_all() + (size_t) vrow0 * stride,
-                                    2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                    (size_t) mtp_T * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                     slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                    !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                sl.draft.data(), err)) {
+                    !([&]() {
+                        static const float w147_min_p = [] {
+                            const char* e = std::getenv("STRATA_BATCH_MTP_MIN_P");
+                            return (e != nullptr && e[0] != '\0') ? std::max(0.0f, std::min(0.95f, (float) std::atof(e))) : 0.0f;
+                        }();
+                        int nd = 0;
+                        if (!slot_mtp[(size_t) b]->draft(mtp_T, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                         sl.draft.data(), err, nullptr, w147_min_p, &nd)) return false;
+                        sl.n_drafts = std::max(0, std::min<int>(nd, (int) sl.draft.size()));
+                        return true;
+                    })()) {
                     std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                     return false;
                 }

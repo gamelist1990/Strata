@@ -110,6 +110,8 @@ public:
 
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
     const QsaState& kv_state() const { return st_; }
+    bool has_snapshot_kv() const { return st_.kv_mode == 0 || st_.host.present(); }
+    bool copy_ring_from(const MtpDrafter& src, std::string& err);
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
@@ -372,6 +374,7 @@ private:
     bool owns_draft_head_ = true;
     bool dhead_plain_ = false;               ///< the subset is the main head's rows as gathered (no Q4_0 copy, no repack)
     void* state_arena_ = nullptr;
+    uint64_t state_arena_bytes_ = 0;
     QsaState st_;
     void* arena_ = nullptr;
 

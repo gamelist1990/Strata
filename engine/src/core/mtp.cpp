@@ -549,13 +549,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
+    const bool kv_elastic_was = qsa_kv_elastic();
+    if ((strata::core::halo_q4_fast() || kv_elastic_was) && window <= 0 && max_cells > 4096) window = 4096;
     int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
+    // W145: MtpDrafter's K/V must never be an unmapped 0-cell elastic VMM (--kv-grow), even if ring falls back to -1.
     const bool kv_hybrid_was = qsa_kv_hybrid();
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
+    if (kv_elastic_was) qsa_set_kv_elastic(false, -1);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
     if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
@@ -570,8 +573,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
         if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
     }
+    if (kv_elastic_was) qsa_set_kv_elastic(true, -1);
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
+    state_arena_bytes_ = sb;
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
@@ -1068,6 +1073,25 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dhead_type_ = head->type();
             dhead_plain_ = !q4_head_;
             if (q4_head_ && !make_q4_head(err)) return false;
+            if (q4_head_ && dhead_ != nullptr && owns_draft_head_) {
+                const uint64_t q4_bytes = (uint64_t) n_dvocab_ * (uint64_t) (g_->n_embd / 32 * 18);
+                const uint64_t alloc_bytes = (uint64_t) n_dvocab_ * (uint64_t) head_cap;
+                if (q4_bytes > 0 && q4_bytes < alloc_bytes) {
+                    void* slim = nullptr;
+                    if (cudaMalloc(&slim, (size_t) q4_bytes) == cudaSuccess) {
+                        if (cudaMemcpy(slim, dhead_, (size_t) q4_bytes, cudaMemcpyDeviceToDevice) == cudaSuccess) {
+                            cudaFree(dhead_);
+                            dhead_ = static_cast<uint8_t*>(slim);
+                            vram_ -= (alloc_bytes - q4_bytes);
+                            std::fprintf(stderr, "strata mtp: W145 slim Q4 draft head reclaimed %.1f MiB VRAM (now %.1f MiB)\n",
+                                         (double) (alloc_bytes - q4_bytes) / 1048576.0, (double) q4_bytes / 1048576.0);
+                        } else {
+                            cudaFree(slim);
+                        }
+                    }
+                    (void) cudaGetLastError();
+                }
+            }
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
@@ -1786,9 +1810,23 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
+bool MtpDrafter::copy_ring_from(const MtpDrafter& src, std::string& err) {
+    if (!state_arena_ || !src.state_arena_ || state_arena_bytes_ == 0 ||
+        state_arena_bytes_ != src.state_arena_bytes_) {
+        err = "mtp: ring copy geometry mismatch";
+        return false;
+    }
+    if (cudaMemcpyAsync(state_arena_, src.state_arena_, state_arena_bytes_,
+                        cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+        err = "mtp: ring copy failed";
+        return false;
+    }
+    return true;
+}
+
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (st_.kv_mode != 2 || upto <= 0 || !st_.host.present()) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);

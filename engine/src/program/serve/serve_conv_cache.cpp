@@ -545,8 +545,8 @@ ServeConvCache::ServeConvCache(ServeRunner& runner)
 #else
             ParkSource src{live, live_imgs, checks, cvec_cached, r.ss, {},
 #endif
-                           (n_st > 0 && !r.mtp_first) || !r.use_mtp ? nullptr : &r.mtp.kv_state(),
-                           r.use_mtp && !r.mtp_first && n_st > 0 ? &r.mtp.kv_state() : nullptr, true, ""};
+                           (n_st > 0 && !r.mtp_first) || !r.use_mtp || !r.mtp.has_snapshot_kv() ? nullptr : &r.mtp.kv_state(),
+                           r.use_mtp && r.mtp.has_snapshot_kv() && !r.mtp_first && n_st > 0 ? &r.mtp.kv_state() : nullptr, true, ""};
             for (auto& st : r.stages) src.stage_sessions.push_back(&st->ss);
             return parking.park_source(src, held);
         };
@@ -1007,13 +1007,19 @@ void ServeConvCache::bind_slot_ops(ServeConvSlotOpsDeps deps) {
                 // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
                 // kernel launch there.
                 const strata::core::OnDevice on_mtp(r.mtp.device());
-                strata::core::ConversationKv image;
-                if (!r.mtp.idle(e) || !r.slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, r.mtp.kv_state(), r.draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, r.slot_mtp[(size_t) b]->kv_state(),
-                                                           r.draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!r.mtp.idle(e) || !r.slot_mtp[(size_t) b]->idle(e)) return false;
+                if (!r.mtp.has_snapshot_kv()) {
+                    if (!r.slot_mtp[(size_t) b]->copy_ring_from(r.mtp, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, r.mtp.kv_state(), r.draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, r.slot_mtp[(size_t) b]->kv_state(),
+                                                               r.draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 r.slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             if (r.kvg.on) {
@@ -1129,13 +1135,19 @@ void ServeConvCache::bind_slot_ops(ServeConvSlotOpsDeps deps) {
             if (r.batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(r.mtp.device());
-                strata::core::ConversationKv image;
-                if (!r.slot_mtp[(size_t) b]->idle(e) || !r.mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, r.slot_mtp[(size_t) b]->kv_state(),
-                                                        r.draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, r.mtp.kv_state(), r.draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!r.slot_mtp[(size_t) b]->idle(e) || !r.mtp.idle(e)) return false;
+                if (!r.mtp.has_snapshot_kv()) {
+                    if (!r.mtp.copy_ring_from(*r.slot_mtp[(size_t) b], e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, r.slot_mtp[(size_t) b]->kv_state(),
+                                                            r.draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, r.mtp.kv_state(), r.draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 r.mtp.set_prompt_len(upto);
             }
             return true;
@@ -1221,8 +1233,8 @@ void ServeConvCache::bind_slot_ops(ServeConvSlotOpsDeps deps) {
 #else
             ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *r.bslot_ss[0][(size_t) b], {},
 #endif
-                           (n_st > 0 && !r.mtp_first) || !r.batch_mtp || r.batch_df2 ? nullptr : &r.slot_mtp[(size_t) b]->kv_state(),
-                           r.batch_mtp && !r.batch_df2 && !r.mtp_first && n_st > 0 ? &r.slot_mtp[(size_t) b]->kv_state() : nullptr, false,
+                           (n_st > 0 && !r.mtp_first) || !r.batch_mtp || r.batch_df2 || !r.slot_mtp[(size_t) b]->has_snapshot_kv() ? nullptr : &r.slot_mtp[(size_t) b]->kv_state(),
+                           r.batch_mtp && !r.batch_df2 && r.slot_mtp[(size_t) b]->has_snapshot_kv() && !r.mtp_first && n_st > 0 ? &r.slot_mtp[(size_t) b]->kv_state() : nullptr, false,
                            " from slot " + std::to_string(b)};
             for (size_t k = 1; k < r.bslot_ss.size(); ++k) src.stage_sessions.push_back(r.bslot_ss[k][(size_t) b].get());
             try {

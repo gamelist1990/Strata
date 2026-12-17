@@ -981,7 +981,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                             std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                         return false;
                     };
-                    if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                    if (strata::core::conversation_session_read_limits(limits, ss, g, (use_mtp && mtp.has_snapshot_kv()) ? &mtp.kv_state() : nullptr,
                             (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
                         spill.take_serial(sp.serial, *spill_id, limits, image, why)) {
                         from_ssd = true;
@@ -1021,7 +1021,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
         if (incoming) for (size_t i = 0; i < stages.size(); ++i) {
             const strata::core::OnDevice on(stages[i]->dev);
             if (!strata::core::conversation_snapshot_validate(incoming->stage_images[i], stages[i]->ss, g,
-                    use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
+                    use_mtp && mtp.has_snapshot_kv() && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
                 std::fprintf(stderr, "strata serve: conversation cache: discard invalid stage snapshot (%s)\n",
                              err.c_str());
                 incoming.reset();
@@ -1030,7 +1030,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
             }
         }
         if (incoming && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
-                use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
+                use_mtp && mtp.has_snapshot_kv() && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
             std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
             incoming.reset();
             err.clear();
@@ -1079,7 +1079,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
         if (borrow) {
             const strata::core::SavedConversation* donor = conversations.find(parked.serial);
             if (donor == nullptr ||
-                !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                !strata::core::conversation_snapshot_validate(*donor, ss, g, (use_mtp && mtp.has_snapshot_kv()) ? &mtp.kv_state() : nullptr,
                                                               err)) {
                 std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
                                      "(%s)\n", err.empty() ? "gone" : err.c_str());
@@ -1207,7 +1207,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
 #endif
                 strata::core::ConversationSwapPlan plan;
                 if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
-                        use_mtp ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
+                        (use_mtp && mtp.has_snapshot_kv()) ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
                     // As in park_source, quiesce device work before reclaiming either pool.
                     const cudaError_t swap_sync = cudaDeviceSynchronize();
                     if (swap_sync != cudaSuccess) {
@@ -1423,7 +1423,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                 }
             }
             if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
-                                                                   use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                                                                   (use_mtp && mtp.has_snapshot_kv()) ? &mtp.kv_state() : nullptr, err) !=
                     strata::core::ConversationRestore::restored) {
                 // validated above and guarded while parking: a failure here is fatal, as for a whole restore
                 std::printf("ERR restoring a borrowed conversation prefix: %s\n",
@@ -1470,7 +1470,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                 }
             }
             if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                    use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
+                    use_mtp && mtp.has_snapshot_kv() && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                 strata::core::ConversationRestore::restored) {
                 // Already prevalidated above: a failure here is fatal, never
                 // permission to decode from a partially restored session.
@@ -1480,7 +1480,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
             for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
                 const strata::core::OnDevice on(stages[i]->dev);
                 if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
-                        use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
+                        use_mtp && mtp.has_snapshot_kv() && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
                     strata::core::ConversationRestore::restored) {
                     std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
                                 err.c_str());

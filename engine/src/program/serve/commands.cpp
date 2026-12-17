@@ -354,7 +354,7 @@ int RequestLoop::run() {
             if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
             if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
             if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
-            const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
+            const auto* session_draft = (use_mtp && mtp.has_snapshot_kv()) ? &mtp.kv_state() : nullptr;
             if (!ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
