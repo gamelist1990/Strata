@@ -1,4 +1,4 @@
-#include "read_part.hpp"
+﻿#include "read_part.hpp"
 #include "../generate_cli.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -157,6 +157,11 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             !strata::prefill::w42::loan_exceeds_kvg_lo(lend_first, need_slots, ceil_slots)) {
             return true;
         }
+        // If request.cpp already laid out `sp` in pure free-VRAM spill (lend_first == 0 && ceil_slots <= 1 && cur_chunk > 0),
+        // it does NOT overlap any kvg slot [ceil_slots, top): keep the existing layout without double-allocating!
+        if (lend_first == 0 && ceil_slots <= 1 && cur_chunk > 0) {
+            return true;
+        }
         int64_t want_p = cur_chunk;
         int64_t tail_p = cur_tail;
         int64_t want_slots = need_slots;
@@ -170,39 +175,43 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         }
         int32_t new_first = strata::prefill::w42::clamped_loan_first_slot(ceil_slots, want_slots);
         if (new_first < 0) {
-            // Co-read under extreme KV growth (e.g. 130K+ ctx shrinking kvg.lo=229):
-            // borrow all ceil_slots and spill remainder into temporary relayout_owned VRAM (keeping >= 256 MiB free).
+            // Release any prior relayout_owned spill BEFORE measuring free VRAM so we never double-count!
+            { std::string ign; (void) sp.relayout(0, nullptr, 0, ign); }
             size_t fb_sp = 0, tb_sp = 0;
             const uint64_t free_b = (cudaMemGetInfo(&fb_sp, &tb_sp) == cudaSuccess) ? (uint64_t) fb_sp : 0;
-            const uint64_t reserve_b = 256ull << 20;
-            const uint64_t spill_avail = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
-            const uint64_t total_avail = (uint64_t) std::max<int64_t>(0, bytes_ceil) + spill_avail;
+            // Try 256 MiB reserve first, then 128 MiB reserve under extreme 256K max-context pressure
             bool found_spill = false;
-            int64_t w_try = cur_chunk;
-            while (w_try >= 32) {
-                int64_t t_try = cur_tail;
-                if (!strata::prefill::Prefill::tail_matters(w_try, srcp != nullptr)) t_try = -1;
-                const uint64_t wb = strata::prefill::Prefill::bytes_needed(
-                    g, ss, w_try, srcp != nullptr, t_try);
-                if (wb > 0 && wb <= total_avail) {
-                    want_p = w_try;
-                    tail_p = t_try;
-                    want_slots = std::max<int64_t>(0, ceil_slots);
-                    new_first = 0;
-                    found_spill = true;
-                    break;
+            for (uint64_t reserve_b : {256ull << 20, 128ull << 20}) {
+                const uint64_t spill_avail = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+                const uint64_t total_avail = (uint64_t) std::max<int64_t>(0, bytes_ceil) + spill_avail;
+                int64_t w_try = cur_chunk;
+                while (w_try >= 32) {
+                    int64_t t_try = cur_tail;
+                    if (!strata::prefill::Prefill::tail_matters(w_try, srcp != nullptr)) t_try = -1;
+                    const uint64_t wb = strata::prefill::Prefill::bytes_needed(
+                        g, ss, w_try, srcp != nullptr, t_try);
+                    if (wb > 0 && wb <= total_avail) {
+                        want_p = w_try;
+                        tail_p = t_try;
+                        want_slots = std::max<int64_t>(0, ceil_slots);
+                        new_first = 0;
+                        found_spill = true;
+                        break;
+                    }
+                    if (w_try == 32) break;
+                    w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
                 }
-                if (w_try == 32) break;
-                w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
+                if (found_spill) break;
             }
             if (!found_spill) {
                 cerr = "prefill: borrowed slots do not fit below kvg.lo=" + std::to_string(ceil_slots);
                 return false;
             }
         }
-        const uint64_t new_bytes = off != nullptr
-            ? (uint64_t) (off[ceil_slots] - off[new_first])
-            : (uint64_t) (ceil_slots - new_first) * max_blob;
+        const uint64_t new_bytes = (new_first < ceil_slots)
+            ? (off != nullptr ? (uint64_t) (off[ceil_slots] - off[new_first])
+                              : (uint64_t) (ceil_slots - new_first) * max_blob)
+            : 0;
         const int32_t old_first = lend_first;
         bool res_changed = false;
         for (size_t i = 0; i < host_res.size(); ++i) {
@@ -226,7 +235,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             }
         }
         (void) cudaDeviceSynchronize();
-        if (!sp.relayout(want_p, xcache.device_slot(new_first), new_bytes, cerr, tail_p)) {
+        if (!sp.relayout(want_p, (new_bytes > 0 ? xcache.device_slot(new_first) : nullptr), new_bytes, cerr, tail_p)) {
             return false;
         }
         lend_first = new_first;
