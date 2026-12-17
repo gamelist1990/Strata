@@ -3485,7 +3485,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         }
         return true;
     }
-    if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
+    if (!m.borrowed || (borrow == nullptr && borrow_bytes > 0) || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }

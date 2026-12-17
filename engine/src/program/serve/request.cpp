@@ -2191,15 +2191,21 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                         std::fprintf(stderr, "strata serve: the loan for a chunk of %lld tokens (%lld slots) is larger than the "
                                      "auto chunk's (%lld slots): starting it earlier (#2090)\n", (long long) want_p,
                                      (long long) need_p, (long long) (cache_slots - p.first));
-                    first = strata::prefill::w42::clamped_loan_first_slot(cache_slots, need_p);
+                    first = (need_p > 0) ? strata::prefill::w42::clamped_loan_first_slot(cache_slots, need_p) : 0;
+                    if (first < 0) first = 0;
                 }
                 if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
                     const auto t_rl = Clock::now();
-                    uint64_t borrow_b = part_bytes(p, first);
-                    if (cache_slots < (int64_t) p.cache->slots()) {
-                        borrow_b -= part_bytes(p, (int32_t) cache_slots);
+                    uint64_t borrow_b = 0;
+                    void* borrow_ptr = nullptr;
+                    if (first < cache_slots) {
+                        borrow_b = part_bytes(p, first);
+                        if (cache_slots < (int64_t) p.cache->slots()) {
+                            borrow_b -= part_bytes(p, (int32_t) cache_slots);
+                        }
+                        borrow_ptr = p.cache->device_slot(first);
                     }
-                    if (!p.sp->relayout(want_p, p.cache->device_slot(first), borrow_b, e, tail_p)) return false;
+                    if (!p.sp->relayout(want_p, borrow_ptr, borrow_b, e, tail_p)) return false;
                     p.first_now = first;
                     if (&p == &pf_parts[0]) lend_first = first;
                     if (tail_p >= 0) {
