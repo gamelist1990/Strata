@@ -9,6 +9,7 @@
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/shmem_compact.hpp"
 #include "strata/core/prefill_vram_guard.hpp"
+#include "strata/core/frontier_ocsr.hpp"
 #include "strata/core/heap_compact.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -4643,6 +4644,49 @@ struct PfTimer {
         for (cudaEvent_t e : ev) cudaEventDestroy(e);
     }
 };
+
+// Sample the actual GPU-side copy dependency on the compute stream. Reuse one
+// event pair and skip a sample when the previous one is still in flight.
+struct OcsrCopyWait {
+    core::OcsrTelemetry stats;
+    cudaEvent_t before = nullptr, after = nullptr;
+    bool pending = false, failed = false;
+    size_t waits = 0;
+
+    bool timing_ok(cudaError_t status) {
+        if (status == cudaSuccess) return true;
+        std::fprintf(stderr, "strata prefill: OCSR wait timing disabled: %s\n", cudaGetErrorString(status));
+        failed = true;
+        return false;
+    }
+
+    bool collect() {
+        if (!pending) return true;
+        const auto status = cudaEventQuery(after);
+        if (status == cudaErrorNotReady) return false;
+        pending = false;
+        float ms = 0;
+        if (!timing_ok(status) || !timing_ok(cudaEventElapsedTime(&ms, before, after))) return false;
+        stats.record_gpu_wait_us(static_cast<uint64_t>(std::ceil(std::max(0.0f, ms) * 1000.0)));
+        return true;
+    }
+
+    cudaError_t wait(cudaStream_t stream, cudaEvent_t copied) {
+        bool sample = (++waits % 32 == 1) && !failed && collect();
+        if (sample && before == nullptr)
+            sample = timing_ok(cudaEventCreate(&before)) && timing_ok(cudaEventCreate(&after));
+        if (sample) sample = timing_ok(cudaEventRecord(before, stream));
+        const auto status = cudaStreamWaitEvent(stream, copied, 0);
+        if (sample && status == cudaSuccess) pending = timing_ok(cudaEventRecord(after, stream));
+        return status;
+    }
+
+    ~OcsrCopyWait() {
+        if (before) cudaEventDestroy(before);
+        if (after) cudaEventDestroy(after);
+    }
+};
+
 // multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
 enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
 const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
@@ -10159,6 +10203,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<std::array<int32_t, 2>> prevs(segs.size());
     for (size_t i = 0; i < segs.size(); ++i) prevs[i] = {ss_of(i)->ple_prev[0], ss_of(i)->ple_prev[1]};
     PfTimer pt;
+    static const bool ocsr_on = [] {
+        const char* value = std::getenv("STRATA_FRONTIER_OCSR");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    OcsrCopyWait ocsr;
+    double ocsr_host_wait_us = 0;
     // the MMQ row table lives in the borrowed cache slots when the prompt path borrows: written for every prompt
     // (none without an MMQ layer: the FP16 path has no such table)
     if (m.ids_identity) {
@@ -12324,7 +12374,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     return false;
                 }
                 m.stager->pass(job_of[u]);
+                const bool measure_wait = ocsr_on && (fz_l || fp16_l) && !m.stager->try_ready(job_of[u]);
+                const auto wait_start = measure_wait ? Clock::now() : Clock::time_point{};
                 const uint8_t* hb = m.stager->wait(job_of[u]);
+                if (measure_wait) {
+                    const double waited_us = ms_since(wait_start) * 1000.0;
+                    ocsr_host_wait_us += (waited_us - ocsr_host_wait_us) / 4.0;
+                }
                 if (hb == nullptr) {
                     std::fprintf(stderr,
                                  "strata prefill: stage_one stager null hb (layer %lld, e %d, sl %d, job %d, kRing %d, stage_dev %p, bytes %zu)\n",
@@ -12395,15 +12451,70 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         int gg_nslots = 0, gg_wait = -1;
         uint64_t gg_wait_seq = 0;
 
+        // Split only the lookahead window, at pre-existing fused kernel boundaries.
+        // Both groups retain their original expert rows, kernels and scatter order.
+        size_t ocsr_cut_group = grps.size(), ocsr_end_group = grps.size();
+        auto plan_frontier = [&] {
+            const size_t free_slots = std::min(
+                static_cast<size_t>(std::max(0, stage_n - reserved_cnt)),
+                max_pending > pending ? max_pending - pending : 0);
+            if (free_slots < 2 || staged >= grps[gi].u1 || gi + 1 >= grps.size()) return;
+            std::array<core::OcsrExpert, 2 * MMQ_GROUP> cold{};
+            std::array<uint8_t, 2 * MMQ_GROUP> cut_after{};
+            size_t count = 0;
+            bool next_group_waits = false;
+            for (size_t group = gi; group <= gi + 1; ++group) {
+                const auto& gp = grps[group];
+                if (gp.u1 < uniq.size() && ents[gp.j1 - 1].e == ents[gp.j1].e) return;
+                const size_t start = count;
+                double compute_us = 0;
+                for (size_t v = gp.u0; v < gp.u1; ++v) {
+                    const int32_t expert = uniq[v];
+                    // Same row-cost seed as the combo scheduler; host readiness is updated online.
+                    const double cost_us = 80.0 + 0.6 * cnt[static_cast<size_t>(expert)];
+                    compute_us += cost_us;
+                    if (v < staged || resident(expert)) continue;
+                    if (job_of[v] < 0 || predma_slot[static_cast<size_t>(expert)] >= 0 ||
+                        count >= free_slots || count >= cold.size())
+                        return;
+                    const bool ready = m.stager->try_ready(job_of[v]);
+                    if (!ready && group == gi) return;
+                    next_group_waits |= !ready;
+                    cold[count++] = {expert, ready ? 0.0 : ocsr_host_wait_us,
+                                     static_cast<uint64_t>(lay.blob_bytes(l)), cost_us};
+                    compute_us -= cost_us;
+                }
+                if (count == start) return;
+                cold[count - 1].compute_time_us += compute_us;
+                cut_after[count - 1] = 1;
+            }
+            if (!next_group_waits) return;
+            // 3 GB/s seed from the combo scheduler. Require a material predicted
+            // win before changing the existing lookahead policy.
+            const core::OcsrConfig config{20.0, 3000.0, 50.0, 2, free_slots};
+            const auto plan = core::plan_ocsr({cold.data(), count}, config, {cut_after.data(), count});
+            const bool split = plan.ends.size() > 1;
+            ocsr.stats.record_decision(split);
+            if (split) {
+                ocsr_cut_group = gi;
+                ocsr_end_group = gi + 1;
+            }
+        };
+
         for (size_t j = 0; j < ents.size(); ++j) {
             const Grp& gp = grps[gi];
             if (j == gp.j0 && !try_claim_group(gi)) break;   // Helper already stole all remaining groups!
+            if (ocsr_on && (fz_batch_wait || fp16_l) && m.stager && j == gp.j0 &&
+                (ocsr_end_group == grps.size() || gi > ocsr_end_group)) {
+                plan_frontier();
+            }
+            const bool ocsr_window = ocsr_cut_group <= gi && gi <= ocsr_end_group;
             const int32_t e = ents[j].e;
             if (j == 0 || ents[j - 1].e != e) {
                 if (j > 0) ++u;
                 const size_t u1 = group_lm ? ent_u[gp.j1 - 1] + 1 : uniq.size();
                 static const bool w32_05_nb_stager = strata::prefill::w32_05_nonblock_stager_enabled();
-                while (staged < uniq.size() &&
+                while (staged < uniq.size() && (!ocsr_window || staged < gp.u1) &&
                        (fz_l ? strata::prefill::lm_fz_should_stage(staged, uniq.size(), u, pending, max_pending)
                              : ((stream_ahead ? pending < max_pending : staged <= u + lookahead) &&
                                 (staged < u1 || job_of[staged] < 0)))) {
@@ -12434,7 +12545,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 } else {
                     if (!group_lm && !fz_batch_wait) {
                         pt.mark(kPfWaitCopy, cs);
-                        cudaStreamWaitEvent(cs, m.copied[stage_of[u]], 0);
+                        if (ocsr_on) {
+                            const auto status = ocsr.wait(cs, m.copied[stage_of[u]]);
+                            if (status != cudaSuccess) {
+                                err = std::string("prefill (layer-major) OCSR copy wait: ") + cudaGetErrorString(status);
+                                return false;
+                            }
+                        } else {
+                            cudaStreamWaitEvent(cs, m.copied[stage_of[u]], 0);
+                        }
                     }
                     blob_dev = m.stage_dev[stage_of[u]];
                 }
@@ -12502,7 +12621,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
                 if (fz_batch_wait && fz_wait >= 0) {
                     pt.mark(kPfWaitCopy, cs);
-                    cudaStreamWaitEvent(cs, m.copied[fz_wait], 0);
+                    if (ocsr_on) {
+                        const auto status = ocsr.wait(cs, m.copied[fz_wait]);
+                        if (status != cudaSuccess) {
+                            err = std::string("prefill (layer-major) OCSR copy wait: ") + cudaGetErrorString(status);
+                            return false;
+                        }
+                    } else {
+                        cudaStreamWaitEvent(cs, m.copied[fz_wait], 0);
+                    }
                     pt.mark(kPfGemmGU, cs);
                     fz_wait = -1;
                     fz_wait_seq = 0;
@@ -14043,6 +14170,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
     }
     stats_.ms_total += ms_since(t_start);
+    if (ocsr_on) {
+        ocsr.collect();
+        ocsr.stats.add_pcie_bytes(lm_bytes);
+        const auto summary = ocsr.stats.snapshot();
+        std::fprintf(stderr, "strata prefill: OCSR decisions=%llu splits=%llu fallbacks=%llu gpu_wait_p95_us=%llu pcie_bytes=%llu\n",
+                     static_cast<unsigned long long>(summary.decisions), static_cast<unsigned long long>(summary.splits),
+                     static_cast<unsigned long long>(summary.fallbacks), static_cast<unsigned long long>(summary.gpu_wait_p95_us()),
+                     static_cast<unsigned long long>(summary.pcie_bytes));
+    }
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "

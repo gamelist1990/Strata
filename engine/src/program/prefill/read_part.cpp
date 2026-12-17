@@ -257,9 +257,15 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
     auto ensure_prefill_vram = [&](int64_t floor_mib, int64_t prompt_tokens, bool co_read, const char* tag) {
         { std::string ce; (void) ver.commit_slot_prefixes_wait(ce); }
         if (floor_mib <= 0) return;
+        batch.kv_ctl.kvg_flush_spare();
+        size_t fb_pf = 0, tb_pf = 0;
+        if (!co_read && prompt_tokens < 1024 &&
+            cudaMemGetInfo(&fb_pf, &tb_pf) == cudaSuccess &&
+            fb_pf >= static_cast<uint64_t>(floor_mib + 64) * strata::core::prefill_vram::kMiB) {
+            return;  // Preserve both verifier graph pools on short turns with enough free VRAM.
+        }
         const int64_t target_mib =
             strata::core::prefill_vram::prefill_pre_evict_target_mib(floor_mib, prompt_tokens, co_read);
-        batch.kv_ctl.kvg_flush_spare();
         int ev_n = 0, ev_pp = 0; std::string ev_e;
         (void) ver.evict_batch_graphs_for_prefill((size_t) target_mib, ev_n, ev_e);
         if (ev_n > 0 && on_batch_graphs_evicted) on_batch_graphs_evicted(ev_n);
@@ -296,7 +302,6 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         }
         // Wave 18 (w18_09): Yield back dynamic VmmSurplusController tail chunks (> base_slots) before
         // lm_prepare() so surplus-harvested decode slots never cause a 7 MiB layer-major/co_run decline.
-        size_t fb_pf = 0, tb_pf = 0;
         const uint64_t target_bytes = (uint64_t) target_mib * strata::core::prefill_vram::kMiB;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) == cudaSuccess && fb_pf < target_bytes &&
             xcache.vmm_range() != nullptr && xcache.slots() > xcache.base_slots()) {
@@ -344,27 +349,28 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             }
 #endif
         }
-        // Wave 29 (W29-01) / Wave 30 (W30-01): If VRAM is still below target_bytes on >=20K prefill (preventing S=16384x2),
-        // temporarily unmap up to STRATA_W29_01_VMM_YIELD_MAX_CHUNKS (default 44 = 88 MiB) from ExpertCache
-        // strictly inside [safe_floor_slot, safe_ceil_slot) (never touching `borrow` or `kvg`-owned slots)
-        // and restore them immediately after prefill completes.
+        // Temporarily yield ExpertCache chunks below both the KV and prefill loans.
+        // PrefillVmmRestoreGuard restores them on exit from the read.
         const bool w102_on = strata::core::prefill_vram::w102_vram_q8_loan_enabled();
         if (cudaMemGetInfo(&fb_pf, &tb_pf) == cudaSuccess && fb_pf < target_bytes &&
             xcache.vmm_range() != nullptr && (xcache.prefill_yielded_vmm_chunks() == 0 || w102_on)) {
             // W69: Clamp prefill loan below kvg.lo FIRST so lend_first is already at its final
             // position before W29-01 computes [safe_floor_slot, safe_ceil_slot) — 0 overlap AND full yield range!
-            { std::string kvg_ce; (void) ensure_kvg_lo_and_deep_pipe(kvg_ce); }
-            (void) cudaMemGetInfo(&fb_pf, &tb_pf);
+            std::string kvg_ce;
+            if (!ensure_kvg_lo_and_deep_pipe(kvg_ce)) {
+                std::fprintf(stderr, "strata batch: skipping temporary VMM yield: %s\n", kvg_ce.c_str());
+                return;
+            }
+            if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) return;
             const int64_t kvg_ceil =
                 (kvg.on && kvg.from_cache) ? (int64_t) kvg.lo : (int64_t) xcache.slots();
             const int64_t borrow_ceil =
                 (!o.no_prefill_borrow && lend_first >= 0) ? (int64_t) lend_first : (int64_t) xcache.slots();
             const int64_t safe_ceil_slot = std::min<int64_t>(kvg_ceil, borrow_ceil);
-            const int64_t floor_frac_slot = (w102_on && prompt_tokens >= 14000)
-                ? (safe_ceil_slot * 3 / 8)
-                : (safe_ceil_slot / 2);
+            const bool long_context = prompt_tokens >= 14000 || safe_ceil_slot < 1800;
+            const int64_t floor_frac_slot = safe_ceil_slot / (long_context ? 4 : 2);
             const int64_t safe_floor_slot = std::max<int64_t>(
-                kvg.on && kvg.from_cache ? kvg.floor : 0, floor_frac_slot);
+                long_context || (kvg.on && kvg.from_cache) ? kvg.floor : 0, floor_frac_slot);
             const uint64_t gran = strata::core::vmm_granularity();
             const int64_t c_floor = (gran > 0 && safe_floor_slot < safe_ceil_slot)
                 ? (int64_t) ((xcache.slot_offset(safe_floor_slot) + gran - 1) / gran)

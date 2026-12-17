@@ -7,11 +7,11 @@
 //   STRATA_W29_01_PINNED_RING_SLOTS=24   (PinnedRing slots for small <=256 KiB uploads; <=4 falls back to 4)
 //   STRATA_W29_01_STEPS_CACHE=1|0        (cache qsa_step_fill per sub-chunk across QSA layers in lm_run)
 //   STRATA_W29_01_VMM_PREFILL_YIELD=1|0  (reversible ExpertCache VMM chunk yield for S=16384x2, restored post-prefill)
-//   STRATA_W29_01_VMM_YIELD_MAX_CHUNKS=44(max 2 MiB VMM chunks = 88 MiB to temporarily yield during >=20K prefill)
+//   STRATA_W29_01_VMM_YIELD_MAX_CHUNKS  (temporary yield limit in 2 MiB chunks; default 480 with W48 1SC, otherwise 44)
 //
 // Invariants:
 //   STRATA_ROUTE_TAIL_SKIP=0, STRATA_ROUTE_MISS_MASS=0, STRATA_SH_W64_TC=0, STRATA_QSA_PF_TOPK=0,
-//   Prefill VRAM free >= 320 MiB (hard floor >= 240 MiB), pswpout == 0, Rule #795 clean (no 512-bit vector instructions).
+//   Prefill VRAM free >= 320 MiB, pswpout == 0, Rule #795 clean (no 512-bit vector instructions).
 #pragma once
 
 #include <algorithm>
@@ -79,9 +79,9 @@ inline bool w102_vram_q8_loan_enabled() noexcept {
 
 inline int64_t w29_01_vmm_yield_max_chunks(bool w48_1sc_on, const char* env_val) noexcept {
     if (!w29_01_vmm_prefill_yield_enabled()) return 0;
-    const bool w102_on = w102_vram_q8_loan_enabled();
-    const int64_t def_chunks = w48_1sc_on ? (w102_on ? 320 : 264) : 44;
-    const int64_t max_cap = w48_1sc_on ? (w102_on ? 352 : 280) : 128;
+    // 480 x 2 MiB covers 320 -> 1280 MiB when the protected slot bounds allow it.
+    const int64_t def_chunks = w48_1sc_on ? 480 : 44;
+    const int64_t max_cap = w48_1sc_on ? 480 : 128;
     int64_t req = def_chunks;
     if (env_val != nullptr && env_val[0] != '\0') {
         char* end = nullptr;
@@ -99,10 +99,10 @@ inline int64_t w29_01_vmm_yield_max_chunks() noexcept {
 inline int64_t w67_vmm_yield_min_tokens() noexcept {
     static const int64_t v = [] {
         const char* e = std::getenv("STRATA_W67_VMM_YIELD_MIN_TOKENS");
-        if (e == nullptr || e[0] == '\0') return (int64_t) 8192;
+        if (e == nullptr || e[0] == '\0') return (int64_t) 2560;
         char* end = nullptr;
         const long long parsed = std::strtoll(e, &end, 10);
-        return (end != e && parsed >= 0) ? (int64_t) parsed : (int64_t) 8192;
+        return (end != e && *end == '\0' && parsed >= 0) ? (int64_t) parsed : (int64_t) 2560;
     }();
     return v;
 }
