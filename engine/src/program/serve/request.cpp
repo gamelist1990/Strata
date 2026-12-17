@@ -2119,61 +2119,64 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                         }
                     }
 #endif
-                    while ((need_p <= 0 || need_p + g_lend_keep > cache_slots) && want_p > 256) {
-                        want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                    while ((need_p <= 0 || need_p + g_lend_keep > cache_slots) && want_p > 512) {
+                        want_p = std::max<int64_t>(512, want_p / 2 / 256 * 256);
                         tail_p = tail_for(want_p);
                         need_p = slots_for_ceil(want_p, tail_p);
                     }
-                    // Under extreme multi-slot KV growth (e.g. 2x 147K ctx on 8 GiB VRAM), step below 256 (128 -> 64 -> 32)
-                    while ((need_p <= 0 || need_p + g_lend_keep > cache_slots) && want_p > 32) {
-                        want_p = std::max<int64_t>(32, want_p / 2);
-                        tail_p = tail_for(want_p);
-                        need_p = slots_for_ceil(want_p, tail_p);
-                    }
-                    // Final fallback: relax g_lend_keep to 0 (allow lending up to all cache_slots temporarily)
+                    // If cache_slots shrunk under KV growth (e.g. 25K/130K ctx) while CUDA0 still has free VRAM,
+                    // prefer keeping the full prompt chunk (want_cut: 2048/1024/512) via temporary relayout_owned
+                    // spill (preserving >= 320 MiB free VRAM and freed immediately after prefill) instead of
+                    // crushing the chunk down to 64-128 tokens (which slows prefill 5-7x).
                     if (need_p <= 0 || need_p + g_lend_keep > cache_slots) {
-                        int64_t w_try = want_cut;
-                        while (w_try >= 32) {
-                            const int64_t t_try = tail_for(w_try);
-                            const int64_t n_try = slots_for_ceil(w_try, t_try);
-                            if (n_try > 0 && n_try <= cache_slots) {
-                                want_p = w_try;
-                                tail_p = t_try;
-                                need_p = n_try;
-                                break;
-                            }
-                            if (w_try == 32) break;
-                            w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
-                        }
-                    }
-                    if (need_p <= 0 || need_p > cache_slots) {
-                        // Extreme multi-slot KV growth (e.g. 2x 147K ctx with STRATA_KV_GROW_FLOOR=1):
-                        // cache_slots may be 1 while CUDA0 still has >1 GiB free VRAM. Spill remainder into
-                        // temporary relayout_owned VRAM (freed right after prefill), keeping >= 256 MiB free.
                         size_t fb_sp = 0, tb_sp = 0;
                         const uint64_t free_b = (cudaMemGetInfo(&fb_sp, &tb_sp) == cudaSuccess) ? (uint64_t) fb_sp : 0;
-                        const uint64_t reserve_b = 256ull << 20;
+                        const uint64_t reserve_b = 320ull << 20;
                         const uint64_t spill_avail = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+                        const int64_t lendable = std::max<int64_t>(0, cache_slots - (int64_t) g_lend_keep);
                         const uint64_t* off_sp = p.cache->slot_offsets();
                         const uint64_t max_b_sp = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
-                        const uint64_t cache_b = (cache_slots > 0)
+                        const uint64_t lend_b = (lendable > 0)
+                            ? (off_sp ? (off_sp[cache_slots] - off_sp[cache_slots - lendable]) : (uint64_t) lendable * max_b_sp)
+                            : 0;
+                        const uint64_t cache_all_b = (cache_slots > 0)
                             ? (off_sp ? off_sp[cache_slots] : (uint64_t) cache_slots * max_b_sp)
                             : 0;
-                        const uint64_t total_avail = cache_b + spill_avail;
                         bool found_spill = false;
-                        int64_t w_try = want_cut;
-                        while (w_try >= 32) {
-                            const int64_t t_try = tail_for(w_try);
-                            const uint64_t nb_try = strata::prefill::Prefill::bytes_needed(g, *p.ses, w_try, srcp != nullptr, t_try);
-                            if (nb_try > 0 && nb_try <= total_avail) {
-                                want_p = w_try;
-                                tail_p = t_try;
-                                need_p = std::max<int64_t>(0, cache_slots);
-                                found_spill = true;
-                                break;
+                        // Pass A: keep g_lend_keep experts in VRAM + spill remainder into free VRAM (chunks >= 256)
+                        if (spill_avail > 0) {
+                            int64_t w_try = want_cut;
+                            while (w_try >= 256) {
+                                const int64_t t_try = tail_for(w_try);
+                                const uint64_t nb_try = strata::prefill::Prefill::bytes_needed(g, *p.ses, w_try, srcp != nullptr, t_try);
+                                if (nb_try > 0 && nb_try <= lend_b + spill_avail) {
+                                    want_p = w_try;
+                                    tail_p = t_try;
+                                    need_p = lendable;
+                                    found_spill = true;
+                                    break;
+                                }
+                                if (w_try == 256) break;
+                                w_try = std::max<int64_t>(256, w_try / 2 / 256 * 256);
                             }
-                            if (w_try == 32) break;
-                            w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
+                        }
+                        // Pass B: relax keep=0 + allow stepping down to 32 tokens with 256 MiB VRAM floor
+                        if (!found_spill) {
+                            const uint64_t spill_lo = (free_b > (256ull << 20)) ? (free_b - (256ull << 20)) : 0;
+                            int64_t w_try = want_cut;
+                            while (w_try >= 32) {
+                                const int64_t t_try = tail_for(w_try);
+                                const uint64_t nb_try = strata::prefill::Prefill::bytes_needed(g, *p.ses, w_try, srcp != nullptr, t_try);
+                                if (nb_try > 0 && nb_try <= cache_all_b + spill_lo) {
+                                    want_p = w_try;
+                                    tail_p = t_try;
+                                    need_p = std::max<int64_t>(0, cache_slots);
+                                    found_spill = true;
+                                    break;
+                                }
+                                if (w_try == 32) break;
+                                w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
+                            }
                         }
                         if (!found_spill) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";

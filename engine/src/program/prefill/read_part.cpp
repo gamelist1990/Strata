@@ -160,16 +160,8 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
         int64_t want_p = cur_chunk;
         int64_t tail_p = cur_tail;
         int64_t want_slots = need_slots;
-        while ((want_slots <= 0 || want_slots > ceil_slots) && want_p > 256) {
-            want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
-            if (!strata::prefill::Prefill::tail_matters(want_p, srcp != nullptr)) tail_p = -1;
-            const uint64_t wb = strata::prefill::Prefill::bytes_needed(
-                g, ss, want_p, srcp != nullptr, tail_p);
-            want_slots = strata::program::split_lend_slots(
-                ceil_slots, bytes_ceil, off, max_blob, wb);
-        }
-        while ((want_slots <= 0 || want_slots > ceil_slots) && want_p > 32) {
-            want_p = std::max<int64_t>(32, want_p / 2);
+        while ((want_slots <= 0 || want_slots > ceil_slots) && want_p > 512) {
+            want_p = std::max<int64_t>(512, want_p / 2 / 256 * 256);
             if (!strata::prefill::Prefill::tail_matters(want_p, srcp != nullptr)) tail_p = -1;
             const uint64_t wb = strata::prefill::Prefill::bytes_needed(
                 g, ss, want_p, srcp != nullptr, tail_p);
