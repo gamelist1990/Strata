@@ -2141,6 +2141,13 @@ std::optional<int> load_weight_stages(const WeightInputs& input, const WeightHoo
             const int64_t env_init_batch_cells = strata::core::prefill_vram::read_env_i64("STRATA_KV_GROW_INIT_BATCH", -1);
             const int64_t init_cells = strata::core::prefill_vram::effective_kv_grow_init_cells(
                 o.serve, o.batch, env_init_cells, env_init_batch_cells);
+#if !defined(_WIN32)
+            if (on && o.batch <= 1 && std::getenv("STRATA_KV_SLAB_RECLAIM") == nullptr) {
+                // W148: SharedLayerKvSlab is only meaningful for multi-slot batching (batch >= 2);
+                // disabling it in solo mode avoids kv_append_q4 IMA on solo elastic K/V growth.
+                setenv("STRATA_KV_SLAB_RECLAIM", "0", 0);
+            }
+#endif
             strata::core::qsa_set_kv_elastic(on, init_cells);
             strata::core::ExpertCache::set_vmm(on);
             if (on) {
