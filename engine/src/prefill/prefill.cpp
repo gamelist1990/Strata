@@ -9706,10 +9706,16 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
 #endif
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const uint64_t vram_floor = (w46_target_free_mib > 0 && free_b >= (size_t) (w46_target_free_mib << 20))
-        ? std::max<uint64_t>(base_vram_floor, w46_hard_floor_b)
-        : base_vram_floor;
-    const int64_t eff_margin = lm_margin_bytes(lm_by_default_);
+    // Wave 153: Adaptive Turing Paging Cliff guard. When >=900 MiB is free (32K-128K), large
+    // super-chunks can otherwise dip below the 280 MiB paging cliff mid-prompt; enforce >=416 MiB
+    // floor there while preserving the 320 MiB floor in tight 160K-256K regimes.
+    const uint64_t w153_cliff_floor = (free_b >= (size_t(900) << 20)) ? (uint64_t(416) << 20) : 0;
+    const uint64_t vram_floor = std::max<uint64_t>(
+        w153_cliff_floor,
+        (w46_target_free_mib > 0 && free_b >= (size_t) (w46_target_free_mib << 20))
+            ? std::max<uint64_t>(base_vram_floor, w46_hard_floor_b)
+            : base_vram_floor);
+    const int64_t eff_margin = std::max<int64_t>(lm_margin_bytes(lm_by_default_), (int64_t) w153_cliff_floor);
     const int64_t room = strata::core::prefill_vram::lm_prepare_room_bytes(
         free_b, eff_margin, pending_tap_bytes, runtime_slack_b);
     m.lm.free_mib = (int64_t) (free_b >> 20);
