@@ -255,6 +255,11 @@ inline int64_t prefill_pre_evict_target_mib(int64_t floor_mib, int64_t prompt_to
                                             bool w48_1sc_on) {
     const int64_t eff_floor = effective_prefill_floor_mib(floor_mib);
     const bool w102_on = w102_vram_q8_loan_enabled();
+    if (w48_1sc_on && prompt_tokens >= 65536) {
+        // Wave 152: For 64K-256K prompts, temporarily yield more VMM expert cache (reclaimed after prefill)
+        // so Layer-Major super-chunks stay large (32K-48K) instead of fragmenting into 11-16 small passes.
+        return eff_floor + (w102_on ? 1408 : 1280);
+    }
     if (w48_1sc_on && prompt_tokens >= kPrefill1ScPromptTokensMin) {
         // W102: +32 MiB temporary prefill-only VMM loan headroom (1280 MiB) so 32K reliably selects R in VRAM-Q8.
         return eff_floor + (w102_on ? (kPrefillPreEvictHeadroomW48_1ScMib + 32) : kPrefillPreEvictHeadroomW48_1ScMib);

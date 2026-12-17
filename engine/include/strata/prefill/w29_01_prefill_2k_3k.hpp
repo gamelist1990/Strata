@@ -79,9 +79,9 @@ inline bool w102_vram_q8_loan_enabled() noexcept {
 
 inline int64_t w29_01_vmm_yield_max_chunks(bool w48_1sc_on, const char* env_val) noexcept {
     if (!w29_01_vmm_prefill_yield_enabled()) return 0;
-    // 480 x 2 MiB covers 320 -> 1280 MiB when the protected slot bounds allow it.
-    const int64_t def_chunks = w48_1sc_on ? 480 : 44;
-    const int64_t max_cap = w48_1sc_on ? 480 : 128;
+    // 768 x 2 MiB covers up to +1536 MiB temporary prefill yield on 64K-256K prompts when slot bounds allow.
+    const int64_t def_chunks = w48_1sc_on ? 768 : 44;
+    const int64_t max_cap = w48_1sc_on ? 768 : 128;
     int64_t req = def_chunks;
     if (env_val != nullptr && env_val[0] != '\0') {
         char* end = nullptr;

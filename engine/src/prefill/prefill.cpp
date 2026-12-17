@@ -12458,12 +12458,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const size_t free_slots = std::min(
                 static_cast<size_t>(std::max(0, stage_n - reserved_cnt)),
                 max_pending > pending ? max_pending - pending : 0);
-            if (free_slots < 2 || staged >= grps[gi].u1 || gi + 1 >= grps.size()) return;
+            if (free_slots < 2) return;
+            // Find the earliest upcoming group (within 4 groups) that still has unstaged cold experts,
+            // so FP16 lookahead / predma does not suppress OCSR planning.
+            size_t g0 = gi;
+            const size_t g_lim = std::min(grps.size(), gi + 4);
+            while (g0 + 1 < g_lim && staged >= grps[g0].u1) ++g0;
+            if (g0 + 1 >= grps.size() || staged >= grps[g0].u1) return;
             std::array<core::OcsrExpert, 2 * MMQ_GROUP> cold{};
             std::array<uint8_t, 2 * MMQ_GROUP> cut_after{};
             size_t count = 0;
             bool next_group_waits = false;
-            for (size_t group = gi; group <= gi + 1; ++group) {
+            for (size_t group = g0; group <= g0 + 1; ++group) {
                 const auto& gp = grps[group];
                 if (gp.u1 < uniq.size() && ents[gp.j1 - 1].e == ents[gp.j1].e) return;
                 const size_t start = count;
@@ -12473,12 +12479,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // Same row-cost seed as the combo scheduler; host readiness is updated online.
                     const double cost_us = 80.0 + 0.6 * cnt[static_cast<size_t>(expert)];
                     compute_us += cost_us;
-                    if (v < staged || resident(expert)) continue;
-                    if (job_of[v] < 0 || predma_slot[static_cast<size_t>(expert)] >= 0 ||
-                        count >= free_slots || count >= cold.size())
+                    if (v < staged || resident(expert) || predma_slot[static_cast<size_t>(expert)] >= 0) continue;
+                    if (job_of[v] < 0 || count >= free_slots || count >= cold.size())
                         return;
                     const bool ready = m.stager->try_ready(job_of[v]);
-                    if (!ready && group == gi) return;
+                    if (!ready && group == g0) return;
                     next_group_waits |= !ready;
                     cold[count++] = {expert, ready ? 0.0 : ocsr_host_wait_us,
                                      static_cast<uint64_t>(lay.blob_bytes(l)), cost_us};
@@ -12496,8 +12501,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const bool split = plan.ends.size() > 1;
             ocsr.stats.record_decision(split);
             if (split) {
-                ocsr_cut_group = gi;
-                ocsr_end_group = gi + 1;
+                ocsr_cut_group = g0;
+                ocsr_end_group = g0 + 1;
             }
         };
 

@@ -80,6 +80,33 @@ void test_telemetry() {
     CHECK(snapshot.gpu_wait_p95_us() == 8);
 }
 
+
+void test_decode_cpu_cold_miss_split_and_fallback() {
+    // 2 ready experts (0 us) + 2 pending NVMe experts (300 us), CPU compute 60 us each,
+    // thread-pool dispatch barrier fixed overhead 45 us, 0 PCIe bytes.
+    const std::vector<OcsrExpert> slow_io{
+        {10, 0.0, 0, 60.0},
+        {11, 0.0, 0, 60.0},
+        {12, 300.0, 0, 60.0},
+        {13, 300.0, 0, 60.0},
+    };
+    const std::vector<uint8_t> cut{0, 1, 0, 1};
+    const OcsrConfig cfg{45.0, 3000.0, 20.0, 2, 4};
+    const auto split_plan = plan_ocsr(slow_io, cfg, cut);
+    CHECK(split_plan.ends == (std::vector<size_t>{2, 4}));
+    CHECK(split_plan.makespan_us < split_plan.batch_makespan_us - 20.0);
+
+    // Fast page-cache hit (30 us): splitting pays 45 us extra barrier > 30 us overlap -> fallback to single batch.
+    const std::vector<OcsrExpert> fast_io{
+        {10, 0.0, 0, 60.0},
+        {11, 0.0, 0, 60.0},
+        {12, 30.0, 0, 60.0},
+        {13, 30.0, 0, 60.0},
+    };
+    const auto fb_plan = plan_ocsr(fast_io, cfg, cut);
+    CHECK(fb_plan.ends == (std::vector<size_t>{4}));
+}
+
 }  // namespace
 
 int main() {
@@ -88,5 +115,6 @@ int main() {
     test_slot_limit();
     test_accumulation_order();
     test_telemetry();
+    test_decode_cpu_cold_miss_split_and_fallback();
     return failures != 0;
 }

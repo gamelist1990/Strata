@@ -27,6 +27,7 @@ void test_w48_1sc_pre_evict_target() {
     assert(!pv::w48_pf_1sc_enabled("0"));
 
     assert(pv::prefill_pre_evict_target_mib(-1, 24576, false, true) == 1280);
+    assert(pv::prefill_pre_evict_target_mib(-1, 98304, false, true) == 1728);
     assert(pv::prefill_pre_evict_target_mib(-1, 14000, false, true) == 1120);
     assert(pv::prefill_pre_evict_target_mib(-1, 8192, false, true) == 1056);
     assert(pv::prefill_pre_evict_target_mib(-1, 8191, false, true) == 960);
