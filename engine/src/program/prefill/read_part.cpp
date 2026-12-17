@@ -168,10 +168,45 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             want_slots = strata::program::split_lend_slots(
                 ceil_slots, bytes_ceil, off, max_blob, wb);
         }
-        const int32_t new_first = strata::prefill::w42::clamped_loan_first_slot(ceil_slots, want_slots);
+        while ((want_slots <= 0 || want_slots > ceil_slots) && want_p > 32) {
+            want_p = std::max<int64_t>(32, want_p / 2);
+            if (!strata::prefill::Prefill::tail_matters(want_p, srcp != nullptr)) tail_p = -1;
+            const uint64_t wb = strata::prefill::Prefill::bytes_needed(
+                g, ss, want_p, srcp != nullptr, tail_p);
+            want_slots = strata::program::split_lend_slots(
+                ceil_slots, bytes_ceil, off, max_blob, wb);
+        }
+        int32_t new_first = strata::prefill::w42::clamped_loan_first_slot(ceil_slots, want_slots);
         if (new_first < 0) {
-            cerr = "prefill: borrowed slots do not fit below kvg.lo=" + std::to_string(ceil_slots);
-            return false;
+            // Co-read under extreme KV growth (e.g. 130K+ ctx shrinking kvg.lo=229):
+            // borrow all ceil_slots and spill remainder into temporary relayout_owned VRAM (keeping >= 256 MiB free).
+            size_t fb_sp = 0, tb_sp = 0;
+            const uint64_t free_b = (cudaMemGetInfo(&fb_sp, &tb_sp) == cudaSuccess) ? (uint64_t) fb_sp : 0;
+            const uint64_t reserve_b = 256ull << 20;
+            const uint64_t spill_avail = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+            const uint64_t total_avail = (uint64_t) std::max<int64_t>(0, bytes_ceil) + spill_avail;
+            bool found_spill = false;
+            int64_t w_try = cur_chunk;
+            while (w_try >= 32) {
+                int64_t t_try = cur_tail;
+                if (!strata::prefill::Prefill::tail_matters(w_try, srcp != nullptr)) t_try = -1;
+                const uint64_t wb = strata::prefill::Prefill::bytes_needed(
+                    g, ss, w_try, srcp != nullptr, t_try);
+                if (wb > 0 && wb <= total_avail) {
+                    want_p = w_try;
+                    tail_p = t_try;
+                    want_slots = std::max<int64_t>(0, ceil_slots);
+                    new_first = 0;
+                    found_spill = true;
+                    break;
+                }
+                if (w_try == 32) break;
+                w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
+            }
+            if (!found_spill) {
+                cerr = "prefill: borrowed slots do not fit below kvg.lo=" + std::to_string(ceil_slots);
+                return false;
+            }
         }
         const uint64_t new_bytes = off != nullptr
             ? (uint64_t) (off[ceil_slots] - off[new_first])

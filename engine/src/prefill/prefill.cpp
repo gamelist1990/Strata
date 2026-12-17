@@ -1911,6 +1911,7 @@ struct Prefill::Impl {
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
+    std::vector<void*> relayout_owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
 #ifdef STRATA_WITH_LOOP
@@ -2284,7 +2285,9 @@ void Prefill::release() {
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : impl_->cpu_wall)
         if (e) cudaEventDestroy(e);
-    for (void* p : impl_->owned) cudaFree(p);
+    for (void* p : impl_->relayout_owned) cudaFree(p);
+    impl_->relayout_owned.clear();
+        for (void* p : impl_->owned) cudaFree(p);
 }
 
 namespace {
@@ -3472,6 +3475,16 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
         return false;
     }
+    if (chunk == 0 && borrow == nullptr) {
+        if (!m.relayout_owned.empty()) {
+            const core::OnDevice on_r(m.device);
+            (void) cudaStreamSynchronize(m.cs);
+            for (void* p : m.relayout_owned) (void) cudaFree(p);
+            m.relayout_owned.clear();
+            m.T = 0; // force relayout on next prefill
+        }
+        return true;
+    }
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
@@ -3481,11 +3494,16 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout: the stream failed";
         return false;
     }
+    if (!m.relayout_owned.empty()) {
+        for (void* p : m.relayout_owned) (void) cudaFree(p);
+        m.relayout_owned.clear();
+    }
     bool ok = true;
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
-    o.owned = &m.owned;
+    o.spill = true;
+    o.owned = &m.relayout_owned;
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;   // STRATA_DEQUANT_SIDE

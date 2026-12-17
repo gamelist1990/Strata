@@ -1954,7 +1954,9 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                 }
                 return true;
             }
-            return refill_issue(p, e) && refill_wait(p, e);
+            const bool ok_rf = refill_issue(p, e) && refill_wait(p, e);
+            if (p.sp != nullptr) { std::string ign; (void) p.sp->relayout(0, nullptr, 0, ign); }
+            return ok_rf;
         };
         // #340: with several stages every stage's copies go out first (each card on its own link), then each is
         // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
@@ -2122,9 +2124,61 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                         tail_p = tail_for(want_p);
                         need_p = slots_for_ceil(want_p, tail_p);
                     }
+                    // Under extreme multi-slot KV growth (e.g. 2x 147K ctx on 8 GiB VRAM), step below 256 (128 -> 64 -> 32)
+                    while ((need_p <= 0 || need_p + g_lend_keep > cache_slots) && want_p > 32) {
+                        want_p = std::max<int64_t>(32, want_p / 2);
+                        tail_p = tail_for(want_p);
+                        need_p = slots_for_ceil(want_p, tail_p);
+                    }
+                    // Final fallback: relax g_lend_keep to 0 (allow lending up to all cache_slots temporarily)
                     if (need_p <= 0 || need_p + g_lend_keep > cache_slots) {
-                        e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
-                        return false;
+                        int64_t w_try = want_cut;
+                        while (w_try >= 32) {
+                            const int64_t t_try = tail_for(w_try);
+                            const int64_t n_try = slots_for_ceil(w_try, t_try);
+                            if (n_try > 0 && n_try <= cache_slots) {
+                                want_p = w_try;
+                                tail_p = t_try;
+                                need_p = n_try;
+                                break;
+                            }
+                            if (w_try == 32) break;
+                            w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
+                        }
+                    }
+                    if (need_p <= 0 || need_p > cache_slots) {
+                        // Extreme multi-slot KV growth (e.g. 2x 147K ctx with STRATA_KV_GROW_FLOOR=1):
+                        // cache_slots may be 1 while CUDA0 still has >1 GiB free VRAM. Spill remainder into
+                        // temporary relayout_owned VRAM (freed right after prefill), keeping >= 256 MiB free.
+                        size_t fb_sp = 0, tb_sp = 0;
+                        const uint64_t free_b = (cudaMemGetInfo(&fb_sp, &tb_sp) == cudaSuccess) ? (uint64_t) fb_sp : 0;
+                        const uint64_t reserve_b = 256ull << 20;
+                        const uint64_t spill_avail = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+                        const uint64_t* off_sp = p.cache->slot_offsets();
+                        const uint64_t max_b_sp = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+                        const uint64_t cache_b = (cache_slots > 0)
+                            ? (off_sp ? off_sp[cache_slots] : (uint64_t) cache_slots * max_b_sp)
+                            : 0;
+                        const uint64_t total_avail = cache_b + spill_avail;
+                        bool found_spill = false;
+                        int64_t w_try = want_cut;
+                        while (w_try >= 32) {
+                            const int64_t t_try = tail_for(w_try);
+                            const uint64_t nb_try = strata::prefill::Prefill::bytes_needed(g, *p.ses, w_try, srcp != nullptr, t_try);
+                            if (nb_try > 0 && nb_try <= total_avail) {
+                                want_p = w_try;
+                                tail_p = t_try;
+                                need_p = std::max<int64_t>(0, cache_slots);
+                                found_spill = true;
+                                break;
+                            }
+                            if (w_try == 32) break;
+                            w_try = (w_try > 256) ? std::max<int64_t>(256, w_try / 2 / 256 * 256) : std::max<int64_t>(32, w_try / 2);
+                        }
+                        if (!found_spill) {
+                            e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
+                            return false;
+                        }
                     }
                     if (want_p != want_cut)
                         std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: its "

@@ -28,6 +28,7 @@ inline int64_t split_lend_slots(int64_t slots, int64_t bytes, const uint64_t* of
     if (offsets != nullptr) {
         int64_t k = 0;
         while (k < slots && (uint64_t) (bytes - (int64_t) offsets[slots - k]) < need) ++k;
+        if (k == slots && (slots <= 0 || (uint64_t) (bytes - (int64_t) offsets[0]) < need)) return slots + 1;
         return k;
     }
     return max_blob == 0 ? 0 : (int64_t) ((need + max_blob - 1) / max_blob);
