@@ -1,4 +1,4 @@
-﻿#include "read_part.hpp"
+#include "read_part.hpp"
 #include "../generate_cli.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/conversation_snapshot.hpp"
