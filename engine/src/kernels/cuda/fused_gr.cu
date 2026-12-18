@@ -4822,6 +4822,28 @@ static bool hc_q8_sm80_fast() {
 #endif
 }
 
+// Wave 158: Turing (sm_75) default fast Q8_0 HC path for T=1..3 (when fused_gr_q8_wide is inactive).
+// Uses gr_down_q8_sm70_v2_kernel (-14.1% hc down) + gr_up_q8_split_v2_kernel (coalesced q8_load4blocks_warp),
+// 100% exact FP32 activation path; every env var (STRATA_TSUM / DOWN_MODE / UP_COLS / UP_MODE / PFS) overrides.
+static bool hc_q8_sm75_fast() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int ma = 0, mi = 0;
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          strata::sm75_default(ma, mi);
+        if (!good) (void) cudaGetLastError();
+        ok[dev] = good ? 1 : -1;
+    }
+    return ok[dev] > 0;
+#endif
+}
+
 static int hc_q8_bf16tc_mode() {
 #if defined(__HIPCC__)
     return 0;
@@ -4936,22 +4958,30 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     // (transposed butterfly + prefetched Q8_0 weights; beats BF16 HC across T=1..8 with 0 KLD loss on force_check.py).
     static const int ts_env = [] { const char* v = std::getenv("STRATA_TSUM"); return v ? std::atoi(v) : -1; }();
     static const int pfs_env = [] { const char* v = std::getenv("STRATA_GR_Q8_PFS"); return v ? std::atoi(v) : -1; }();
-    static const int down_mode = [] {
+    static const int down_mode_env = [] {
         const char* v = std::getenv("STRATA_GR_Q8_DOWN_MODE");
-        const int x = v ? std::atoi(v) : 0;
+        if (!v || !v[0]) return -1;
+        const int x = std::atoi(v);
         return (x == 1 || x == 2) ? x : 0;
     }();
-    static const int up_cols = [] {
+    static const int up_cols_env = [] {
         const char* v = std::getenv("STRATA_GR_Q8_UP_COLS");
-        const int x = v ? std::atoi(v) : 0;
+        if (!v || !v[0]) return -1;
+        const int x = std::atoi(v);
         return (x == 16 || x == 8 || x == 4 || x == 2) ? x : 0;
     }();
-    static const int up_mode = [] {
+    static const int up_mode_env = [] {
         const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
-        return (v && std::atoi(v) == 2) ? 2 : 1;
+        if (!v || !v[0]) return -1;
+        return (std::atoi(v) == 2) ? 2 : 1;
     }();
-    const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
-    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+    const bool sm80_fast = hc_q8_sm80_fast();
+    const bool sm75_fast = !sm80_fast && hc_q8_sm75_fast();
+    const bool ts = (ts_env >= 0) ? (ts_env != 0) : (sm80_fast || sm75_fast);
+    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : sm80_fast;
+    const int down_mode = (down_mode_env >= 0) ? down_mode_env : (sm75_fast ? 2 : 0);
+    const int up_cols = (up_cols_env >= 0) ? up_cols_env : (sm75_fast ? 16 : 0);
+    const int up_mode = (up_mode_env >= 0) ? up_mode_env : (sm75_fast ? 2 : 1);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
     else if (ts) {
