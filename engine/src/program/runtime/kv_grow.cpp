@@ -209,7 +209,8 @@ bool Controller::kvg_ensure_session(const strata::core::SessionState* target_ss,
                     for (size_t r = 0; r < profile.size(); ++r)
                         rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
                     for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
+                        if (host_res[i] >= 0 && (host_res[i] < kvg.lo || host_res[i] >= kvg.top))
+                            cold.emplace_back(heat((int32_t) i), (int32_t) i);
                     std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
                     if (demote_ram) {
                         ram_cold.assign((size_t) g.n_layers, {});
@@ -227,6 +228,18 @@ bool Controller::kvg_ensure_session(const strata::core::SessionState* target_ss,
                 if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                     const int64_t layer = oi / g.n_expert;
                     int32_t vi = -1;
+                    // Wave 159: Discard cold candidates whose slots have since been reclaimed into [kvg.lo, kvg.top)
+                    // or already evicted, so hot experts from [kvg.lo, kvg.top) can replace the globally coldest
+                    // surviving resident in [0, kvg.lo) U [kvg.top, slots).
+                    while (!cold.empty()) {
+                        const int32_t cand = cold.back().second;
+                        const int32_t cs = host_res[(size_t) cand];
+                        if (cs < 0 || (cs >= kvg.lo && cs < kvg.top)) {
+                            cold.pop_back();
+                            continue;
+                        }
+                        break;
+                    }
                     if (!cold.empty() && cold.back().first < heat(oi)) {
                         vi = cold.back().second;
                         const int32_t vs = host_res[(size_t) vi];
@@ -242,6 +255,7 @@ bool Controller::kvg_ensure_session(const strata::core::SessionState* target_ss,
                                 cold.pop_back();
                                 host_res[(size_t) oi] = vs;
                                 host_res[(size_t) vi] = strata::core::kNotResident;
+                                owner[(size_t) vs] = oi;
                                 ++moved;
                             }
                         }

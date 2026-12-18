@@ -99,10 +99,10 @@ inline int64_t w29_01_vmm_yield_max_chunks() noexcept {
 inline int64_t w67_vmm_yield_min_tokens() noexcept {
     static const int64_t v = [] {
         const char* e = std::getenv("STRATA_W67_VMM_YIELD_MIN_TOKENS");
-        if (e == nullptr || e[0] == '\0') return (int64_t) 2560;
+        if (e == nullptr || e[0] == '\0') return (int64_t) 2048;
         char* end = nullptr;
         const long long parsed = std::strtoll(e, &end, 10);
-        return (end != e && *end == '\0' && parsed >= 0) ? (int64_t) parsed : (int64_t) 2560;
+        return (end != e && *end == '\0' && parsed >= 0) ? (int64_t) parsed : (int64_t) 2048;
     }();
     return v;
 }

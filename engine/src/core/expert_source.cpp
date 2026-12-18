@@ -4877,10 +4877,13 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
             mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
-        // W105 + W112-C + W113-B: Do not over-evict warmed experts post-prefill when MemAvailable >= 2.0 GiB
-        // and pswpout did not rise — only reclaim strictly-cold pages if MemFree < 384 MiB (target 448 MiB).
+        // W105 + W112-C + W113-B + Wave 159: Do not evict warmed GGUF experts from page cache when
+        // MemAvailable >= 3.0 GiB and pswpout did not rise (Linux normally keeps MemFree ~190-250 MiB
+        // while holding gigabytes in buff/cache; blind 512 MiB evictions cause 5-12 GB NVMe re-reads).
         if (mem_pre.valid_meminfo && !pswpout_rose && mem_pre.mem_available_bytes >= (2048ull << 20)) {
-            if (mem_pre.mem_free_bytes < (384ull << 20)) {
+            if (mem_pre.mem_available_bytes >= (3072ull << 20) && mem_pre.mem_free_bytes >= (128ull << 20)) {
+                evict_cap = 0;
+            } else if (mem_pre.mem_free_bytes < (384ull << 20)) {
                 evict_cap = (448ull << 20) - mem_pre.mem_free_bytes;
             } else {
                 evict_cap = 0;

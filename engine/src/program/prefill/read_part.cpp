@@ -366,11 +366,24 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                 (kvg.on && kvg.from_cache) ? (int64_t) kvg.lo : (int64_t) xcache.slots();
             const int64_t borrow_ceil =
                 (!o.no_prefill_borrow && lend_first >= 0) ? (int64_t) lend_first : (int64_t) xcache.slots();
-            const int64_t safe_ceil_slot = std::min<int64_t>(kvg_ceil, borrow_ceil);
+            int64_t safe_ceil_slot = std::min<int64_t>(kvg_ceil, borrow_ceil);
             const bool long_context = prompt_tokens >= 14000 || safe_ceil_slot < 1800;
             const int64_t floor_frac_slot = safe_ceil_slot / (long_context ? 4 : 2);
-            const int64_t safe_floor_slot = std::max<int64_t>(
+            int64_t safe_floor_slot = std::max<int64_t>(
                 long_context || (kvg.on && kvg.from_cache) ? kvg.floor : 0, floor_frac_slot);
+            // Wave 159: When K/V grew below kvg.top and the prefill loan was clamped below kvg.lo,
+            // [kvg.top, xcache.slots()) is strictly above both K/V and the prefill loan AND holds
+            // the coldest slots in the cache. Yielding from [kvg.top, xcache.slots()) instead of
+            // [safe_floor_slot, safe_ceil_slot) gives layer-major ~2-3x more VRAM for larger
+            // super-chunks while leaving the hottest experts below lend_first untouched in VRAM.
+            if (kvg.on && kvg.from_cache && kvg.lo < kvg.top &&
+                (o.no_prefill_borrow || lend_first < kvg.lo) &&
+                xcache.prefill_yielded_vmm_chunks() == 0 &&
+                kvg.top < (int64_t) xcache.slots() &&
+                ((int64_t) xcache.slots() - kvg.top) > std::max<int64_t>(0, safe_ceil_slot - safe_floor_slot)) {
+                safe_floor_slot = kvg.top;
+                safe_ceil_slot = (int64_t) xcache.slots();
+            }
             const uint64_t gran = strata::core::vmm_granularity();
             const int64_t c_floor = (gran > 0 && safe_floor_slot < safe_ceil_slot)
                 ? (int64_t) ((xcache.slot_offset(safe_floor_slot) + gran - 1) / gran)
@@ -1497,7 +1510,15 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
                 batch.kv_ctl.kvg_flush_spare();
                 (void) strata::core::conversation_park_vram_release_all();
             },
-            [&]() -> int64_t { return kvg.on && kvg.from_cache ? kvg.lo : -1; }};
+            [&]() -> int64_t {
+                if (!kvg.on || !kvg.from_cache) return -1;
+                const uint64_t gran = strata::core::vmm_granularity();
+                if (gran > 0 && kvg.top < (int64_t) xcache.slots()) {
+                    const int64_t top_c = (int64_t) ((xcache.slot_offset(kvg.top) + gran - 1) / gran);
+                    if (xcache.prefill_yielded_c_lo() >= top_c) return -1;
+                }
+                return kvg.lo;
+            }};
         if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
         if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
         bool run_ok;
