@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/frontier_ocsr.hpp"
 #include "strata/prefill/w42_pf_experts.hpp"
 #include "strata/core/startup_load_opt.hpp"
 #include "strata/core/solo_parity_recovery_policy.hpp"
@@ -4876,10 +4877,13 @@ uint64_t FileExpertSource::evict_cold_prefill_pages(uint64_t* hot_protected_out)
         }
         evict_cap = strata::core::w31_02::compute_pclock_evict_cap(
             mem_pre.mem_available_bytes, mem_pre.mem_free_bytes, mem_pre.valid_meminfo, pswpout_rose, w31_cfg);
-        // W105 + W112-C + W113-B: Do not over-evict warmed experts post-prefill when MemAvailable >= 2.0 GiB
-        // and pswpout did not rise — only reclaim strictly-cold pages if MemFree < 384 MiB (target 448 MiB).
+        // W105 + W112-C + W113-B + Wave 159: Do not evict warmed GGUF experts from page cache when
+        // MemAvailable >= 3.0 GiB and pswpout did not rise (Linux normally keeps MemFree ~190-250 MiB
+        // while holding gigabytes in buff/cache; blind 512 MiB evictions cause 5-12 GB NVMe re-reads).
         if (mem_pre.valid_meminfo && !pswpout_rose && mem_pre.mem_available_bytes >= (2048ull << 20)) {
-            if (mem_pre.mem_free_bytes < (384ull << 20)) {
+            if (mem_pre.mem_available_bytes >= (3072ull << 20) && mem_pre.mem_free_bytes >= (128ull << 20)) {
+                evict_cap = 0;
+            } else if (mem_pre.mem_free_bytes < (384ull << 20)) {
                 evict_cap = (448ull << 20) - mem_pre.mem_free_bytes;
             } else {
                 evict_cap = 0;
@@ -10657,6 +10661,54 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (uint8_t& s : mstate) if (s == 1) s = 2;
                 cold_r_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
                 d.ms_cold_wait += cold_r_ms;
+            } else if (npend > 0) {
+                static const bool ocsr_dec_on = [] {
+                    const char* v = std::getenv("STRATA_FRONTIER_OCSR");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (ocsr_dec_on) {
+                    static thread_local std::vector<strata::core::OcsrExpert> ocsr_ex;
+                    static thread_local std::vector<uint8_t> ocsr_cut;
+                    ocsr_ex.clear();
+                    ocsr_cut.clear();
+                    const double avg_io_us = d.cold_layers > 0
+                        ? std::clamp((d.ms_cold_r / (double) d.cold_layers) * 1000.0, 40.0, 4000.0)
+                        : 250.0;
+                    const double per_tok_us = (d.cold_ready > 0 && d.ms_cold_cr > 0.0)
+                        ? std::clamp((d.ms_cold_cr / (double) d.cold_ready) * 1000.0, 15.0, 600.0)
+                        : 45.0;
+                    size_t n_ready = 0;
+                    for (size_t q = 0; q < miss.size(); ++q) {
+                        if (mstate[q] == 0) {
+                            ocsr_ex.push_back({(int32_t) miss[q], 0.0, 0, per_tok_us});
+                            ++n_ready;
+                        }
+                    }
+                    for (size_t q = 0; q < miss.size(); ++q) {
+                        if (mstate[q] == 1) {
+                            ocsr_ex.push_back({(int32_t) miss[q], avg_io_us, 0, per_tok_us});
+                        }
+                    }
+                    if (n_ready > 0 && ocsr_ex.size() > n_ready) {
+                        ocsr_cut.assign(ocsr_ex.size(), 0);
+                        ocsr_cut[n_ready - 1] = 1;
+                        ocsr_cut.back() = 1;
+                        // Fixed overhead models the extra thread-pool barrier/wakeup when splitting.
+                        const strata::core::OcsrConfig cfg{45.0, 3000.0, 20.0, 2, ocsr_ex.size()};
+                        const auto plan = strata::core::plan_ocsr(ocsr_ex, cfg, ocsr_cut);
+                        ++d.ocsr_decisions;
+                        if (plan.ends.size() > 1) {
+                            ++d.ocsr_splits;
+                        } else {
+                            ++d.ocsr_fallbacks;
+                            d.src->prefetch_end();
+                            for (uint8_t& st : mstate) if (st == 1) st = 0;
+                            cold_r_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
+                            d.ms_cold_wait += cold_r_ms;
+                            npend = 0;
+                        }
+                    }
+                }
             }
         }
     }

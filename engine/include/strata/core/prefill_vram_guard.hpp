@@ -238,7 +238,7 @@ inline bool w48_pf_1sc_enabled() noexcept {
 }
 
 inline int64_t w67_1sc_mid_prompt_tokens_min() noexcept {
-    static const int64_t v = read_env_i64("STRATA_W67_1SC_MIN_TOKENS", 8192);
+    static const int64_t v = read_env_i64("STRATA_W67_1SC_MIN_TOKENS", 2560);
     return v;
 }
 
@@ -255,6 +255,11 @@ inline int64_t prefill_pre_evict_target_mib(int64_t floor_mib, int64_t prompt_to
                                             bool w48_1sc_on) {
     const int64_t eff_floor = effective_prefill_floor_mib(floor_mib);
     const bool w102_on = w102_vram_q8_loan_enabled();
+    if (w48_1sc_on && prompt_tokens >= 65536) {
+        // Wave 152: For 64K-256K prompts, temporarily yield more VMM expert cache (reclaimed after prefill)
+        // so Layer-Major super-chunks stay large (32K-48K) instead of fragmenting into 11-16 small passes.
+        return eff_floor + (w102_on ? 1408 : 1280);
+    }
     if (w48_1sc_on && prompt_tokens >= kPrefill1ScPromptTokensMin) {
         // W102: +32 MiB temporary prefill-only VMM loan headroom (1280 MiB) so 32K reliably selects R in VRAM-Q8.
         return eff_floor + (w102_on ? (kPrefillPreEvictHeadroomW48_1ScMib + 32) : kPrefillPreEvictHeadroomW48_1ScMib);
@@ -264,7 +269,7 @@ inline int64_t prefill_pre_evict_target_mib(int64_t floor_mib, int64_t prompt_to
         return eff_floor + 800;
     }
     if (w48_1sc_on && prompt_tokens >= w67_1sc_mid_prompt_tokens_min()) {
-        return eff_floor + 736; // W70: 1,056 MiB (eff_floor + 736) for 8K..24K -> R in VRAM-Q8 without over-evicting!
+        return eff_floor + (prompt_tokens < 8192 ? 640 : 736);
     }
     if (prompt_tokens >= 2048 || co_read) {
         const int64_t headroom = strata::prefill::w28_02_2superchunk_enabled()

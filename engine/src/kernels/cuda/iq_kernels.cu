@@ -1751,10 +1751,19 @@ template<> struct Split<10> {   // Q2_K: exact same operations & order as vec_do
         const block_q2_K* b = (const block_q2_K*) vbq + kbx;
         const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
         const uint8_t* q = b->qs + 32 * n;
+        const bool aligned4 = (((uintptr_t) q) & 3u) == 0u;
         W r;
+        if (aligned4) {
+            const int* __restrict__ q4 = reinterpret_cast<const int*>(q);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) r.q[k] = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
-        const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
+            for (int k = 0; k < 8; ++k) r.q[k] = (q4[k] >> shift) & 0x03030303;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) r.q[k] = (get_int_b2(q, k) >> shift) & 0x03030303;
+        }
+        const uint16_t sc16 = *(const uint16_t*) (b->scales + 2 * iqs);
+        const uint8_t sc0 = (uint8_t) (sc16 & 0xFFu);
+        const uint8_t sc1 = (uint8_t) (sc16 >> 8);
         r.s0 = (int) (sc0 & 0x0F); r.m0 = (int) (sc0 >> 4);
         r.s1 = (int) (sc1 & 0x0F); r.m1 = (int) (sc1 >> 4);
         r.dm = b->dm;
@@ -1776,8 +1785,54 @@ template<> struct Split<10> {   // Q2_K: exact same operations & order as vec_do
         const float d8 = __low2float(bq8_1[iqs].ds);
         return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
     }
+    // Dual-row shared activation load + shared sumu0/sumu1 (-50% LDS.32, -25% dp4a, 0-ULP identical).
+    __device__ static void apply2(const W& r0, const W& r1, const block_q8_1* __restrict__ bq8_1, int iqs,
+                                  float& out0, float& out1) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int s0a = 0, s1a = 0, s0b = 0, s1b = 0;
+        int sumu0 = 0, sumu1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int uk0 = u[k];
+            const int uk1 = u[k + 4];
+            s0a   = ggml_cuda_dp4a(r0.q[k],     uk0, s0a);
+            s0b   = ggml_cuda_dp4a(r1.q[k],     uk0, s0b);
+            sumu0 = ggml_cuda_dp4a(0x01010101,  uk0, sumu0);
+            s1a   = ggml_cuda_dp4a(r0.q[k + 4], uk1, s1a);
+            s1b   = ggml_cuda_dp4a(r1.q[k + 4], uk1, s1b);
+            sumu1 = ggml_cuda_dp4a(0x01010101,  uk1, sumu1);
+        }
+        const int sumi0 = s0a * r0.s0 + s1a * r0.s1;
+        const int sumu_a = sumu0 * r0.m0 + sumu1 * r0.m1;
+        const int sumi1 = s0b * r1.s0 + s1b * r1.s1;
+        const int sumu_b = sumu0 * r1.m0 + sumu1 * r1.m1;
+        const float2 dm0 = __half22float2(r0.dm);
+        const float2 dm1 = __half22float2(r1.dm);
+        const float d8 = __low2float(bq8_1[iqs].ds);
+        out0 = d8 * (dm0.x * (float) sumi0 - dm0.y * (float) sumu_a);
+        out1 = d8 * (dm1.x * (float) sumi1 - dm1.y * (float) sumu_b);
+    }
 };
+template<> inline constexpr bool kHasApply2<10> = true;
 template<> inline constexpr bool kSplit<11> = true;
+__device__ __forceinline__ void q3_k_load32(const uint8_t* __restrict__ p, bool aligned4, uint32_t (&dst)[8]) {
+    if (aligned4) {
+        const uint32_t* __restrict__ p4 = reinterpret_cast<const uint32_t*>(p);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[k] = p4[k];
+    } else {
+        const uint32_t u0 = *(const uint16_t*) p;
+        const uint32_t* __restrict__ p4 = reinterpret_cast<const uint32_t*>(p + 2);
+        uint32_t w[7];
+#pragma unroll
+        for (int k = 0; k < 7; ++k) w[k] = p4[k];
+        const uint32_t u1 = *(const uint16_t*) (p + 30);
+        dst[0] = u0 | (w[0] << 16);
+#pragma unroll
+        for (int k = 1; k < 7; ++k) dst[k] = (w[k - 1] >> 16) | (w[k] << 16);
+        dst[7] = (w[6] >> 16) | (u1 << 16);
+    }
+}
 template<> struct Split<11> {   // Q3_K: exact same operations & order as vec_dot_q3_K_q8_1
     struct W { int w[8]; int s0, s1; float d; };
     template<bool STAGE_GRID = false>
@@ -1785,15 +1840,24 @@ template<> struct Split<11> {   // Q3_K: exact same operations & order as vec_do
         const block_q3_K* b = (const block_q3_K*) vbq + kbx;
         const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
         const uint8_t* q = b->qs + 32 * n;
+        const bool aligned4 = (((uintptr_t) b) & 3u) == 0u;
+        uint32_t qv[8], hv[8];
+        q3_k_load32(q, aligned4, qv);
+        q3_k_load32(b->hmask, aligned4, hv);
         W r;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const uint32_t ql = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
-            const uint32_t hm = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+            const uint32_t ql = (qv[k] >> shift) & 0x03030303u;
+            const uint32_t hm = (hv[k] >> iqs) & 0x01010101u;
             r.w[k] = __vsub4((int) (ql | (hm << 2)), 0x04040404);
         }
-        r.s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
-        r.s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
+        // Branchless 2x u16 scale decode (100% identical to q3_k_scale_at(b->scales, 2*iqs + {0,1}))
+        const uint16_t lo16 = *(const uint16_t*) (b->scales + ((iqs & 3) << 1));
+        const uint16_t hi16 = *(const uint16_t*) (b->scales + 8 + ((iqs & 1) << 1));
+        const int lo_sh = (iqs & 4);
+        const int hi_sh = (iqs & 6);
+        r.s0 = (int) (((lo16 >> lo_sh) & 0xFu) | (((hi16 >> hi_sh) & 3u) << 4)) - 32;
+        r.s1 = (int) ((((lo16 >> 8) >> lo_sh) & 0xFu) | ((((hi16 >> 8) >> hi_sh) & 3u) << 4)) - 32;
         r.d = __half2float(b->d);
         return r;
     }
@@ -1807,7 +1871,26 @@ template<> struct Split<11> {   // Q3_K: exact same operations & order as vec_do
         }
         return r.d * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * r.s0 + sumi1 * r.s1);
     }
+    // Dual-row shared activation load + interleaved __dp4a pipeline (halves LDS.32 traffic, 0-ULP identical).
+    __device__ static void apply2(const W& r0, const W& r1, const block_q8_1* __restrict__ bq8_1, int iqs,
+                                  float& out0, float& out1) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int s0a = 0, s1a = 0, s0b = 0, s1b = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int uk0 = u[k];
+            const int uk1 = u[k + 4];
+            s0a = ggml_cuda_dp4a(r0.w[k], uk0, s0a);
+            s0b = ggml_cuda_dp4a(r1.w[k], uk0, s0b);
+            s1a = ggml_cuda_dp4a(r0.w[k + 4], uk1, s1a);
+            s1b = ggml_cuda_dp4a(r1.w[k + 4], uk1, s1b);
+        }
+        const float d8 = __low2float(bq8_1[iqs].ds);
+        out0 = r0.d * d8 * (float) (s0a * r0.s0 + s1a * r0.s1);
+        out1 = r1.d * d8 * (float) (s0b * r1.s0 + s1b * r1.s1);
+    }
 };
+template<> inline constexpr bool kHasApply2<11> = true;
 template<> inline constexpr bool kSplit<14> = true;
 template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_dot_q6_K_q8_1
     struct W { int vi[QR6_K]; int sc[QR6_K]; float d; };
@@ -8313,7 +8396,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const char* v = std::getenv("STRATA_LDS_NT8");
             return v == nullptr || v[0] == '\0' || v[0] != '0';
         }();
-        const bool gu_nt8_type = (L.gu_type == 8 || L.gu_type == 12 || L.gu_type == 13 ||
+        const bool gu_nt8_type = (L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
 #ifdef STRATA_Q6K_EXPERTS
                                   L.gu_type == 14 ||
 #endif
@@ -8456,6 +8539,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
         switch (L.gu_type) {
             case 8:  STRATA_GU_FUSED_PDL_S16_NT8(8); break;
+            case 10: STRATA_GU_FUSED_PDL_S16_NT8(10); break;
+            case 11: STRATA_GU_FUSED_PDL_S16_NT8(11); break;
             case 12: STRATA_GU_FUSED_PDL_S16_NT8(12); break;
             case 13: STRATA_GU_FUSED_PDL_S16_NT8(13); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -8471,6 +8556,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else if (use_gu_nt8) {
         switch (L.gu_type) {
             case 8:  STRATA_GU_FUSED_PDL_NT8(8); break;
+            case 10: STRATA_GU_FUSED_PDL_NT8(10); break;
+            case 11: STRATA_GU_FUSED_PDL_NT8(11); break;
             case 12: STRATA_GU_FUSED_PDL_NT8(12); break;
             case 13: STRATA_GU_FUSED_PDL_NT8(13); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -8686,7 +8773,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const char* v = std::getenv("STRATA_LDS_NT8");
             return v == nullptr || v[0] == '\0' || v[0] != '0';
         }();
-        const bool dn_nt8_type = (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 ||
+        const bool dn_nt8_type = (L.d_type == 8 || L.d_type == 10 || L.d_type == 11 || L.d_type == 12 || L.d_type == 13 ||
 #ifdef STRATA_Q6K_EXPERTS
                                   L.d_type == 14 ||
 #endif
@@ -8788,6 +8875,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else if (use_dn_nt8) {
         switch (L.d_type) {
             case 8:  STRATA_DOWN_LDS_PDL_NT8(8); break;
+            case 10: STRATA_DOWN_LDS_PDL_NT8(10); break;
+            case 11: STRATA_DOWN_LDS_PDL_NT8(11); break;
             case 12: STRATA_DOWN_LDS_PDL_NT8(12); break;
             case 13: STRATA_DOWN_LDS_PDL_NT8(13); break;
 #ifdef STRATA_Q6K_EXPERTS

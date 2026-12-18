@@ -5,6 +5,7 @@
 #include "../decode/pipeline_windows.hpp"
 #include "../generate_cli.hpp"
 #include "../runtime/generate_helpers.hpp"
+#include "../runtime/kv_runtime.hpp"
 #include "../startup/weight_stages.hpp"
 #include "strata/core/adapt_exchange_guard.hpp"
 #include "strata/core/async_swap_pipeline.hpp"
@@ -60,6 +61,7 @@ struct AdaptiveTierController {
     core::ArenaExpertSource& arena_src;
     core::ExpertSource*& srcp;
     core::ExpertCache& xcache;
+    const kv_runtime::State& kvg;
     std::unique_ptr<core::RemoteExpertOpt>& remote_opt;
     core::PeerExperts& peer;
     helpers::Drive& drive;

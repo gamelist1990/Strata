@@ -701,6 +701,7 @@ struct ExpertDispatch {
     std::vector<strata::kernels::cpu::NativeFmt> zc_fmt;   ///< mode 3: the per-job layouts of the zero-copy experts
     int64_t cold_zc = 0;                                    ///< mode 3: experts computed from the mapping directly
     int64_t cold_layers = 0, cold_pending = 0, cold_ready = 0, cold_batches = 0;
+    int64_t ocsr_decisions = 0, ocsr_splits = 0, ocsr_fallbacks = 0;
     double ms_cold_r = 0, ms_cold_cr = 0, ms_cold_cc = 0, ms_cold_wait = 0, ms_cold_hide = 0;
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.

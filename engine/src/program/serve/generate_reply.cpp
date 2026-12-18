@@ -1865,6 +1865,19 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
         cp.cold_batches = c.cold_batches; cp.ms_cold_r = c.ms_cold_r; cp.ms_cold_cr = c.ms_cold_cr;
         cp.ms_cold_cc = c.ms_cold_cc; cp.ms_cold_wait = c.ms_cold_wait; cp.ms_cold_hide = c.ms_cold_hide;
     }
+    if (batch_context.dispatch.ocsr_decisions > 0) {
+        static int64_t prev_ocsr_dec = 0, prev_ocsr_spl = 0, prev_ocsr_fb = 0;
+        const strata::core::ExpertDispatch& c = batch_context.dispatch;
+        if (c.ocsr_decisions > prev_ocsr_dec) {
+            std::fprintf(stderr, "strata serve: ocsr_decode: decisions=%lld splits=%lld fallbacks=%lld\n",
+                         (long long) (c.ocsr_decisions - prev_ocsr_dec),
+                         (long long) (c.ocsr_splits - prev_ocsr_spl),
+                         (long long) (c.ocsr_fallbacks - prev_ocsr_fb));
+            prev_ocsr_dec = c.ocsr_decisions;
+            prev_ocsr_spl = c.ocsr_splits;
+            prev_ocsr_fb = c.ocsr_fallbacks;
+        }
+    }
     // STRATA_SPLIT_TIMING: where each verify stage's host time went, cumulative per window since the start
     // (waiting for its GPU to ring a layer, the CPU pool and plan per layer, staging the window)
     if (static const bool st_timing = std::getenv("STRATA_SPLIT_TIMING") != nullptr; st_timing)

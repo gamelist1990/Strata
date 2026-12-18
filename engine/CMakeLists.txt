@@ -730,6 +730,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(run_manifest_test PRIVATE include)
   add_test(NAME run_manifest_test COMMAND run_manifest_test)
 
+  add_executable(frontier_ocsr_test tests/core/frontier_ocsr_test.cpp)
+  target_include_directories(frontier_ocsr_test PRIVATE include)
+  target_link_libraries(frontier_ocsr_test PRIVATE Threads::Threads)
+  add_test(NAME frontier_ocsr_test COMMAND frontier_ocsr_test)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)

@@ -1,8 +1,8 @@
 // tests/test_w48_pf_1sc.cpp
 // Pure C++17 host unit tests for W48-PF-1SC-STEPS (Rule #795 clean, 0 CUDA runtime deps, 100% 0-ULP):
-//   1. prefill_pre_evict_target_mib >= 24K -> 1,120 MiB (STRATA_W48_PF_1SC=1 default ON; =0 -> 768 MiB)
-//   2. w29_01_vmm_yield_max_chunks 44 -> 192 chunks (384 MiB) for 1-superchunk (S=32768 / 28672)
-//   3. Hard floor invariant >= 240 MiB (kW48Prefill1ScHardFloorMib == 260)
+//   1. Prefill eviction targets for 2.5K, 8K, 14K and 24K, with the W48 kill switch.
+//   2. Temporary VMM yield covers the target deficit within the protected slot bounds.
+//   3. The effective prefill floor clamps legacy positive settings to at least 320 MiB.
 //   4. STRATA_W48_PF_QSA_2SLOT=1 default ON (< 1 MiB 2-slot ping-pong pinned)
 //   5. PrefillWarmer MemFree < 640 MiB stop guard (warmer_mem_free_ok_w48)
 
@@ -26,14 +26,13 @@ void test_w48_1sc_pre_evict_target() {
     assert(pv::w48_pf_1sc_enabled("1"));
     assert(!pv::w48_pf_1sc_enabled("0"));
 
-    // >= 24K (24576) unlocks 1,120 MiB when W48_PF_1SC=1
-    assert(pv::prefill_pre_evict_target_mib(-1, 24576, false, true) == 1120);
-    assert(pv::prefill_pre_evict_target_mib(-1, 28672, false, true) == 1120);
-    assert(pv::prefill_pre_evict_target_mib(-1, 32768, false, true) == 1120);
-
-    // < 24K stays at 768 MiB (W28 2-superchunk)
-    assert(pv::prefill_pre_evict_target_mib(-1, 24575, false, true) == 768);
-    assert(pv::prefill_pre_evict_target_mib(-1, 16384, false, true) == 768);
+    assert(pv::prefill_pre_evict_target_mib(-1, 24576, false, true) == 1280);
+    assert(pv::prefill_pre_evict_target_mib(-1, 98304, false, true) == 1728);
+    assert(pv::prefill_pre_evict_target_mib(-1, 14000, false, true) == 1120);
+    assert(pv::prefill_pre_evict_target_mib(-1, 8192, false, true) == 1056);
+    assert(pv::prefill_pre_evict_target_mib(-1, 8191, false, true) == 960);
+    assert(pv::prefill_pre_evict_target_mib(-1, 2560, false, true) == 960);
+    assert(pv::prefill_pre_evict_target_mib(-1, 2559, false, true) == 768);
     assert(pv::prefill_pre_evict_target_mib(-1, 2048, true, true) == 768);
 
     // Kill-switch W48_PF_1SC=0 reverts >= 24K back to 768 MiB
@@ -42,24 +41,28 @@ void test_w48_1sc_pre_evict_target() {
 }
 
 void test_w48_vmm_yield_max_chunks() {
-    assert(w29::w29_01_vmm_yield_max_chunks(true, nullptr) == 192);
-    assert(w29::w29_01_vmm_yield_max_chunks(true, "") == 192);
+    assert(w29::w29_01_vmm_yield_max_chunks(true, nullptr) == 480);
+    assert(w29::w29_01_vmm_yield_max_chunks(true, "") == 480);
     assert(w29::w29_01_vmm_yield_max_chunks(true, "192") == 192);
-    assert(w29::w29_01_vmm_yield_max_chunks(true, "300") == 256);
+    assert(w29::w29_01_vmm_yield_max_chunks(true, "600") == 480);
     assert(w29::w29_01_vmm_yield_max_chunks(false, nullptr) == 44);
     assert(w29::w29_01_vmm_yield_max_chunks(false, "200") == 128);
 
-    // 740 MiB -> 1120 MiB deficit = 380 MiB = 190 x 2 MiB chunks <= 192 max
-    constexpr uint64_t kGran = 2ULL << 20;
-    const int64_t need = w29::compute_w29_01_vmm_yield_chunks(
-        740ULL << 20, 1120ULL << 20, 256, 0, kGran, 31276,
-        w29::w29_01_vmm_yield_max_chunks(true, nullptr));
-    assert(need == 190);
+    constexpr uint64_t kGran = 2 * pv::kMiB;
+    const auto cap = w29::w29_01_vmm_yield_max_chunks(true, nullptr);
+    const auto min_tokens = w29::w67_vmm_yield_min_tokens();
+    assert(w29::compute_w29_01_vmm_yield_chunks(
+        459 * pv::kMiB, 960 * pv::kMiB, 480, 0, kGran, 7466, cap, min_tokens) == 251);
+    assert(w29::compute_w29_01_vmm_yield_chunks(
+        459 * pv::kMiB, 1280 * pv::kMiB, 480, 0, kGran, 32768, cap, min_tokens) == 411);
+    assert(w29::compute_w29_01_vmm_yield_chunks(
+        459 * pv::kMiB, 1280 * pv::kMiB, 350, 0, kGran, 32768, cap, min_tokens) == 350);
+    assert(w29::compute_w29_01_vmm_yield_chunks(
+        459 * pv::kMiB, 960 * pv::kMiB, 480, 0, kGran, 2559, cap, min_tokens) == 0);
 }
 
 void test_w48_hard_floor_and_qsa_2slot() {
-    static_assert(w42::kW48Prefill1ScHardFloorMib == 260);
-    static_assert(w42::kW48Prefill1ScHardFloorMib >= 240);
+    assert(pv::effective_prefill_floor_mib(w42::kW48Prefill1ScHardFloorMib) == 320);
     static_assert(w42::kW46PrefillHardFloorMib == 512);
 
     assert(w42::qsa_2slot_enabled(nullptr));
