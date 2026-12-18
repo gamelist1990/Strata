@@ -22,7 +22,7 @@ ServeAdaptRuntime::ServeAdaptRuntime(ServeRunner& runner)
       adapt_ctl{
           .o = r.o, .g = r.g, .multi_gpu = r.multi_gpu, .stages = r.stages, .stage_of = r.stage_of,
           .profile_loaded = r.profile_loaded, .src = r.src, .arena_src = r.arena_src, .srcp = r.srcp,
-          .xcache = r.xcache, .remote_opt = r.remote_opt, .peer = r.peer, .drive = r.drive,
+          .xcache = r.xcache, .kvg = r.kvg, .remote_opt = r.remote_opt, .peer = r.peer, .drive = r.drive,
           .helper_holds = r.helper_holds, .host_res = r.host_res,
           .ram_adapt2 = r.ram_adapt2, .markov_pred = markov_pred,
           .telem_async_enabled = telem_async_enabled, .telem_cfg = telem_cfg,

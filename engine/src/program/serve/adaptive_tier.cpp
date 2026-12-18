@@ -338,6 +338,81 @@ void AdaptiveTierController::a_pick() {
     const float eff_a_cross_cap = vram_live_tuner.effective_cross_cap_frac(nu_cfg.cross_cap_frac);
     const float eff_a_cross_margin = vram_live_tuner.effective_cross_margin(nu_cfg.cross_margin);
     if (eff_a_cap <= 0) return;
+
+    // Wave 160: Async empty-slot refill for VMM-restored slots (e.g. W29-01 post-prefill restore).
+    // Promotes hottest RAM-resident experts (`src.has_resident`, zero NVMe I/O, zero D2H exchange)
+    // directly into unoccupied mapped VRAM slots via the battle-tested async SwapIn/slot-table path.
+    if (!multi_gpu && !a_arena && src.complement_ready() && xcache.slots() > 0 &&
+        xcache.vmm_range() != nullptr && !a_res.empty()) {
+        const int64_t nslots = (int64_t) xcache.slots();
+        std::vector<uint8_t> occ((size_t) nslots, 0);
+        for (int32_t s : a_res) {
+            if (s >= 0 && s < nslots) occ[(size_t) s] = 1;
+        }
+        const auto* vmm = xcache.vmm_range();
+        const uint64_t gran = strata::core::vmm_granularity();
+        std::vector<int64_t> empty_slots;
+        for (int64_t s = 0; s < nslots; ++s) {
+            if (occ[(size_t) s]) continue;
+            if (kvg.on && kvg.from_cache && s >= kvg.lo && s < kvg.top) continue;
+            if (gran > 0) {
+                const uint64_t b0 = xcache.slot_offset(s);
+                const uint64_t b1 = xcache.slot_offset(s + 1);
+                if (b1 <= b0) continue;
+                const int64_t c0 = (int64_t) (b0 / gran);
+                const int64_t c1 = (int64_t) ((b1 - 1) / gran);
+                if (c0 < 0 || c1 >= vmm->chunks()) continue;
+                bool all_mapped = true;
+                for (int64_t c = c0; c <= c1 && all_mapped; ++c) all_mapped = vmm->mapped(c);
+                if (!all_mapped) continue;
+            }
+            empty_slots.push_back(s);
+        }
+        if (!empty_slots.empty()) {
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const int64_t fill_budget = std::min<int64_t>(
+                (int64_t) empty_slots.size(),
+                std::min<int64_t>(a_cap, std::max<int64_t>(eff_a_cap, (int64_t) 24)));
+            struct FillCand { float u; int32_t l; int32_t e; };
+            std::vector<FillCand> fcands;
+            fcands.reserve((size_t) g.n_layers * 32);
+            for (int32_t l = 0; l < (int32_t) g.n_layers; ++l) {
+                if (nib::layer(l).on) continue;
+                const float* ul = a_usage.data() + (size_t) l * (size_t) g.n_expert;
+                const int32_t* rl = a_res.data() + (size_t) l * (size_t) g.n_expert;
+                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                    if (rl[e] >= 0) continue;
+                    if (!src.has_resident(l, e)) continue;
+                    if (helper_holds(l, e)) continue;
+                    fcands.push_back({ul[e], l, e});
+                }
+            }
+            std::sort(fcands.begin(), fcands.end(), [](const FillCand& a, const FillCand& b) {
+                if (a.u != b.u) return a.u > b.u;
+                if (a.l != b.l) return a.l < b.l;
+                return a.e < b.e;
+            });
+            std::vector<uint8_t> cand_used(fcands.size(), 0);
+            size_t head = 0;
+            for (int64_t s : empty_slots) {
+                if ((int64_t) aswaps.size() >= fill_budget) break;
+                const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+                while (head < fcands.size() && cand_used[head]) ++head;
+                for (size_t ci = head; ci < fcands.size(); ++ci) {
+                    if (cand_used[ci]) continue;
+                    const int32_t l = fcands[ci].l, e = fcands[ci].e;
+                    if (lay.blob_bytes(l) > room) continue;
+                    cand_used[ci] = 1;
+                    const int64_t q = (int64_t) aswaps.size();
+                    aswaps.push_back({l, -1, e, -1, (int32_t) s, 0, q, false, nullptr});
+                    break;
+                }
+                if (head >= fcands.size()) break;
+            }
+            if (!aswaps.empty()) return;
+        }
+    }
+
     if (nu_planner.enabled()) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         strata::core::NonUniformBudgetPlanner::BatchResidencyBoostView a_boost_view{};
@@ -731,6 +806,31 @@ bool AdaptiveTierController::adapt_tick(bool drain, bool count) {
             size_t k = 0;
             for (size_t i = 0; i < aswaps.size(); ++i) {
                 const ASwap w = aswaps[i];
+                if (w.out < 0) {
+                    // Wave 160: Fill-only into empty mapped VRAM slot (no eviction / no D2H exchange).
+                    const size_t in_i = (size_t) w.in_layer * (size_t) g.n_expert + (size_t) w.in;
+                    if (in_i >= host_res.size() || host_res[in_i] >= 0) continue;
+                    if (kvg.on && kvg.from_cache && w.slot >= kvg.lo && w.slot < kvg.top) continue;
+                    bool slot_busy = false;
+                    for (int32_t rs : host_res) {
+                        if (rs == w.slot) { slot_busy = true; break; }
+                    }
+                    if (slot_busy) continue;
+                    const auto* vmm = xcache.vmm_range();
+                    const uint64_t gran = strata::core::vmm_granularity();
+                    if (vmm != nullptr && gran > 0) {
+                        const uint64_t b0 = xcache.slot_offset(w.slot);
+                        const uint64_t b1 = xcache.slot_offset(w.slot + 1);
+                        if (b1 <= b0) continue;
+                        const int64_t c0 = (int64_t) (b0 / gran);
+                        const int64_t c1 = (int64_t) ((b1 - 1) / gran);
+                        bool mapped = (c0 >= 0 && c1 < vmm->chunks());
+                        for (int64_t c = c0; c <= c1 && mapped; ++c) mapped = vmm->mapped(c);
+                        if (!mapped) continue;
+                    }
+                    aswaps[k++] = w;
+                    continue;
+                }
                 const size_t out = (size_t) w.out_layer * g.n_expert + w.out;
                 if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
                 if (w.exchange && !src.stage_exchange_cross(w.in_layer, w.in, w.out_layer, w.out, w.j)) {
@@ -775,13 +875,16 @@ bool AdaptiveTierController::adapt_tick(bool drain, bool count) {
                     a_flip_patches.clear();
                     a_flip_patches.reserve(aswaps.size());
                     for (const ASwap& w : aswaps) {
+                        if (w.out < 0) continue;
                         const int32_t out_idx = (int32_t) (w.out_layer * g.n_expert + w.out);
                         a_flip_patches.push_back({out_idx, strata::core::kNotResident});
                         drive.d.res_dirty_idx.push_back(out_idx);
                     }
-                    if (a_slot_table.size() == host_res.size())
-                        (void) a_slot_table.apply_and_flip(a_flip_patches);
-                    drive.d.res_dirty = true;
+                    if (!a_flip_patches.empty()) {
+                        if (a_slot_table.size() == host_res.size())
+                            (void) a_slot_table.apply_and_flip(a_flip_patches);
+                        drive.d.res_dirty = true;
+                    }
                 } else if (res_upload() == cudaSuccess) {
                     drive.d.res_dirty = false;
                     drive.d.res_dirty_idx.clear();
