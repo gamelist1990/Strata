@@ -1061,10 +1061,18 @@ __device__ __forceinline__ uint32_t ptq1_s_group_q4(const block_ptq1_s* bq, cons
     return ptq1_s_digits4(packed, pow3[n]);
 }
 
+__device__ __forceinline__ uint32_t ptq1_s_to_signed4(const uint32_t q4) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    return (uint32_t) __vsub4((int) q4, 0x01010101);
+#else
+    return (((q4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+#endif
+}
+
 __device__ __forceinline__ float ptq1_s_group_dot(const uint32_t q4, const int u, const int code) {
-    const int sg = ggml_cuda_dp4a((int) q4, u, 0) - ggml_cuda_dp4a(0x01010101, u, 0);
-    const uint32_t x = q4 ^ 0x01010101u;
-    const int used = __popc((x | (x >> 1)) & 0x01010101u);
+    const uint32_t s4 = ptq1_s_to_signed4(q4);
+    const int sg = ggml_cuda_dp4a((int) s4, u, 0);
+    const int used = __popc(s4 & 0x01010101u);
     return ptq1_s_step_table[5 * code + used] * (float) sg;
 }
 
@@ -2114,8 +2122,9 @@ template<> struct Split<150> {
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint32_t x = r.q4[j] ^ 0x01010101u;
-            const int used = __popc((x | (x >> 1)) & 0x01010101u);
+            const uint32_t s4 = ptq1_s_to_signed4(r.q4[j]);
+            r.q4[j] = s4;
+            const int used = __popc(s4 & 0x01010101u);
             const int code = (st8 >> (2 * j)) & 3;
             r.step[j] = ptq1_s_step_table[5 * code + used];
         }
@@ -2129,7 +2138,7 @@ template<> struct Split<150> {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int u = get_int_b4(y.qs, j0 + j);
-            const int sg = ggml_cuda_dp4a((int) r.q4[j], u, 0) - ggml_cuda_dp4a(0x01010101, u, 0);
+            const int sg = ggml_cuda_dp4a((int) r.q4[j], u, 0);
             acc += r.step[j] * (float) sg;
         }
         return r.d * __low2float(y.ds) * acc;
@@ -3891,6 +3900,66 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 #endif
         q8_1_store(h, hq, i);
     }
+}
+
+// Fused SwiGLU + block-n_ff Hadamard (explicit-pre or explicit-post) + q8_1 quantization over active entries only
+// ([grp_start[0], grp_start[*n_groups])). Eliminates 2 kernel launches and 2 global memory passes of h per layer while
+// staying 0-ULP bitwise identical to swiglu_entries_kernel + hadamard_rows + quantize_q8_1_kernel.
+__global__ void swiglu_hadamard_q8_1_entries_kernel(const float* __restrict__ gate,
+                                                    const float* __restrict__ up,
+                                                    const int32_t* __restrict__ grp_start,
+                                                    const int32_t* __restrict__ n_groups,
+                                                    int n_ff,
+                                                    const float* __restrict__ signs,
+                                                    float scale, bool signs_after,
+                                                    block_q8_1* __restrict__ hq) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    extern __shared__ float hbuf[];
+    const int e0 = grp_start[0], e1 = grp_start[*n_groups];
+    const int e = e0 + (int) blockIdx.x;
+    if (e >= e1) return;
+    const int n = blockDim.x;
+    const int i = threadIdx.x;
+    const long long idx = (long long) e * n_ff + i;
+    const float g = gate[idx];
+#if defined(__HIPCC__)
+    float v = (g / (1.0f + __expf(-g))) * up[idx];
+#else
+    float v = __fmul_rn(g / (1.0f + __expf(-g)), up[idx]);
+#endif
+    if (signs && !signs_after) v *= signs[i];
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#pragma unroll
+    for (int len = 1; len < 32; len <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, v, len);
+        v = (i & len) ? (other - v) : (v + other);
+    }
+    hbuf[i] = v;
+    for (int len = 32; len < n; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hbuf[i], c = hbuf[i + len];
+            hbuf[i] = a + c;
+            hbuf[i + len] = a - c;
+        }
+    }
+#else
+    hbuf[i] = v;
+    for (int len = 1; len < n; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hbuf[i], c = hbuf[i + len];
+            hbuf[i] = a + c;
+            hbuf[i + len] = a - c;
+        }
+    }
+#endif
+    __syncthreads();
+    float out = hbuf[i] * scale;
+    if (signs && signs_after) out *= signs[i];
+    q8_1_store(out, hq, idx);
 }
 
 // 147-verify (STRATA_GU_SWIGLU=1): native_gu_multi_kernel's 16-lane gate and up rows, SwiGLU and the q8_1 blocks in ONE
@@ -7189,6 +7258,16 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                     for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
                     for (int k = lane; k < nb * F::ipb; k += 32) {
                         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        if constexpr (TG == 150) {
+                            const auto sw0 = Split<150>::load(w0, kbx, iqs);
+                            const auto sw1 = Split<150>::load(w1, kbx, iqs);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                s0[j] += Split<150>::apply(sw0, xk, iqs);
+                                s1[j] += Split<150>::apply(sw1, xk, iqs);
+                            }
+                        } else {
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
@@ -7196,6 +7275,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                             const float b = DotG<TG, SG>::f(w1, xk, kbx, iqs, sgrid);
                             s0[j] += a;
                             s1[j] += b;
+                        }
                         }
                     }
 #pragma unroll
@@ -8918,8 +8998,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool sw_v1 = v1;
 #endif
-    // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
-    if (sw_v1 || L.had_block > 0) {
+    // APR: Hadamard-folded down weights take the rotated h; when had_block == n_ff (e.g. Pack of Pups 512),
+    // fuse SwiGLU + Hadamard + q8_1 quantize into one launch over active entries only.
+    if (!sw_v1 && L.had_block > 0 && L.had_block == L.n_ff && L.had_block >= 32 && L.had_block <= 1024 && (L.had_block & (L.had_block - 1)) == 0) {
+        const float hscale = 1.0f / std::sqrt((float) L.had_block);
+        swiglu_hadamard_q8_1_entries_kernel<<<(unsigned) cap_entries, (unsigned) L.had_block,
+                                              (size_t) L.had_block * sizeof(float), s>>>(
+            gate, up, grp_start, n_groups, (int) L.n_ff, L.d_signs, hscale, L.had_signs_after, hq);
+    } else if (sw_v1 || L.had_block > 0) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         if (L.had_block > 0)   // APR: the down weights are Hadamard-folded, so is their input (in place, every entry row)
             hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s, L.had_signs_after);
@@ -8979,7 +9065,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                                   L.d_type == 14 ||
 #endif
-                                  L.d_type == 18 || L.d_type == 20 || L.d_type == 21 || L.d_type == 23);
+                                  L.d_type == 18 || L.d_type == 20 || L.d_type == 21 || L.d_type == 23 || L.d_type == 150);
 #if !defined(__HIPCC__)
         const bool use_dn_nt8 = lds_nt8_dn_on && cap_entries > 4 && L.n_ff <= 1024 && dn_nt8_type && !strata::core::halo_q4_fast();
         const bool use_dn_nt4_sm75 = use_dn_nt8 && sm75_iq_is_sm75() && cap_entries <= 64;
@@ -9088,6 +9174,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 20: STRATA_DOWN_LDS_PDL_NT8(20); break;
             case 21: STRATA_DOWN_LDS_PDL_NT8(21); break;
             case 23: STRATA_DOWN_LDS_PDL_NT8(23); break;
+            case 150: STRATA_DOWN_LDS_PDL_NT8(150); break;
             default: break;
         }
         } else {
