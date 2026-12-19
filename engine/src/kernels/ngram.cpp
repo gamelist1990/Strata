@@ -218,6 +218,39 @@ void nvfp4_row_dequant(const uint8_t* row, float scale, float* out160) {
     }
 }
 
+void ptq1_0_row_dequant(const uint8_t* row, float /*scale*/, float* out) {
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const size_t stages[3] = {32, 16, 8};
+    for (int b = 0; b < PLE_HEAD_DIM / 128; ++b) {
+        const uint8_t* blk = row + (size_t) b * 28;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk + 26, 2);
+        const float d = f32_from_f16(dbits);
+        float* y = out + b * 128;
+        int o = 0;
+        size_t j = 0;
+        for (size_t st = 0; st < 3; ++st) {
+            const size_t c = stages[st];
+            for (; j + c <= 24; j += c) {
+                for (size_t nn = 0; nn < 5; ++nn) {
+                    for (size_t m = 0; m < c; ++m) {
+                        const uint8_t v = (uint8_t) (blk[j + m] * pow3[nn]);
+                        const int16_t xi = ((uint16_t) v * 3) >> 8;
+                        y[o++] = (float) (xi - 1) * d;
+                    }
+                }
+            }
+        }
+        for (size_t nn = 0; nn < 4; ++nn) {
+            for (size_t h = 0; h < 2; ++h) {
+                const uint8_t v = (uint8_t) (blk[24 + h] * pow3[nn]);
+                const int16_t xi = ((uint16_t) v * 3) >> 8;
+                y[o++] = (float) (xi - 1) * d;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // THE FORMAT TABLE (see PleFormatInfo). One entry per table type; the block formats decode 5 blocks of 32.
 namespace {
@@ -229,6 +262,7 @@ void dequant_iq4_nl(const uint8_t* row, float, float* out160) { iq4nl_dequant_ro
 void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequant_row(row, scale, out160); }
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
+void dequant_ptq1_0(const uint8_t* row, float scale, float* out) { ptq1_0_row_dequant(row, scale, out); }
 
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
@@ -245,6 +279,8 @@ const PleFormatInfo kPleFormats[] = {
     // NVFP4 x16 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local, tools/nvfp4_local_pack.py ple): 90-byte rows, I8 bytes marked
     // strata.ple.format = nvfp4x16 with strata.ple.scale. The tensor is [90, rows]: ne0 is the row's byte count.
     {PleFormat::NVFP4, "NVFP4", "I8", PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4},
+    // PTQ1_0 (LoyalAI Pack of Pups on q4_lite, PLE_HEAD_DIM = 128): 28-byte rows (128 ternary values + fp16 scale)
+    {PleFormat::PTQ1_0, "PTQ1_0", "PTQ1_0", PLE_ROW_BYTES_PTQ1_0, false, dequant_ptq1_0},
 };
 constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
 }  // namespace
@@ -390,7 +426,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // own GGUF), Q5_0 (#296: OrcaRouter's GGUF), or the FP8 table as shipped: I8 bytes marked strata.ple.format =
     // f8_e4m3 with strata.ple.scale (tools/ple_fp8_pack.py)
     const PleFormatInfo* fmt = nvfp4x16 ? &ple_format_info(PleFormat::NVFP4) : ple_format_for_type(t->type_name());
-    if (fmt == nullptr) {
+    if (fmt == nullptr || (fmt->id == PleFormat::PTQ1_0 && PLE_HEAD_DIM % 128 != 0)) {
         err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not " + ple_format_list();
         close();
         return false;

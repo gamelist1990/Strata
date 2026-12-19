@@ -133,6 +133,8 @@ inline const char* gguf_type_name(uint32_t t) {
         return "TQP6";
     case 149:
         return "TQP7";
+    case 150:
+        return "PTQ1_S";
     default:
         return "?";
     }
@@ -278,6 +280,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 149:
         elems = 128;
         bytes = 58;
+        return true;
+    case 150:
+        elems = 128;
+        bytes = 36;
         return true;
     default:
         return false;
@@ -551,6 +557,16 @@ private:
             t.type = c.read<uint32_t>();
             t.offset = c.read<uint64_t>();
             tensors_.push_back(std::move(t));
+        }
+        // LoyalAI Pack of Pups stores PTQ1_S with GGUF type id 146, which collides with Agention's TQK7 (146).
+        // Detect Pack-of-Pups GGUFs by prism.hadamard.sign_mode == "explicit-post" or general.file_type == 129
+        // and remap type 146 tensors to Strata's internal PTQ1_S id (150).
+        const MetaValue* sm = get("prism.hadamard.sign_mode");
+        const MetaValue* ft = get("general.file_type");
+        if ((sm != nullptr && sm->s == "explicit-post") || (ft != nullptr && ft->u == 129)) {
+            for (auto& t : tensors_) {
+                if (t.type == 146) t.type = 150;
+            }
         }
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
