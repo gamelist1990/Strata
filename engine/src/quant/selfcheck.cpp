@@ -57,6 +57,13 @@ std::vector<uint8_t> make_weights(Type t, int n, Rng& r) {
             case Type::IQ3_S: blk<block_iq3_s>(row, i)->d = kH1; break;
             case Type::IQ1_S: blk<block_iq1_s>(row, i)->d = kH1; break;
             case Type::IQ4_XS: blk<block_iq4_xs>(row, i)->d = kH1; break;
+            case Type::PTQ1_0: blk<block_ptq1_0>(row, i)->d = kH1; break;
+            case Type::PTQ1_S: {
+                block_ptq1_s* b = blk<block_ptq1_s>(row, i);
+                b->d = kH1;
+                for (int j = 0; j < 8; ++j) b->st[j] = (uint8_t) (r.next() % 20);
+                break;
+            }
             case Type::IQ1_M: {   // the fp16 scale is spread over the top nibbles of the four 16-bit scale words: 0x3C00 = nibbles 0, 0, C, 3
                 uint16_t* sc = reinterpret_cast<uint16_t*>(blk<block_iq1_m>(row, i)->scales);
                 sc[0] = (uint16_t) ((sc[0] & 0x0FFF) | 0x0000);
@@ -104,6 +111,18 @@ std::vector<uint8_t> make_act(Type act, int n, Rng& r) {
 
 bool same_float(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0 || (a == b) || (a != a && b != b); }
 
+bool same_dot(Type w, float ref, float got) {
+    if (same_float(ref, got)) return true;
+    // PTQ1_S multiplies each 4-weight sub-group by a non-power-of-two FP32 constant from STRATA_PTQ1_S_STEP_TABLE,
+    // so SIMD 8-lane FMA + tree8 reduction differs from scalar sequential sum by a few ULPs even when block scales are 1.0.
+    if (w == Type::PTQ1_S) {
+        const float diff = ref > got ? ref - got : got - ref;
+        const float mag = ref > 0 ? ref : -ref;
+        return diff <= 1e-5f * (mag > 1.0f ? mag : 1.0f);
+    }
+    return false;
+}
+
 bool check_dot(const DotKernel& k, std::string* why) {
     const TypeInfo* ti = type_info(k.weight);
     const TypeInfo* ai = type_info(k.act);
@@ -119,7 +138,7 @@ bool check_dot(const DotKernel& k, std::string* why) {
             float ref = 0.f, got = 0.f;
             dot_ref(k.weight, n, &ref, w.data(), a.data());
             k.fn(n, &got, w.data(), a.data());
-            if (!same_float(ref, got)) {
+            if (!same_dot(k.weight, ref, got)) {
                 if (why) {
                     char buf[160];
                     std::snprintf(buf, sizeof buf, "%s: n=%d reference %.9g (%08x) kernel %.9g (%08x)", k.name, n, ref, f32_to_bits(ref), got,

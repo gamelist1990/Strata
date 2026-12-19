@@ -629,6 +629,81 @@ void dequant_iq4_xs(const block_iq4_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
     }
 }
 
+void dequant_ptq1_0(const block_ptq1_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    assert(k % QK_PTQ1_0 == 0);
+    const int64_t nb = k / QK_PTQ1_0;
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const size_t stages[3] = {32, 16, 8};
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(x[i].d);
+        float* out = y + i * QK_PTQ1_0;
+        int o = 0;
+        size_t j = 0;
+        for (size_t st = 0; st < 3; ++st) {
+            const size_t c = stages[st];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t nn = 0; nn < 5; ++nn) {
+                    for (size_t m = 0; m < c; ++m) {
+                        const uint8_t v = (uint8_t) (x[i].qs[j + m] * pow3[nn]);
+                        const int16_t xi = ((uint16_t) v * 3) >> 8;
+                        out[o++] = (float) (xi - 1) * d;
+                    }
+                }
+            }
+        }
+        for (size_t nn = 0; nn < 4; ++nn) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                const uint8_t v = (uint8_t) (x[i].qh[h] * pow3[nn]);
+                const int16_t xi = ((uint16_t) v * 3) >> 8;
+                out[o++] = (float) (xi - 1) * d;
+            }
+        }
+    }
+}
+
+void dequant_ptq1_s(const block_ptq1_s* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    assert(k % QK_PTQ1_S == 0);
+    const int64_t nb = k / QK_PTQ1_S;
+    static const float step_table[20] = { STRATA_PTQ1_S_STEP_TABLE };
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const size_t stages[3] = {32, 16, 8};
+
+    for (int64_t i = 0; i < nb; ++i) {
+        int8_t q[QK_PTQ1_S];
+        int o = 0;
+        size_t j = 0;
+        for (size_t st = 0; st < 3; ++st) {
+            const size_t c = stages[st];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t nn = 0; nn < 5; ++nn) {
+                    for (size_t m = 0; m < c; ++m) {
+                        const uint8_t v = (uint8_t) (x[i].qs[j + m] * pow3[nn]);
+                        const int16_t xi = ((uint16_t) v * 3) >> 8;
+                        q[o++] = (int8_t) (xi - 1);
+                    }
+                }
+            }
+        }
+        for (size_t nn = 0; nn < 4; ++nn) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                const uint8_t v = (uint8_t) (x[i].qh[h] * pow3[nn]);
+                const int16_t xi = ((uint16_t) v * 3) >> 8;
+                q[o++] = (int8_t) (xi - 1);
+            }
+        }
+        const float d = fp16_to_fp32(x[i].d);
+        float* out = y + i * QK_PTQ1_S;
+        for (int g = 0; g < QK_PTQ1_S / 4; ++g) {
+            const int code = (x[i].st[g >> 2] >> (2 * (g & 3))) & 3;
+            int used = 0;
+            for (int e = 0; e < 4; ++e) used += (q[4 * g + e] != 0);
+            const float dm = d * step_table[5 * code + used];
+            for (int e = 0; e < 4; ++e) out[4 * g + e] = (float) q[4 * g + e] * dm;
+        }
+    }
+}
+
 }  // namespace
 
 bool can_dequant(Type t) noexcept {
@@ -655,6 +730,8 @@ bool can_dequant(Type t) noexcept {
     case Type::IQ1_M:
     case Type::IQ4_NL:
     case Type::IQ4_XS:
+    case Type::PTQ1_0:
+    case Type::PTQ1_S:
         return true;
         default: return false;
     }
@@ -684,6 +761,8 @@ bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     case Type::IQ1_M: dequant_iq1_m((const block_iq1_m*) src, dst, n); return true;
     case Type::IQ4_NL: dequant_iq4_nl((const block_iq4_nl*) src, dst, n); return true;
     case Type::IQ4_XS: dequant_iq4_xs((const block_iq4_xs*) src, dst, n); return true;
+    case Type::PTQ1_0: dequant_ptq1_0((const block_ptq1_0*) src, dst, n); return true;
+    case Type::PTQ1_S: dequant_ptq1_s((const block_ptq1_s*) src, dst, n); return true;
         default: return false;
     }
 }

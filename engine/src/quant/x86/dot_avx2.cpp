@@ -424,6 +424,70 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     *s = d2_::tree8(acc);
 }
 
+static inline __m256i ptq1_0_mul_u8(__m256i v, __m256i c) {
+    const __m256i mask = _mm256_set1_epi16(0x00FF);
+    const __m256i lo = _mm256_and_si256(_mm256_mullo_epi16(_mm256_and_si256(v, mask), c), mask);
+    const __m256i hi = _mm256_slli_epi16(_mm256_mullo_epi16(_mm256_srli_epi16(v, 8), c), 8);
+    return _mm256_or_si256(lo, hi);
+}
+
+static inline __m256i ptq1_0_trit(__m256i v) {
+    const __m256i mask = _mm256_set1_epi16(0x00FF);
+    const __m256i three = _mm256_set1_epi16(3);
+    const __m256i lo = _mm256_srli_epi16(_mm256_mullo_epi16(_mm256_and_si256(v, mask), three), 8);
+    const __m256i hi = _mm256_andnot_si256(mask, _mm256_mullo_epi16(_mm256_srli_epi16(v, 8), three));
+    return _mm256_or_si256(lo, hi);
+}
+
+void dot_ptq1_s_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    const int nb = n / QK_PTQ1_S;
+    const block_ptq1_s* STRATA_RESTRICT x = (const block_ptq1_s*) vx;
+    const block_q8_0*   STRATA_RESTRICT y = (const block_q8_0*)   vy;
+
+    static const float step_table[20] = { STRATA_PTQ1_S_STEP_TABLE };
+
+    const __m256i c0 = _mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3);
+    const __m256i c1 = _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27);
+    const __m256i c2 = _mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3);
+    const __m256i c3 = _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27);
+    const __m256i sh2 = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                         4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11);
+    const __m256i sh3 = _mm256_setr_epi8(4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11,
+                                         4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13);
+    const __m256i one8   = _mm256_set1_epi8(1);
+    const __m256i one16  = _mm256_set1_epi16(1);
+    const __m256i shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i three  = _mm256_set1_epi32(3);
+
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* STRATA_RESTRICT xb = (const uint8_t*) &x[i];
+        const __m128i a = _mm_loadu_si128((const __m128i*) xb);
+        const __m128i b = _mm_loadu_si128((const __m128i*) (xb + 12));
+        __m256i t[4];
+        t[0] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_broadcastsi128_si256(a), c0));
+        t[1] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_broadcastsi128_si256(a), c1));
+        t[2] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2), c2));
+        t[3] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3), c3));
+
+        const block_q8_0* STRATA_RESTRICT yb = &y[4 * i];
+        const float d0 = h2f(x[i].d);
+        for (int k = 0; k < 4; ++k) {
+            const __m256i yq = _mm256_loadu_si256((const __m256i*) yb[k].qs);
+            const __m256i s16 = _mm256_sub_epi16(_mm256_maddubs_epi16(t[k], yq), _mm256_maddubs_epi16(one8, yq));
+            const __m256i p   = _mm256_madd_epi16(s16, one16);
+            const __m256i nz   = _mm256_andnot_si256(_mm256_cmpeq_epi8(t[k], one8), one8);
+            const __m256i used = _mm256_madd_epi16(_mm256_maddubs_epi16(nz, one8), one16);
+            const uint32_t bits = (uint32_t) x[i].st[2 * k] | ((uint32_t) x[i].st[2 * k + 1] << 8);
+            const __m256i code = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) bits), shifts), three);
+            const __m256i idx  = _mm256_add_epi32(_mm256_add_epi32(code, _mm256_slli_epi32(code, 2)), used);
+            const __m256  m    = _mm256_i32gather_ps(step_table, idx, 4);
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(p), m), _mm256_set1_ps(d0 * h2f(yb[k].d)), acc);
+        }
+    }
+    *s = d2_::tree8(acc);
+}
+
 }  // namespace avx2
 
 namespace {
@@ -454,6 +518,7 @@ const DotKernel kTable[] = {
     ENTRY_OPT(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
     ENTRY(IQ3_S, Q8_K, iq3_s_q8_K),
     ENTRY_OPT(IQ4_XS, Q8_K, iq4_xs_q8_K),
+    ENTRY(PTQ1_S, Q8_0, ptq1_s_q8_0),
     {generic::dot_q2_0_q8_0_generic, Type::Q2_0, Type::Q8_0, Arith::Avx2, Isa::Scalar, "avx2_q2_0_generic"},
 };
 

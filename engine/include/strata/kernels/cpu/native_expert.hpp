@@ -50,7 +50,7 @@ struct NativeFmt {
     /// prism.hadamard (hadamard.hpp): the experts of this layer are stored in a rotated basis, and
     /// native_quant_act / native_quant_h apply y = H_block (signs * x) before quantizing.  had_block 0 = none.
     int had_block = 0;
-    bool had_gu = false, had_d = false;
+    bool had_gu = false, had_d = false, had_signs_after = false;
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
