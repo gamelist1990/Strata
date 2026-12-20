@@ -2132,28 +2132,33 @@ template<> inline constexpr bool kSplit<150> = true;
 template<> struct Split<150> {
     using W = Ptq1SLane;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    // Fast path for full-warp, 4-byte-aligned block_ptq1_s rows with pre-hoisted warp LUT (0 LSU step loads, 0 fallback code).
-    __device__ __forceinline__ static W load_aligned(const void* __restrict__ vbq, int kbx, int iqs, float lut) {
+    // Fast path for 4-byte-aligned block_ptq1_s rows with shared/L1 step LUT:
+    // 0 warp shuffles (eliminates ptxas CALL.REL.NOINC/WARPSYNC outlining), 0 POPC (uses full-rate dp4a).
+    __device__ __forceinline__ static W load_aligned(const void* __restrict__ vbq, int kbx, int iqs,
+                                                     const float* __restrict__ s_lut) {
         const uint32_t* __restrict__ w = (const uint32_t*) ((const block_ptq1_s*) vbq + kbx);
         W r;
-        const uint32_t u = __ldg(w + iqs);
-        const uint32_t w8_lane = (iqs == 0) ? __ldg(w + 8) : 0u;
-        const int base = (int) (threadIdx.x & 24);
-        const uint32_t w6 = __shfl_sync(0xFFFFFFFFu, u, base + 6);
-        const uint32_t w7 = __shfl_sync(0xFFFFFFFFu, u, base + 7);
-        const uint32_t w8 = __shfl_sync(0xFFFFFFFFu, w8_lane, base);
-        const uint32_t st8 = ((iqs < 4 ? w7 : w8) >> (8 * (iqs & 3))) & 0xFFu;
+        const uint32_t w6 = __ldg(w + 6);
+        const uint32_t w78 = __ldg(w + (iqs < 4 ? 7 : 8));
+        const uint32_t st8 = (w78 >> (8 * (iqs & 3))) & 0xFFu;
         r.d = __half2float(__ushort_as_half((uint16_t) (w6 >> 16)));
         const bool hi = (iqs >= 5);
         const bool i7 = (iqs == 7);
-        const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 4 : 0));
-        const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 5 : 1));
-        uint32_t p2 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 4 : 2));
-        uint32_t p3 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 5 : 3));
-        if (i7) {
-            const uint32_t hh = __byte_perm(w6, w6, 0x1010u);
-            p2 = hh;
-            p3 = hh;
+        const uint32_t p0 = __ldg(w + (hi ? 4 : 0));
+        const uint32_t p1 = __ldg(w + (hi ? 5 : 1));
+        uint32_t p2, p3;
+        if (hi) {
+            if (i7) {
+                const uint32_t hh = __byte_perm(w6, w6, 0x1010u);
+                p2 = hh;
+                p3 = hh;
+            } else {
+                p2 = p0;
+                p3 = p1;
+            }
+        } else {
+            p2 = __ldg(w + 2);
+            p3 = __ldg(w + 3);
         }
         static constexpr uint32_t kM[8] = {
             0x01010101u, 0x03030303u, 0x09090909u, 0x1B1B1B1Bu,
@@ -2171,9 +2176,9 @@ template<> struct Split<150> {
         r.q4[3] = ptq1_s_to_signed4(ptq1_s_digits4_2m(p3, m3_lo, m3_hi));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int used = __popc(r.q4[j] & 0x01010101u);
             const int code = (int) ((st8 >> (2 * j)) & 3u);
-            r.step[j] = __shfl_sync(0xFFFFFFFFu, lut, 5 * code + used);
+            const int idx = ggml_cuda_dp4a((int) (r.q4[j] & 0x01010101u), 0x01010101, 5 * code);
+            r.step[j] = s_lut[idx];
         }
         return r;
     }
@@ -2183,10 +2188,8 @@ template<> struct Split<150> {
                                              const uint32_t* __restrict__ = nullptr) {
         const block_ptq1_s* bq = (const block_ptq1_s*) vbq + kbx;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-        if (__activemask() == 0xFFFFFFFFu && (((uintptr_t) bq & 3u) == 0u)) {
-            const int lane = (int) (threadIdx.x & 31);
-            const float lut = (lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
-            return load_aligned(vbq, kbx, iqs, lut);
+        if (((uintptr_t) bq & 3u) == 0u) {
+            return load_aligned(vbq, kbx, iqs, ptq1_s_step_table);
         }
 #endif
         W r;
@@ -7169,7 +7172,7 @@ template<> struct GridOf<18> { using T = uint32_t; static constexpr int N = 256;
 template<> struct GridOf<21> { using T = uint32_t; static constexpr int N = 512; __device__ static const T* src() { return iq3s_grid; } };
 template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };   // IQ4_XS: no grid
 template<> struct GridOf<40> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };   // NVFP4: no grid
-template<> struct GridOf<150> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };  // PTQ1_S: no grid
+template<> struct GridOf<150> { using T = uint32_t; static constexpr int N = 20; __device__ static const T* src() { return (const T*) ptq1_s_step_table; } };  // PTQ1_S: 20-float step LUT in sgrid
 
 // SG = 1 (mode 6): the signs without byte-SIMD ops, which gfx906 lacks (strata_vcmpne4 / strata_vsub4 unpack to
 // ~12 word ops each).  m = the sign nibble as 0x00/0xff bytes; (g ^ m) is g or -g-1 per byte, so
@@ -7408,12 +7411,12 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                         float s0[NTC], s1[NTC];
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                        const float ptq_lut = (lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
+                        const float* s_ptq_lut = (const float*) sgrid;
                         for (int k = lane; k < nb * F::ipb; k += 32) {
                             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                             {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                                const auto sw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
+                                const auto sw0 = Split<150>::load_aligned(w0, kbx, iqs, s_ptq_lut);
 #else
                                 const auto sw0 = Split<150>::load(w0, kbx, iqs);
 #endif
@@ -7427,7 +7430,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                             }
                             {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                                const auto sw1 = Split<150>::load_aligned(w1, kbx, iqs, ptq_lut);
+                                const auto sw1 = Split<150>::load_aligned(w1, kbx, iqs, s_ptq_lut);
 #else
                                 const auto sw1 = Split<150>::load(w1, kbx, iqs);
 #endif
@@ -7574,7 +7577,7 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
-    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
+    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : (TD == 150) ? 20 : 1;
     __shared__ uint32_t sgrid[kGridN];
     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int ng = *n_groups;
@@ -7593,6 +7596,8 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
         for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
         sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
         sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+    } else if constexpr (TD == 150) {
+        if (tid < 20) ((float*) sgrid)[tid] = ptq1_s_step_table[tid];
     }
     const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
     const int n_items = nb * F::ipb;
@@ -7759,13 +7764,13 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                             }
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                            const float ptq_lut = (TD == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
+                            const float* s_ptq_lut = (const float*) sgrid;
                             for (int k = t16; k < n_items; k += 16) {
                                 const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                                 if constexpr (TD == 150) {
                                     {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                                        const auto rw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
+                                        const auto rw0 = Split<150>::load_aligned(w0, kbx, iqs, s_ptq_lut);
 #else
                                         const auto rw0 = Split<150>::load(w0, kbx, iqs);
 #endif
@@ -7779,7 +7784,7 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                                     }
                                     {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                                        const auto rw1 = Split<150>::load_aligned(w1, kbx, iqs, ptq_lut);
+                                        const auto rw1 = Split<150>::load_aligned(w1, kbx, iqs, s_ptq_lut);
 #else
                                         const auto rw1 = Split<150>::load(w1, kbx, iqs);
 #endif
@@ -7868,12 +7873,12 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
-                        const float ptq_lut = (TD == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
+                        const float* s_ptq_lut = (const float*) sgrid;
                         for (int k = t16; k < n_items; k += 16) {
                             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                             if constexpr (TD == 150) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                                const auto rw = Split<150>::load_aligned(w, kbx, iqs, ptq_lut);
+                                const auto rw = Split<150>::load_aligned(w, kbx, iqs, s_ptq_lut);
 #else
                                 const auto rw = Split<150>::load(w, kbx, iqs);
 #endif
@@ -7933,13 +7938,13 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                 float s0[NTC], s1[NTC];
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                const float ptq_lut = (TD == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
+                const float* s_ptq_lut = (const float*) sgrid;
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                     if constexpr (TD == 150) {
                         {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                            const auto rw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
+                            const auto rw0 = Split<150>::load_aligned(w0, kbx, iqs, s_ptq_lut);
 #else
                             const auto rw0 = Split<150>::load(w0, kbx, iqs);
 #endif
@@ -7953,7 +7958,7 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                         }
                         {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                            const auto rw1 = Split<150>::load_aligned(w1, kbx, iqs, ptq_lut);
+                            const auto rw1 = Split<150>::load_aligned(w1, kbx, iqs, s_ptq_lut);
 #else
                             const auto rw1 = Split<150>::load(w1, kbx, iqs);
 #endif
