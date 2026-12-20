@@ -39,12 +39,14 @@ const TypeInfo kTable[] = {
     {Type::Q1_0,    "q1_0",    QK1_0, sizeof(block_q1_0),      kQ80,          false, false},
     {Type::Q2_0,    "q2_0",    QK2_0, sizeof(block_q2_0),      kQ80,          true,  false},
     // the trellis types: 128 values a block, 2 + 4K bytes (2 + 8K for the pair layout); their rows are tq_cpu.hpp's
+    {Type::PTQ1_0,  "ptq1_0",  QK_PTQ1_0, sizeof(block_ptq1_0), kQ80,          false, false},
     {Type::TQ2_T,   "tq2_t",   128, 34,                        kQ80,          false, false},
     {Type::TQK6,    "tqk6",    128, 26,                        kQ80,          false, false},
     {Type::TQK7,    "tqk7",    128, 30,                        kQ80,          false, false},
     {Type::TQP5,    "tqp5",    128, 42,                        kQ80,          false, false},
     {Type::TQP6,    "tqp6",    128, 50,                        kQ80,          false, false},
     {Type::TQP7,    "tqp7",    128, 58,                        kQ80,          false, false},
+    {Type::PTQ1_S,  "ptq1_s",  QK_PTQ1_S, sizeof(block_ptq1_s), kQ80,          true,  false},
 };
 
 }  // namespace

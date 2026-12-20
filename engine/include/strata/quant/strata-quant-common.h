@@ -306,6 +306,31 @@ typedef struct {
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == 66, "block_tq2_0: 66 bytes per 256 values");
 
+// block_ptq1_0: Prism-private ternary, group 128 (24 B qs + 2 B qh + fp16 scale)
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5];
+    uint8_t qh[QK_PTQ1_0 / 64];
+    ggml_half d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == 28, "block_ptq1_0: 28 bytes per 128 values");
+
+// block_ptq1_s: LoyalAI Pack of Pups ternary, group 128 + 2-bit step code per 4 weights
+#define QK_PTQ1_S 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_S - 4 * QK_PTQ1_S / 64) / 5];
+    uint8_t qh[QK_PTQ1_S / 64];
+    ggml_half d;
+    uint8_t st[QK_PTQ1_S / 16];
+} block_ptq1_s;
+static_assert(sizeof(block_ptq1_s) == 36, "block_ptq1_s: 36 bytes per 128 values");
+
+#define STRATA_PTQ1_S_STEP_TABLE \
+    5.212848e-01f,  5.212848e-01f,  6.6149724e-01f, 7.236136e-01f,  7.606424e-01f,  \
+    8.9164203e-01f, 8.9164203e-01f, 9.2337936e-01f, 9.374395e-01f,  9.4582105e-01f, \
+    1.310256e+00f,  1.310256e+00f,  1.2193841e+00f, 1.1791264e+00f, 1.155128e+00f,  \
+    1.8389428e+00f, 1.8389428e+00f, 1.5932221e+00f, 1.4843639e+00f, 1.4194714e+00f
+
 // block_q2_K: 16 groups of 16: 4-bit scales and minimums, 2-bit values
 typedef struct {
     uint8_t scales[QK_K/16];

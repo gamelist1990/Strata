@@ -27,6 +27,7 @@ namespace strata::kernels::cpu {
 
 struct HadamardSpec {
     int block = 0;                                  ///< 0: no Hadamard-folded experts
+    bool signs_after = false;                       ///< false: H_b (s * x) ("explicit"); true: s * (H_b x) ("explicit-post")
     std::map<int, std::vector<float>> signs;        ///< width -> +1/-1 per input value (empty: identity signs)
     std::vector<uint8_t> roles;                     ///< per layer: bit 0 gate, bit 1 up, bit 2 down
     bool any() const { return block > 0; }
@@ -44,8 +45,8 @@ void hadamard_set(HadamardSpec h);
 /// until the next hadamard_set.
 const float* hadamard_signs(int width);
 
-/// In place: x[i] *= signs[i] (when signs is not null), then each block of `block` values -> H_block x / sqrt(block).
-/// `n` must be a multiple of `block`.
-void hadamard_rotate(float* x, int n, int block, const float* signs);
+/// In place: when signs_after is false, x[i] *= signs[i] then H_block x / sqrt(block); when signs_after is true,
+/// H_block x / sqrt(block) then x[i] *= signs[i].  `n` must be a multiple of `block`.
+void hadamard_rotate(float* x, int n, int block, const float* signs, bool signs_after = false);
 
 }  // namespace strata::kernels::cpu
