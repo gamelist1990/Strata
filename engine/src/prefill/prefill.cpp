@@ -9603,7 +9603,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
             if (!lay.native) continue;
             const auto& f = lay.fmt[(size_t) l];
-            if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
+            if ((f.had_gu || f.had_d) && mp.layer[(size_t) l]) { why = "an APR (Hadamard-folded) layer on MMQ"; return 0; }
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
         }
     }
@@ -12439,6 +12439,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
         int dq = -1;
+        const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
+        const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
+        const int had_block = lay.native ? lay.fmt[(size_t) l].had_block : 0;
+        const bool had_signs_after = lay.native && lay.fmt[(size_t) l].had_signs_after;
+        const float* had_sx = had_gu ? m.had_sx[(size_t) l] : nullptr;
+        const float* had_sh = had_d ? m.had_sh[(size_t) l] : nullptr;
+        if (fp16_l && had_gu) {
+            // Rotate all Sn unique token activations once per layer (8x fewer rows than rotating per-expert gathers).
+            strata::kernels::hadamard_rows_f16(lb.mixed_h, Sn, N, had_block, had_sx, cs, had_signs_after);
+        }
         const uint8_t* fz_blob[MMQ_GROUP] = {};
         int fz_rel[MMQ_GROUP] = {};
         int fz_nrel = 0, fz_wait = -1;
@@ -12599,6 +12609,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 pt.mark(kPfGemmGU, cs);
                 m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
                 swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
+                if (had_d) {
+                    strata::kernels::hadamard_rows_f16(m.Hh + o * kFF, nr, kFF, had_block, had_sh, cs, had_signs_after);
+                }
                 pt.mark(kPfGemmD, cs);
                 m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
                 if (j + 1 < gp.j1) continue;

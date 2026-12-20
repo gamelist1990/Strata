@@ -1023,7 +1023,17 @@ STRATA_TQP_FMT(149)
 // LoyalAI Pack of Pups PTQ1_S (internal id 150): 128 ternary values + 2-bit step per 4 weights.
 // ipb = 8, step = 1: each call consumes 16 elements (4 groups of 4 = half of a q8_1 block), so a 512-wide down row
 // (4 blocks x 8 = 32 calls) fills all 32 warp lanes with zero idle lanes, and a 2048-wide gate/up row runs 4 iters/lane.
-static __device__ __constant__ float ptq1_s_step_table[20] = { STRATA_PTQ1_S_STEP_TABLE };
+// Stored in read-only global/L1 cache (80 B = single 128 B cache line) rather than __constant__ so divergent per-lane
+// indices across the 20 entries serve in 1 L1 transaction instead of serializing in the Turing constant cache.
+static __device__ const float ptq1_s_step_table[20] = { STRATA_PTQ1_S_STEP_TABLE };
+
+__device__ __forceinline__ float ptq1_s_step_at(const int idx) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    return __ldg(&ptq1_s_step_table[idx]);
+#else
+    return ptq1_s_step_table[idx];
+#endif
+}
 
 __device__ __forceinline__ uint32_t ptq1_s_digits4(const uint32_t packed, const uint32_t pow3n) {
     uint32_t v_lo = (packed & 0xFFu) | ((packed & 0xFF00u) << 8);
@@ -1031,6 +1041,40 @@ __device__ __forceinline__ uint32_t ptq1_s_digits4(const uint32_t packed, const 
     v_lo = ((v_lo * pow3n) & 0x00FF00FFu) * 3u;
     v_hi = ((v_hi * pow3n) & 0x00FF00FFu) * 3u;
     return ((v_lo >> 8) & 0xFFu) | ((v_lo >> 16) & 0xFF00u) | ((v_hi << 8) & 0xFF0000u) | (v_hi & 0xFF000000u);
+}
+
+__device__ __forceinline__ void ptq1_s_load_iqs4(const block_ptq1_s* __restrict__ bq, const int iqs, uint32_t q4[4]) {
+    static constexpr uint32_t pow3[5] = { 1u, 3u, 9u, 27u, 81u };
+    if (iqs < 5) {
+        const uint32_t p3 = pow3[iqs];
+        uint32_t p0, p1, p2, p3v;
+        memcpy(&p0,  bq->qs + 0,  4);
+        memcpy(&p1,  bq->qs + 4,  4);
+        memcpy(&p2,  bq->qs + 8,  4);
+        memcpy(&p3v, bq->qs + 12, 4);
+        q4[0] = ptq1_s_digits4(p0,  p3);
+        q4[1] = ptq1_s_digits4(p1,  p3);
+        q4[2] = ptq1_s_digits4(p2,  p3);
+        q4[3] = ptq1_s_digits4(p3v, p3);
+    } else {
+        uint32_t p0, p1;
+        memcpy(&p0, bq->qs + 16, 4);
+        memcpy(&p1, bq->qs + 20, 4);
+        const uint32_t p3a = pow3[2 * (iqs - 5)];
+        q4[0] = ptq1_s_digits4(p0, p3a);
+        q4[1] = ptq1_s_digits4(p1, p3a);
+        if (iqs < 7) {
+            const uint32_t p3b = pow3[2 * (iqs - 5) + 1];
+            q4[2] = ptq1_s_digits4(p0, p3b);
+            q4[3] = ptq1_s_digits4(p1, p3b);
+        } else {
+            const uint32_t h0 = bq->qh[0], h1 = bq->qh[1];
+            q4[2] = (((h0 * 1u) & 0xFFu) * 3u >> 8) | ((((h1 * 1u) & 0xFFu) * 3u >> 8) << 8)
+                  | ((((h0 * 3u) & 0xFFu) * 3u >> 8) << 16) | ((((h1 * 3u) & 0xFFu) * 3u >> 8) << 24);
+            q4[3] = (((h0 * 9u) & 0xFFu) * 3u >> 8) | ((((h1 * 9u) & 0xFFu) * 3u >> 8) << 8)
+                  | ((((h0 * 27u) & 0xFFu) * 3u >> 8) << 16) | ((((h1 * 27u) & 0xFFu) * 3u >> 8) << 24);
+        }
+    }
 }
 
 __device__ __forceinline__ uint32_t ptq1_s_group_q4(const block_ptq1_s* bq, const int k, const int jg) {
@@ -1073,7 +1117,7 @@ __device__ __forceinline__ float ptq1_s_group_dot(const uint32_t q4, const int u
     const uint32_t s4 = ptq1_s_to_signed4(q4);
     const int sg = ggml_cuda_dp4a((int) s4, u, 0);
     const int used = __popc(s4 & 0x01010101u);
-    return ptq1_s_step_table[5 * code + used] * (float) sg;
+    return ptq1_s_step_at(5 * code + used) * (float) sg;
 }
 
 __device__ __forceinline__ float vec_dot_ptq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
@@ -1082,14 +1126,14 @@ __device__ __forceinline__ float vec_dot_ptq1_s_q8_1(const void* __restrict__ vb
     const int k = iqs >> 1;
     const int j0 = (iqs & 1) << 2;
     const uint8_t st8 = bq->st[iqs];
+    uint32_t q4[4];
+    ptq1_s_load_iqs4(bq, iqs, q4);
     float acc = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int jg = j0 + j;
-        const uint32_t q4 = ptq1_s_group_q4(bq, k, jg);
         const int code = (st8 >> (2 * j)) & 3;
-        const int u = get_int_b4(bq8_1[k].qs, jg);
-        acc += ptq1_s_group_dot(q4, u, code);
+        const int u = get_int_b4(bq8_1[k].qs, j0 + j);
+        acc += ptq1_s_group_dot(q4[j], u, code);
     }
     return __half2float(bq->d) * __low2float(bq8_1[k].ds) * acc;
 }
@@ -2082,51 +2126,17 @@ template<> struct Split<150> {
     __device__ __forceinline__ static W load(const void* __restrict__ vbq, int kbx, int iqs,
                                              const uint32_t* __restrict__ = nullptr) {
         const block_ptq1_s* bq = (const block_ptq1_s*) vbq + kbx;
-        const int k = iqs >> 1;
-        const int j0 = (iqs & 1) << 2;
         const uint8_t st8 = bq->st[iqs];
         W r;
         r.d = __half2float(bq->d);
-        if (k == 2 && j0 == 4) {
-            uint32_t p0, p1;
-            memcpy(&p0, bq->qs + 16, 4);
-            memcpy(&p1, bq->qs + 20, 4);
-            r.q4[0] = ptq1_s_digits4(p0, 1u);
-            r.q4[1] = ptq1_s_digits4(p1, 1u);
-            r.q4[2] = ptq1_s_digits4(p0, 3u);
-            r.q4[3] = ptq1_s_digits4(p1, 3u);
-        } else if (k == 3 && j0 == 0) {
-            uint32_t p0, p1;
-            memcpy(&p0, bq->qs + 16, 4);
-            memcpy(&p1, bq->qs + 20, 4);
-            r.q4[0] = ptq1_s_digits4(p0, 9u);
-            r.q4[1] = ptq1_s_digits4(p1, 9u);
-            r.q4[2] = ptq1_s_digits4(p0, 27u);
-            r.q4[3] = ptq1_s_digits4(p1, 27u);
-        } else if (k == 3 && j0 == 4) {
-            uint32_t p0, p1;
-            memcpy(&p0, bq->qs + 16, 4);
-            memcpy(&p1, bq->qs + 20, 4);
-            r.q4[0] = ptq1_s_digits4(p0, 81u);
-            r.q4[1] = ptq1_s_digits4(p1, 81u);
-            const uint32_t h0 = bq->qh[0], h1 = bq->qh[1];
-            r.q4[2] = (((h0 * 1u) & 0xFFu) * 3u >> 8) | ((((h1 * 1u) & 0xFFu) * 3u >> 8) << 8)
-                    | ((((h0 * 3u) & 0xFFu) * 3u >> 8) << 16) | ((((h1 * 3u) & 0xFFu) * 3u >> 8) << 24);
-            r.q4[3] = (((h0 * 9u) & 0xFFu) * 3u >> 8) | ((((h1 * 9u) & 0xFFu) * 3u >> 8) << 8)
-                    | ((((h0 * 27u) & 0xFFu) * 3u >> 8) << 16) | ((((h1 * 27u) & 0xFFu) * 3u >> 8) << 24);
-        } else {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                r.q4[j] = ptq1_s_group_q4(bq, k, j0 + j);
-            }
-        }
+        ptq1_s_load_iqs4(bq, iqs, r.q4);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t s4 = ptq1_s_to_signed4(r.q4[j]);
             r.q4[j] = s4;
             const int used = __popc(s4 & 0x01010101u);
             const int code = (st8 >> (2 * j)) & 3;
-            r.step[j] = ptq1_s_step_table[5 * code + used];
+            r.step[j] = ptq1_s_step_at(5 * code + used);
         }
         return r;
     }
@@ -4450,12 +4460,22 @@ __device__ void dq_ptq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         const int code = (bq->st[g >> 2] >> (2 * (g & 3))) & 3;
         const uint32_t x = q4 ^ 0x01010101u;
         const int used = __popc((x | (x >> 1)) & 0x01010101u);
-        const float dm = d * ptq1_s_step_table[5 * code + used];
+        const float dm = d * ptq1_s_step_at(5 * code + used);
         dst_t* out = yy + blk * 128 + 4 * g;
-        out[0] = cvt<dst_t>((float) ((int) (q4 & 0xFFu) - 1) * dm);
-        out[1] = cvt<dst_t>((float) ((int) ((q4 >> 8) & 0xFFu) - 1) * dm);
-        out[2] = cvt<dst_t>((float) ((int) ((q4 >> 16) & 0xFFu) - 1) * dm);
-        out[3] = cvt<dst_t>((float) ((int) ((q4 >> 24) & 0xFFu) - 1) * dm);
+        const float v0 = (float) ((int) (q4 & 0xFFu) - 1) * dm;
+        const float v1 = (float) ((int) ((q4 >> 8) & 0xFFu) - 1) * dm;
+        const float v2 = (float) ((int) ((q4 >> 16) & 0xFFu) - 1) * dm;
+        const float v3 = (float) ((int) ((q4 >> 24) & 0xFFu) - 1) * dm;
+        if constexpr (std::is_same<dst_t, half>::value) {
+            half2* out2 = reinterpret_cast<half2*>(out);
+            out2[0] = __float22half2_rn(make_float2(v0, v1));
+            out2[1] = __float22half2_rn(make_float2(v2, v3));
+        } else {
+            out[0] = cvt<dst_t>(v0);
+            out[1] = cvt<dst_t>(v1);
+            out[2] = cvt<dst_t>(v2);
+            out[3] = cvt<dst_t>(v3);
+        }
     }
 }
 
