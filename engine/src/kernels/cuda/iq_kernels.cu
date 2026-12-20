@@ -1035,12 +1035,24 @@ __device__ __forceinline__ float ptq1_s_step_at(const int idx) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t ptq1_s_digits4(const uint32_t packed, const uint32_t pow3n) {
+__device__ __forceinline__ uint32_t ptq1_s_digits4_2m(const uint32_t packed, const uint32_t m_lo, const uint32_t m_hi) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    uint32_t v_lo = __byte_perm(packed, 0u, 0x4140u);
+    uint32_t v_hi = __byte_perm(packed, 0u, 0x4342u);
+    v_lo = ((v_lo * m_lo) & 0x00FF00FFu) * 3u;
+    v_hi = ((v_hi * m_hi) & 0x00FF00FFu) * 3u;
+    return __byte_perm(v_lo, v_hi, 0x7531u);
+#else
     uint32_t v_lo = (packed & 0xFFu) | ((packed & 0xFF00u) << 8);
     uint32_t v_hi = ((packed >> 16) & 0xFFu) | ((packed >> 8) & 0xFF0000u);
-    v_lo = ((v_lo * pow3n) & 0x00FF00FFu) * 3u;
-    v_hi = ((v_hi * pow3n) & 0x00FF00FFu) * 3u;
+    v_lo = ((v_lo * m_lo) & 0x00FF00FFu) * 3u;
+    v_hi = ((v_hi * m_hi) & 0x00FF00FFu) * 3u;
     return ((v_lo >> 8) & 0xFFu) | ((v_lo >> 16) & 0xFF00u) | ((v_hi << 8) & 0xFF0000u) | (v_hi & 0xFF000000u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t ptq1_s_digits4(const uint32_t packed, const uint32_t pow3n) {
+    return ptq1_s_digits4_2m(packed, pow3n, pow3n);
 }
 
 __device__ __forceinline__ void ptq1_s_load_iqs4(const block_ptq1_s* __restrict__ bq, const int iqs, uint32_t q4[4]) {
@@ -1106,11 +1118,8 @@ __device__ __forceinline__ uint32_t ptq1_s_group_q4(const block_ptq1_s* bq, cons
 }
 
 __device__ __forceinline__ uint32_t ptq1_s_to_signed4(const uint32_t q4) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    return (uint32_t) __vsub4((int) q4, 0x01010101);
-#else
+    // Each byte of q4 is in {0, 1, 2}; subtract 1 per byte in 3 native INT32 ops (avoids Kepler-emulated __vsub4 PRMTs).
     return (((q4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
-#endif
 }
 
 __device__ __forceinline__ float ptq1_s_group_dot(const uint32_t q4, const int u, const int code) {
@@ -2122,12 +2131,66 @@ struct Ptq1SLane {
 template<> inline constexpr bool kSplit<150> = true;
 template<> struct Split<150> {
     using W = Ptq1SLane;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    // Fast path for full-warp, 4-byte-aligned block_ptq1_s rows with pre-hoisted warp LUT (0 LSU step loads, 0 fallback code).
+    __device__ __forceinline__ static W load_aligned(const void* __restrict__ vbq, int kbx, int iqs, float lut) {
+        const uint32_t* __restrict__ w = (const uint32_t*) ((const block_ptq1_s*) vbq + kbx);
+        W r;
+        const uint32_t u = __ldg(w + iqs);
+        const uint32_t w8_lane = (iqs == 0) ? __ldg(w + 8) : 0u;
+        const int base = (int) (threadIdx.x & 24);
+        const uint32_t w6 = __shfl_sync(0xFFFFFFFFu, u, base + 6);
+        const uint32_t w7 = __shfl_sync(0xFFFFFFFFu, u, base + 7);
+        const uint32_t w8 = __shfl_sync(0xFFFFFFFFu, w8_lane, base);
+        const uint32_t st8 = ((iqs < 4 ? w7 : w8) >> (8 * (iqs & 3))) & 0xFFu;
+        r.d = __half2float(__ushort_as_half((uint16_t) (w6 >> 16)));
+        const bool hi = (iqs >= 5);
+        const bool i7 = (iqs == 7);
+        const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 4 : 0));
+        const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 5 : 1));
+        uint32_t p2 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 4 : 2));
+        uint32_t p3 = __shfl_sync(0xFFFFFFFFu, u, base + (hi ? 5 : 3));
+        if (i7) {
+            const uint32_t hh = __byte_perm(w6, w6, 0x1010u);
+            p2 = hh;
+            p3 = hh;
+        }
+        static constexpr uint32_t kM[8] = {
+            0x01010101u, 0x03030303u, 0x09090909u, 0x1B1B1B1Bu,
+            0x51515151u, 0x03030301u, 0x1B1B1B09u, 0x09030151u
+        };
+        const uint32_t m = kM[iqs];
+        const uint32_t m01   =  m        & 0xFFu;
+        const uint32_t m2_lo = (m >> 8)  & 0xFFu;
+        const uint32_t m2_hi = (m >> 16) & 0xFFu;
+        const uint32_t m3_lo = (m >> 24) & 0xFFu;
+        const uint32_t m3_hi = i7 ? 27u : m2_lo;
+        r.q4[0] = ptq1_s_to_signed4(ptq1_s_digits4_2m(p0, m01,   m01));
+        r.q4[1] = ptq1_s_to_signed4(ptq1_s_digits4_2m(p1, m01,   m01));
+        r.q4[2] = ptq1_s_to_signed4(ptq1_s_digits4_2m(p2, m2_lo, m2_hi));
+        r.q4[3] = ptq1_s_to_signed4(ptq1_s_digits4_2m(p3, m3_lo, m3_hi));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int used = __popc(r.q4[j] & 0x01010101u);
+            const int code = (int) ((st8 >> (2 * j)) & 3u);
+            r.step[j] = __shfl_sync(0xFFFFFFFFu, lut, 5 * code + used);
+        }
+        return r;
+    }
+#endif
     template<bool STAGE_GRID = false>
     __device__ __forceinline__ static W load(const void* __restrict__ vbq, int kbx, int iqs,
                                              const uint32_t* __restrict__ = nullptr) {
         const block_ptq1_s* bq = (const block_ptq1_s*) vbq + kbx;
-        const uint8_t st8 = bq->st[iqs];
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (__activemask() == 0xFFFFFFFFu && (((uintptr_t) bq & 3u) == 0u)) {
+            const int lane = (int) (threadIdx.x & 31);
+            const float lut = (lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
+            return load_aligned(vbq, kbx, iqs, lut);
+        }
+#endif
         W r;
+        const uint8_t st8 = bq->st[iqs];
         r.d = __half2float(bq->d);
         ptq1_s_load_iqs4(bq, iqs, r.q4);
 #pragma unroll
@@ -2149,7 +2212,9 @@ template<> struct Split<150> {
         for (int j = 0; j < 4; ++j) {
             const int u = get_int_b4(y.qs, j0 + j);
             const int sg = ggml_cuda_dp4a((int) r.q4[j], u, 0);
-            acc += r.step[j] * (float) sg;
+            // sg is in [-512, +512]; exact 0-ULP int32->fp32 via IEEE-754 bias 1.5*2^23 avoids Turing 1/4-rate XU I2F.
+            const float fsg = __uint_as_float(0x4B400000u + (uint32_t) sg) - 12582912.0f;
+            acc += r.step[j] * fsg;
         }
         return r.d * __low2float(y.ds) * acc;
     }
@@ -4449,8 +4514,73 @@ __device__ void dq_tqp(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 template<typename dst_t>
 __device__ void dq_ptq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const int blk = tid >> 4;
-    const int g_base = (tid & 15) * 2;
+    const int sub = tid & 15;
+    const int g_base = sub * 2;
     const block_ptq1_s* bq = (const block_ptq1_s*) vx + 2 * ibs + blk;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (__activemask() == 0xFFFFFFFFu && (((uintptr_t) bq & 3u) == 0u)) {
+        const uint32_t* __restrict__ w = (const uint32_t*) bq;
+        const uint32_t u = (sub < 9) ? __ldg(w + sub) : 0u;
+        const int base = tid & 16;
+        const uint32_t w6 = __shfl_sync(0xFFFFFFFFu, u, base + 6);
+        const uint32_t w7 = __shfl_sync(0xFFFFFFFFu, u, base + 7);
+        const uint32_t w8 = __shfl_sync(0xFFFFFFFFu, u, base + 8);
+        const float d = __half2float(__ushort_as_half((uint16_t) (w6 >> 16)));
+        const int iqs = sub >> 1;
+        const int odd = sub & 1;
+        const uint32_t st8 = ((iqs < 4 ? w7 : w8) >> (8 * (iqs & 3))) & 0xFFu;
+        const bool hi = (iqs >= 5);
+        const bool i7 = (iqs == 7);
+        const int sA = hi ? 4 : (odd ? 2 : 0);
+        const int sB = hi ? 5 : (odd ? 3 : 1);
+        uint32_t pA = __shfl_sync(0xFFFFFFFFu, u, base + sA);
+        uint32_t pB = __shfl_sync(0xFFFFFFFFu, u, base + sB);
+        if (i7 && odd) {
+            const uint32_t hh = __byte_perm(w6, w6, 0x1010u);
+            pA = hh;
+            pB = hh;
+        }
+        static constexpr uint32_t kM[8] = {
+            0x01010101u, 0x03030303u, 0x09090909u, 0x1B1B1B1Bu,
+            0x51515151u, 0x03030301u, 0x1B1B1B09u, 0x09030151u
+        };
+        const uint32_t m = kM[iqs];
+        const uint32_t m01   =  m        & 0xFFu;
+        const uint32_t m2_lo = (m >> 8)  & 0xFFu;
+        const uint32_t m2_hi = (m >> 16) & 0xFFu;
+        const uint32_t m3_lo = (m >> 24) & 0xFFu;
+        const uint32_t m3_hi = i7 ? 27u : m2_lo;
+        uint32_t qpair[2];
+        qpair[0] = ptq1_s_digits4_2m(pA, odd ? m2_lo : m01, odd ? m2_hi : m01);
+        qpair[1] = ptq1_s_digits4_2m(pB, odd ? m3_lo : m01, odd ? m3_hi : m01);
+        const float lut = (tid < 20) ? ptq1_s_step_at(tid) : 0.0f;
+#pragma unroll
+        for (int gi = 0; gi < 2; ++gi) {
+            const int g = g_base + gi;
+            const uint32_t q4 = qpair[gi];
+            const int code = (int) ((st8 >> (4 * odd + 2 * gi)) & 3u);
+            const uint32_t x = q4 ^ 0x01010101u;
+            const int used = __popc((x | (x >> 1)) & 0x01010101u);
+            const float dm = d * __shfl_sync(0xFFFFFFFFu, lut, 5 * code + used);
+            dst_t* out = yy + blk * 128 + 4 * g;
+            const float v0 = (float) ((int) (q4 & 0xFFu) - 1) * dm;
+            const float v1 = (float) ((int) ((q4 >> 8) & 0xFFu) - 1) * dm;
+            const float v2 = (float) ((int) ((q4 >> 16) & 0xFFu) - 1) * dm;
+            const float v3 = (float) ((int) ((q4 >> 24) & 0xFFu) - 1) * dm;
+            if constexpr (std::is_same<dst_t, half>::value) {
+                half2* out2 = reinterpret_cast<half2*>(out);
+                out2[0] = __float22half2_rn(make_float2(v0, v1));
+                out2[1] = __float22half2_rn(make_float2(v2, v3));
+            } else {
+                out[0] = cvt<dst_t>(v0);
+                out[1] = cvt<dst_t>(v1);
+                out[2] = cvt<dst_t>(v2);
+                out[3] = cvt<dst_t>(v3);
+            }
+        }
+        return;
+    }
+#endif
     const float d = __half2float(bq->d);
 #pragma unroll
     for (int gi = 0; gi < 2; ++gi) {
@@ -7276,16 +7406,33 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                     float s0[NTC], s1[NTC];
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                    const float ptq_lut = (TG == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
                     for (int k = lane; k < nb * F::ipb; k += 32) {
                         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                         if constexpr (TG == 150) {
-                            const auto sw0 = Split<150>::load(w0, kbx, iqs);
-                            const auto sw1 = Split<150>::load(w1, kbx, iqs);
+                            {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                                const auto sw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
+#else
+                                const auto sw0 = Split<150>::load(w0, kbx, iqs);
+#endif
 #pragma unroll
-                            for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                                s0[j] += Split<150>::apply(sw0, xk, iqs);
-                                s1[j] += Split<150>::apply(sw1, xk, iqs);
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                    s0[j] += Split<150>::apply(sw0, xk, iqs);
+                                }
+                            }
+                            {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                                const auto sw1 = Split<150>::load_aligned(w1, kbx, iqs, ptq_lut);
+#else
+                                const auto sw1 = Split<150>::load(w1, kbx, iqs);
+#endif
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                    s1[j] += Split<150>::apply(sw1, xk, iqs);
+                                }
                             }
                         } else {
 #pragma unroll
@@ -7427,8 +7574,8 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
-    constexpr bool kCanSub8 = kDownSplit && (TD != 8);
-    constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+    constexpr bool kCanSub8 = kDownSplit && (TD != 8 && TD != 150);
+    constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20 && TD != 150);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
@@ -7713,9 +7860,39 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                 float s0[NTC], s1[NTC];
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                const float ptq_lut = (TD == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                    if constexpr (kSplit<TD>) {
+                    if constexpr (TD == 150) {
+                        {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                            const auto rw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
+#else
+                            const auto rw0 = Split<150>::load(w0, kbx, iqs);
+#endif
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                if (EXACT || j < cn) {
+                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                    s0[j] += Split<150>::apply(rw0, xk, iqs);
+                                }
+                            }
+                        }
+                        {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                            const auto rw1 = Split<150>::load_aligned(w1, kbx, iqs, ptq_lut);
+#else
+                            const auto rw1 = Split<150>::load(w1, kbx, iqs);
+#endif
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                if (EXACT || j < cn) {
+                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                    s1[j] += Split<150>::apply(rw1, xk, iqs);
+                                }
+                            }
+                        }
+                    } else if constexpr (kSplit<TD>) {
                         const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
                         const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
 #pragma unroll
