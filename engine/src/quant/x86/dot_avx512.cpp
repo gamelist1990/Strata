@@ -1047,22 +1047,15 @@ void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base
 }
 
 // LoyalAI Pack of Pups PTQ1_S (block_ptq1_s: 128 ternary values + 2-bit step per 4 weights)
-// AVX-512 BW + VL + VNNI: eliminates all _mm256_i32gather_ps calls using _mm512_permutex2var_ps
-// over the 20-entry step_table held in two ZMM registers, and computes 16 groups (64 weights) per
-// pass with _mm512_dpbusd_epi32.
-static inline __m256i ptq1_s_mul_u8_avx512(__m256i v, __m256i c) {
-    const __m256i mask = _mm256_set1_epi16(0x00FF);
-    const __m256i lo = _mm256_and_si256(_mm256_mullo_epi16(_mm256_and_si256(v, mask), c), mask);
-    const __m256i hi = _mm256_slli_epi16(_mm256_mullo_epi16(_mm256_srli_epi16(v, 8), c), 8);
-    return _mm256_or_si256(lo, hi);
-}
-
-static inline __m256i ptq1_s_trit_avx512(__m256i v) {
-    const __m256i mask = _mm256_set1_epi16(0x00FF);
-    const __m256i three = _mm256_set1_epi16(3);
-    const __m256i lo = _mm256_srli_epi16(_mm256_mullo_epi16(_mm256_and_si256(v, mask), three), 8);
-    const __m256i hi = _mm256_andnot_si256(mask, _mm256_mullo_epi16(_mm256_srli_epi16(v, 8), three));
-    return _mm256_or_si256(lo, hi);
+// AVX-512 BW + VL + VNNI: fused 512-bit ZMM trit unpack (2 calls/block instead of 8 YMM calls),
+// zero k-mask domain-crossing on Zen 4 (_mm512_andnot_si512), _mm512_permutex2var_ps over the
+// 20-entry step_table in two ZMM registers, and 16 groups (64 weights) per _mm512_dpbusd_epi32.
+static inline __m512i ptq1_s_trit_zmm(__m512i v, __m512i c) {
+    const __m512i mask  = _mm512_set1_epi16(0x00FF);
+    const __m512i three = _mm512_set1_epi16(3);
+    const __m512i lo = _mm512_srli_epi16(_mm512_mullo_epi16(_mm512_and_si512(_mm512_mullo_epi16(_mm512_and_si512(v, mask), c), mask), three), 8);
+    const __m512i hi = _mm512_andnot_si512(mask, _mm512_mullo_epi16(_mm512_and_si512(_mm512_mullo_epi16(_mm512_srli_epi16(v, 8), c), mask), three));
+    return _mm512_or_si512(lo, hi);
 }
 
 void dot_ptq1_s_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
@@ -1074,10 +1067,12 @@ void dot_ptq1_s_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRIC
     const __m512 lut0 = _mm512_load_ps(step_table);
     const __m512 lut1 = _mm512_load_ps(step_table + 16);
 
-    const __m256i c0 = _mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3);
-    const __m256i c1 = _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27);
-    const __m256i c2 = _mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3);
-    const __m256i c3 = _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27);
+    const __m512i c01 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3)),
+        _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27), 1);
+    const __m512i c23 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3)),
+        _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27), 1);
     const __m256i sh2 = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                          4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11);
     const __m256i sh3 = _mm256_setr_epi8(4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11,
@@ -1092,24 +1087,22 @@ void dot_ptq1_s_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRIC
         const uint8_t* STRATA_RESTRICT xb = (const uint8_t*) &x[i];
         const __m128i a = _mm_loadu_si128((const __m128i*) xb);
         const __m128i b = _mm_loadu_si128((const __m128i*) (xb + 12));
-        const __m256i t0 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_broadcastsi128_si256(a), c0));
-        const __m256i t1 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_broadcastsi128_si256(a), c1));
-        const __m256i t2 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2), c2));
-        const __m256i t3 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3), c3));
+        const __m512i t512_01 = ptq1_s_trit_zmm(_mm512_broadcast_i32x4(a), c01);
+        const __m256i v2 = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2);
+        const __m256i v3 = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3);
+        const __m512i t512_23 = ptq1_s_trit_zmm(_mm512_inserti64x4(_mm512_castsi256_si512(v2), v3, 1), c23);
 
         const block_q8_0* STRATA_RESTRICT yb = &y[4 * i];
         const float d0 = h2f(x[i].d);
 
         // Pass 0: blocks k=0,1 (64 weights = 16 groups of 4)
         {
-            const __m512i t512 = _mm512_inserti64x4(_mm512_castsi256_si512(t0), t1, 1);
             const __m512i y512 = _mm512_inserti64x4(
                 _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) yb[0].qs)),
                 _mm256_loadu_si256((const __m256i*) yb[1].qs), 1);
-            const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512, y512),
+            const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512_01, y512),
                                                  _mm512_dpbusd_epi32(zero512, one8_512, y512));
-            const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(t512, one8_512);
-            const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_maskz_mov_epi8(nz_mask, one8_512), one8_512);
+            const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_andnot_si512(t512_01, one8_512), one8_512);
             uint32_t bits32;
             std::memcpy(&bits32, x[i].st, 4);
             const __m512i code16 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32((int) bits32), shifts16), three16);
@@ -1121,14 +1114,12 @@ void dot_ptq1_s_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRIC
         }
         // Pass 1: blocks k=2,3 (64 weights = 16 groups of 4)
         {
-            const __m512i t512 = _mm512_inserti64x4(_mm512_castsi256_si512(t2), t3, 1);
             const __m512i y512 = _mm512_inserti64x4(
                 _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) yb[2].qs)),
                 _mm256_loadu_si256((const __m256i*) yb[3].qs), 1);
-            const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512, y512),
+            const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512_23, y512),
                                                  _mm512_dpbusd_epi32(zero512, one8_512, y512));
-            const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(t512, one8_512);
-            const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_maskz_mov_epi8(nz_mask, one8_512), one8_512);
+            const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_andnot_si512(t512_23, one8_512), one8_512);
             uint32_t bits32;
             std::memcpy(&bits32, x[i].st + 4, 4);
             const __m512i code16 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32((int) bits32), shifts16), three16);
@@ -1159,10 +1150,12 @@ void dot_ptq1_s_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base,
     const __m512 lut0 = _mm512_load_ps(step_table);
     const __m512 lut1 = _mm512_load_ps(step_table + 16);
 
-    const __m256i c0 = _mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3);
-    const __m256i c1 = _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27);
-    const __m256i c2 = _mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3);
-    const __m256i c3 = _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27);
+    const __m512i c01 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3)),
+        _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27), 1);
+    const __m512i c23 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3)),
+        _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27), 1);
     const __m256i sh2 = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                          4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11);
     const __m256i sh3 = _mm256_setr_epi8(4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11,
@@ -1189,21 +1182,20 @@ void dot_ptq1_s_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base,
                                                 _mm256_set1_ps(h2f(yb[3].d)), 1);
 
         for (int r = 0; r < 4; ++r) {
+            if (i + 2 < nb) _mm_prefetch((const char*) &xr[r][i + 2], _MM_HINT_T0);
             const block_ptq1_s& bx = xr[r][i];
             const uint8_t* STRATA_RESTRICT xb = (const uint8_t*) &bx;
             const __m128i a = _mm_loadu_si128((const __m128i*) xb);
             const __m128i b = _mm_loadu_si128((const __m128i*) (xb + 12));
-            const __m256i t0 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_broadcastsi128_si256(a), c0));
-            const __m256i t1 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_broadcastsi128_si256(a), c1));
-            const __m256i t2 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2), c2));
-            const __m256i t3 = ptq1_s_trit_avx512(ptq1_s_mul_u8_avx512(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3), c3));
+            const __m512i t512_01 = ptq1_s_trit_zmm(_mm512_broadcast_i32x4(a), c01);
+            const __m256i v2 = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2);
+            const __m256i v3 = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3);
+            const __m512i t512_23 = ptq1_s_trit_zmm(_mm512_inserti64x4(_mm512_castsi256_si512(v2), v3, 1), c23);
             const __m512 d0 = _mm512_set1_ps(h2f(bx.d));
 
             {
-                const __m512i t512 = _mm512_inserti64x4(_mm512_castsi256_si512(t0), t1, 1);
-                const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512, y512_01), ysum_01);
-                const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(t512, one8_512);
-                const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_maskz_mov_epi8(nz_mask, one8_512), one8_512);
+                const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512_01, y512_01), ysum_01);
+                const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_andnot_si512(t512_01, one8_512), one8_512);
                 uint32_t bits32;
                 std::memcpy(&bits32, bx.st, 4);
                 const __m512i code16 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32((int) bits32), shifts16), three16);
@@ -1212,10 +1204,8 @@ void dot_ptq1_s_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base,
                 acc[r] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(p16), m16), _mm512_mul_ps(d0, yd_01), acc[r]);
             }
             {
-                const __m512i t512 = _mm512_inserti64x4(_mm512_castsi256_si512(t2), t3, 1);
-                const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512, y512_23), ysum_23);
-                const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(t512, one8_512);
-                const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_maskz_mov_epi8(nz_mask, one8_512), one8_512);
+                const __m512i p16 = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, t512_23, y512_23), ysum_23);
+                const __m512i used16 = _mm512_dpbusd_epi32(zero512, _mm512_andnot_si512(t512_23, one8_512), one8_512);
                 uint32_t bits32;
                 std::memcpy(&bits32, bx.st + 4, 4);
                 const __m512i code16 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32((int) bits32), shifts16), three16);

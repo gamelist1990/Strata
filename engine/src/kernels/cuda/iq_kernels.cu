@@ -7357,7 +7357,7 @@ template<int SG> struct DotG<150, SG> { __device__ static __forceinline__ float 
 constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
-template<int TG, int SG, bool TI = false>
+template<int TG, int SG, bool TI = false, int MAX_NT = LDS_NT>
 __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
                                                             const int32_t* __restrict__ n_groups,
@@ -7367,7 +7367,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     using GT = typename GridOf<TG>::T;
     using F = Fmt<TG>;
     __shared__ GT sgrid[GridOf<TG>::N];
-    extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
+    extern __shared__ int sx_raw[];   // MAX_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;       // uniform over the block
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -7386,8 +7386,8 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
         const bool is_up = row >= L.n_ff;
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += MAX_NT) {
+        const int cn = min(MAX_NT, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
@@ -7401,15 +7401,16 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
             const uint8_t* w0 = wrow(row0);
             const uint8_t* w1 = wrow(two ? row1 : row0);
             if constexpr (TI) {   // mode 7: the tokens inside the k loop - one weight load per k for all of them
-                auto pass = [&](auto ntc) {
+                auto pass = [&](auto ntc, auto exact_tag) {
                     constexpr int NTC = decltype(ntc)::value;
-                    float s0[NTC], s1[NTC];
+                    constexpr bool EXACT = decltype(exact_tag)::value;
+                    if constexpr (TG == 150) {
+                        float s0[NTC], s1[NTC];
 #pragma unroll
-                    for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                    const float ptq_lut = (TG == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
-                    for (int k = lane; k < nb * F::ipb; k += 32) {
-                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                        if constexpr (TG == 150) {
+                        for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                        const float ptq_lut = (lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
+                        for (int k = lane; k < nb * F::ipb; k += 32) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                             {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
                                 const auto sw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
@@ -7418,8 +7419,10 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 #endif
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j) {
-                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                                    s0[j] += Split<150>::apply(sw0, xk, iqs);
+                                    if (EXACT || j < cn) {
+                                        const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                        s0[j] += Split<150>::apply(sw0, xk, iqs);
+                                    }
                                 }
                             }
                             {
@@ -7430,32 +7433,54 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 #endif
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j) {
-                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                                    s1[j] += Split<150>::apply(sw1, xk, iqs);
+                                    if (EXACT || j < cn) {
+                                        const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                        s1[j] += Split<150>::apply(sw1, xk, iqs);
+                                    }
                                 }
                             }
-                        } else {
+                        }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                            const float a = DotG<TG, SG>::f(w0, xk, kbx, iqs, sgrid);
-                            const float b = DotG<TG, SG>::f(w1, xk, kbx, iqs, sgrid);
-                            s0[j] += a;
-                            s1[j] += b;
+                            if (EXACT || j < cn) {
+                                const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                                if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
+                            }
                         }
-                        }
-                    }
+                    } else {
+                        float s0[NTC], s1[NTC];
 #pragma unroll
-                    for (int j = 0; j < NTC; ++j) {
-                        const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
-                        if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
+                        for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                        for (int k = lane; k < nb * F::ipb; k += 32) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                if (EXACT || j < cn) {
+                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                    const float a = DotG<TG, SG>::f(w0, xk, kbx, iqs, sgrid);
+                                    const float b = DotG<TG, SG>::f(w1, xk, kbx, iqs, sgrid);
+                                    s0[j] += a;
+                                    s1[j] += b;
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            if (EXACT || j < cn) {
+                                const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                                if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
+                            }
+                        }
                     }
                 };
+                if constexpr (MAX_NT > 4) {
+                    if (cn > 4) { pass(std::integral_constant<int, MAX_NT>{}, std::false_type{}); continue; }
+                }
                 switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                    case 1: pass(std::integral_constant<int, 1>{}, std::true_type{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}, std::true_type{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}, std::true_type{}); break;
+                    default: pass(std::integral_constant<int, 4>{}, std::true_type{}); break;
                 }
                 continue;
             }
@@ -7575,10 +7600,10 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8 && TD != 150);
-    constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20 && TD != 150);
+    constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16));
-    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
+    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 && (TD != 150 || (nrow & 31) == 0) &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
     for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
     const int e0 = w_ldg_i32(grp_start + g), e1 = w_ldg_i32(grp_start + g + 1);
@@ -7734,22 +7759,54 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                             }
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                            const float ptq_lut = (TD == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
                             for (int k = t16; k < n_items; k += 16) {
                                 const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                                const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
-                                const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+                                if constexpr (TD == 150) {
+                                    {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                                        const auto rw0 = Split<150>::load_aligned(w0, kbx, iqs, ptq_lut);
+#else
+                                        const auto rw0 = Split<150>::load(w0, kbx, iqs);
+#endif
 #pragma unroll
-                                for (int j = 0; j < NTC; ++j) {
-                                    if (EXACT || j < cn) {
-                                        const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                        if constexpr (kHasApply2<TD>) {
-                                            float da, db;
-                                            Split<TD>::apply2(rw0, rw1, xk, iqs, da, db);
-                                            s0[j] += da;
-                                            s1[j] += db;
-                                        } else {
-                                            s0[j] += Split<TD>::apply(rw0, xk, iqs);
-                                            s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                                        for (int j = 0; j < NTC; ++j) {
+                                            if (EXACT || j < cn) {
+                                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                                s0[j] += Split<150>::apply(rw0, xk, iqs);
+                                            }
+                                        }
+                                    }
+                                    {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                                        const auto rw1 = Split<150>::load_aligned(w1, kbx, iqs, ptq_lut);
+#else
+                                        const auto rw1 = Split<150>::load(w1, kbx, iqs);
+#endif
+#pragma unroll
+                                        for (int j = 0; j < NTC; ++j) {
+                                            if (EXACT || j < cn) {
+                                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                                s1[j] += Split<150>::apply(rw1, xk, iqs);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
+                                    const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+#pragma unroll
+                                    for (int j = 0; j < NTC; ++j) {
+                                        if (EXACT || j < cn) {
+                                            const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                            if constexpr (kHasApply2<TD>) {
+                                                float da, db;
+                                                Split<TD>::apply2(rw0, rw1, xk, iqs, da, db);
+                                                s0[j] += da;
+                                                s1[j] += db;
+                                            } else {
+                                                s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                                                s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                                            }
                                         }
                                     }
                                 }
@@ -7811,14 +7868,30 @@ __global__ void __launch_bounds__(NT, (NT == 256 ? 2 : 1)) native_down_lds_kerne
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
+                        const float ptq_lut = (TD == 150 && lane < 20) ? ptq1_s_step_at(lane) : 0.0f;
                         for (int k = t16; k < n_items; k += 16) {
                             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                            const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
+                            if constexpr (TD == 150) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                                const auto rw = Split<150>::load_aligned(w, kbx, iqs, ptq_lut);
+#else
+                                const auto rw = Split<150>::load(w, kbx, iqs);
+#endif
 #pragma unroll
-                            for (int j = 0; j < NTC; ++j) {
-                                if (EXACT || j < cn) {
-                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                    s[j] += Split<TD>::apply(rw, xk, iqs);
+                                for (int j = 0; j < NTC; ++j) {
+                                    if (EXACT || j < cn) {
+                                        const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                        s[j] += Split<150>::apply(rw, xk, iqs);
+                                    }
+                                }
+                            } else {
+                                const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    if (EXACT || j < cn) {
+                                        const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                        s[j] += Split<TD>::apply(rw, xk, iqs);
+                                    }
                                 }
                             }
                         }
@@ -9147,7 +9220,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 18: if (em0 >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
             case 21: if (em0 >= 7) native_gu_lds_kernel<21, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
             case 23: if (em0 >= 7) native_gu_lds_kernel<23, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 150: if (em0 >= 7) native_gu_lds_kernel<150, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<150, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<150, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 150:
+                if (em0 >= 7) {
+                    if (cap_entries > 4 && L.n_embd <= 4096) {
+                        const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+                        native_gu_lds_kernel<150, 1, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                    } else {
+                        native_gu_lds_kernel<150, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                    }
+                } else if (em0 == 6) {
+                    native_gu_lds_kernel<150, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                } else {
+                    native_gu_lds_kernel<150, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                }
+                break;
             default: if (em0 >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         }
     } else {
