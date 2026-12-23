@@ -146,4 +146,21 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+/// STRATA_QSA_TWO_PASS=1 (CUDA sm_61+, incl. sm_75): 64-token bounding-box hierarchical INT8 (__dp4a) QSA block scorer
+/// + single-pass VGPR Top-512 (reusing q4_qsa_two_pass.cuh).  When off (default), allocates 0 bytes and returns false.
+bool qsa_int8_two_pass_on();
+int qsa_int8_two_pass_min_blocks();  ///< STRATA_QSA_TWO_PASS_MIN_BLOCKS (default 4096 = 16K tokens)
+int qsa_int8_two_pass_sb();          ///< STRATA_QSA_TWO_PASS_SB (default 128, clamped [64, 512])
+/// Pre-allocate sidecar buffers outside CUDA Graph capture so capture-time calls never call cudaMalloc.
+bool qsa_int8_two_pass_prepare(const float* pooled, int64_t max_blocks, void* stream);
+/// Prefill entry point: returns true when it performed both scoring and Top-512 selection into `ids`.
+bool qsa_int8_two_pass_select(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                              int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
+                              void* stream, int64_t active_blocks);
+/// Graph-capturable decode / MTP-verify (n=1..16) entry point: constant capacity-sized grids, device-side gating
+/// (queries below min_blocks run exact FP32 qsa_block_scores + qsa_block_topk; queries >= min_blocks run Two-Pass INT8).
+bool qsa_int8_two_pass_select_dev(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                  int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                                  int32_t* ids, void* stream);
+
 }  // namespace strata::kernels

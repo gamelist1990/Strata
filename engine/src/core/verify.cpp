@@ -4207,6 +4207,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
                         }
                         return;
                     }
+                    if (strata::kernels::qsa_int8_two_pass_select_dev(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                                                                      step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+                                                                      scores_ + (size_t) tb * max_blocks_,
+                                                                      sel_ + (size_t) tb * cap_, ns)) {
+#if !defined(STRATA_GPU_METAL)
+                        if (tree_rec_)
+                            qsa_tree_append_ancestors(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
+                                                      step_tree_attn_ + tb * kStepCount, d_tree_anc_, n, cap_, ns);
+#endif
+                        return;
+                    }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
@@ -6194,6 +6205,15 @@ bool Verifier::capture(int T, std::string& err) {
     // #5636: an error an earlier unchecked call left in the thread's slot is said and cleared here; otherwise the first launch check of the capture
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
+    // Pre-allocate Two-Pass INT8 QSA sidecar buffers outside stream capture so capture-time calls never cudaMalloc.
+    if (strata::kernels::qsa_int8_two_pass_on() && ss_ != nullptr && ss_->qsa_states != nullptr && ss_->qsa_alloc > 0) {
+        for (int64_t i = 0; i < ss_->qsa_alloc; ++i) {
+            const auto& qs = ss_->qsa_states[ss_->qsa_ord0 + i];
+            if (qs.idx_pooled != nullptr) {
+                (void) strata::kernels::qsa_int8_two_pass_prepare(qs.idx_pooled, max_blocks_, cs_);
+            }
+        }
+    }
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
