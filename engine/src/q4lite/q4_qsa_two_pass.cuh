@@ -589,6 +589,50 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_fine_vdot4(const int8_t*
     }
 }
 
+// Pass 2 (FP32, zero ix_i8 VRAM): Exact FP32 scoring ONLY on the k_sb * 16 surviving candidate blocks
+__global__ void __launch_bounds__(256) k_halo_qsa_pass2_fine_fp32(const float* __restrict__ q_f32,
+                                                                  const float* __restrict__ ix_pooled,
+                                                                  const int32_t* __restrict__ cand_sb,
+                                                                  const int32_t* __restrict__ steps,
+                                                                  int k_sb, int fine_cap,
+                                                                  float* __restrict__ fine_scores,
+                                                                  int32_t* __restrict__ fine_bids,
+                                                                  int min_blocks = 0) {
+    const int qi = static_cast<int>(blockIdx.y);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int slot = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (slot >= fine_cap) return;
+    const int n_kv = steps[static_cast<size_t>(qi) * 4 + 1];
+    const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];
+    const int width = steps[static_cast<size_t>(qi) * 4 + 3];
+    if (n_bid < min_blocks || n_kv <= width) return;
+    const int sb_id = cand_sb[static_cast<size_t>(qi) * k_sb + (slot >> 4)];
+    const int blk_id = sb_id >= 0 ? (sb_id * kSbBlocks + (slot & 15)) : -1;
+    const size_t out_idx = static_cast<size_t>(qi) * fine_cap + slot;
+    if (blk_id < 0 || blk_id >= n_bid) {
+        if (lane == 0) {
+            fine_scores[out_idx] = -1e30f;
+            fine_bids[out_idx] = -1;
+        }
+        return;
+    }
+    const float4 kv = *reinterpret_cast<const float4*>(ix_pooled + static_cast<size_t>(blk_id) * kIxDim + lane * 4);
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < kIxHeads; ++h) {
+        const float4 qv = *reinterpret_cast<const float4*>(q_f32 + (static_cast<size_t>(qi) * kIxHeads + h) * kIxDim + lane * 4);
+        float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        score += dot > 0.0f ? dot : 0.0f;
+    }
+    if (lane == 0) {
+        fine_scores[out_idx] = score;
+        fine_bids[out_idx] = blk_id;
+    }
+}
+
 // Pass 2 Single-Pass VGPR Top-512: selects top target_blocks complete blocks + appends tail cells (strictly ascending)
 __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* __restrict__ fine_scores,
                                                                   const int32_t* __restrict__ fine_bids,
@@ -757,6 +801,50 @@ inline bool halo_qsa_two_pass_select_dev(const HaloIxBlockI8* ix_i8, const HaloI
         tp.sb_scores, steps, tp.max_sb, k_sb, tp.cand_sb, min_blocks);
     k_halo_qsa_pass2_fine_vdot4<<<dim3(static_cast<unsigned>((fine_cap + 7) / 8), static_cast<unsigned>(nb)), 256, 0, stream>>>(
         tp.q_i8, tp.q_scale, ix_i8, tp.cand_sb, steps, k_sb, fine_cap, tp.fine_scores, tp.fine_bids, min_blocks);
+    k_halo_qsa_pass2_topk_vgpr<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
+        tp.fine_scores, tp.fine_bids, steps, fine_cap, cap, sel_ids, min_blocks);
+    return true;
+}
+
+inline bool halo_qsa_two_pass_select_fp32_p2(const float* ix_pooled, const HaloIxSuperEnvI8* ix_env,
+                                             const float* qi_f32, const int32_t* steps, int nb, int active_blocks,
+                                             int cap, int k_sb, TwoPassScratch& tp, int32_t* sel_ids, cudaStream_t stream) {
+    if (!ix_pooled || !ix_env || !tp.q_i8 || nb <= 0) return false;
+    if (k_sb < 64) k_sb = 64;
+    if (k_sb > kCandSbMax) k_sb = kCandSbMax;
+    const int n_sb = (active_blocks + kSbBlocks - 1) / kSbBlocks;
+    if (n_sb <= k_sb || n_sb > tp.max_sb || n_sb > kMaxSbSupported) return false;
+    const int fine_cap = k_sb * kSbBlocks;
+    k_halo_qsa_quant_q<<<static_cast<unsigned>(nb), 128, 0, stream>>>(qi_f32, nb, tp.q_i8, tp.q_scale);
+    k_halo_qsa_pass1_sb_upper<<<dim3(static_cast<unsigned>((n_sb + 7) / 8), static_cast<unsigned>((nb + 7) / 8)), 256, 0, stream>>>(
+        tp.q_i8, tp.q_scale, ix_env, steps, nb, n_sb, tp.max_sb, tp.sb_scores);
+    k_halo_qsa_pass1_top_sb<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
+        tp.sb_scores, steps, tp.max_sb, k_sb, tp.cand_sb);
+    k_halo_qsa_pass2_fine_fp32<<<dim3(static_cast<unsigned>((fine_cap + 7) / 8), static_cast<unsigned>(nb)), 256, 0, stream>>>(
+        qi_f32, ix_pooled, tp.cand_sb, steps, k_sb, fine_cap, tp.fine_scores, tp.fine_bids);
+    k_halo_qsa_pass2_topk_vgpr<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
+        tp.fine_scores, tp.fine_bids, steps, fine_cap, cap, sel_ids);
+    return true;
+}
+
+inline bool halo_qsa_two_pass_select_dev_fp32_p2(const float* ix_pooled, const HaloIxSuperEnvI8* ix_env,
+                                                 const float* qi_f32, const int32_t* steps, int nb,
+                                                 int cap, int k_sb, int min_blocks, TwoPassScratch& tp,
+                                                 int32_t* sel_ids, cudaStream_t stream) {
+    if (!ix_pooled || !ix_env || !tp.q_i8 || nb <= 0) return false;
+    if (k_sb < 64) k_sb = 64;
+    if (k_sb > kCandSbMax) k_sb = kCandSbMax;
+    if (min_blocks > 0 && min_blocks < k_sb * kSbBlocks) min_blocks = k_sb * kSbBlocks;
+    const int n_sb = tp.max_sb < kMaxSbSupported ? tp.max_sb : kMaxSbSupported;
+    if (n_sb <= k_sb || tp.max_sb > kMaxSbSupported + 1) return false;
+    const int fine_cap = k_sb * kSbBlocks;
+    k_halo_qsa_quant_q<<<static_cast<unsigned>(nb), 128, 0, stream>>>(qi_f32, nb, tp.q_i8, tp.q_scale, steps, min_blocks);
+    k_halo_qsa_pass1_sb_upper<<<dim3(static_cast<unsigned>((n_sb + 7) / 8), static_cast<unsigned>((nb + 7) / 8)), 256, 0, stream>>>(
+        tp.q_i8, tp.q_scale, ix_env, steps, nb, n_sb, tp.max_sb, tp.sb_scores, min_blocks);
+    k_halo_qsa_pass1_top_sb<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
+        tp.sb_scores, steps, tp.max_sb, k_sb, tp.cand_sb, min_blocks);
+    k_halo_qsa_pass2_fine_fp32<<<dim3(static_cast<unsigned>((fine_cap + 7) / 8), static_cast<unsigned>(nb)), 256, 0, stream>>>(
+        qi_f32, ix_pooled, tp.cand_sb, steps, k_sb, fine_cap, tp.fine_scores, tp.fine_bids, min_blocks);
     k_halo_qsa_pass2_topk_vgpr<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
         tp.fine_scores, tp.fine_bids, steps, fine_cap, cap, sel_ids, min_blocks);
     return true;

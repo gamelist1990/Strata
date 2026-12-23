@@ -348,6 +348,17 @@ inline int64_t select_long_at() {
     }();
     return at;
 }
+inline bool verify_long_on() {
+    return select_long_on() || strata::kernels::qsa_int8_two_pass_on();
+}
+inline int64_t verify_long_at() {
+    if (strata::kernels::qsa_int8_two_pass_on()) {
+        const int min_blk = strata::kernels::qsa_int8_two_pass_min_blocks();
+        const int sb_min = strata::kernels::qsa_int8_two_pass_sb() * 16 + 16;
+        return static_cast<int64_t>(std::max(min_blk, sb_min)) * 4;
+    }
+    return select_long_at();
+}
 // 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP)
@@ -4207,10 +4218,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
                         }
                         return;
                     }
-                    if (strata::kernels::qsa_int8_two_pass_select_dev(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                    if (sel_long_ && strata::kernels::qsa_int8_two_pass_on() &&
+                        strata::kernels::qsa_int8_two_pass_select_dev(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
                                                                       step_ + tb * kStepCount, n, max_blocks_, cap_, s,
                                                                       scores_ + (size_t) tb * max_blocks_,
-                                                                      sel_ + (size_t) tb * cap_, ns)) {
+                                                                      sel_ + (size_t) tb * cap_, ns, /*exact_fallback=*/false)) {
 #if !defined(STRATA_GPU_METAL)
                         if (tree_rec_)
                             qsa_tree_append_ancestors(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
@@ -4218,7 +4230,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
 #endif
                         return;
                     }
-                    if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
+                    if (sel_long_ && select_long_on()) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
@@ -6206,7 +6218,7 @@ bool Verifier::capture(int T, std::string& err) {
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
     // Pre-allocate Two-Pass INT8 QSA sidecar buffers outside stream capture so capture-time calls never cudaMalloc.
-    if (strata::kernels::qsa_int8_two_pass_on() && ss_ != nullptr && ss_->qsa_states != nullptr && ss_->qsa_alloc > 0) {
+    if (sel_long_ && strata::kernels::qsa_int8_two_pass_on() && ss_ != nullptr && ss_->qsa_states != nullptr && ss_->qsa_alloc > 0) {
         for (int64_t i = 0; i < ss_->qsa_alloc; ++i) {
             const auto& qs = ss_->qsa_states[ss_->qsa_ord0 + i];
             if (qs.idx_pooled != nullptr) {
@@ -6895,7 +6907,7 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
+    sel_long_ = verify_long_on() && pos0 >= verify_long_at() ? 1 : 0;   // the variant the previous stage captured
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_) { err = "verify: prelaunch before the window was captured"; return false; }
     if (exec_t == nullptr) {
@@ -7042,8 +7054,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     prelaunched_ = 0;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
-    // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    // STRATA_SELECT_LONG / STRATA_QSA_TWO_PASS: the select kernels this window's context pays off with (the same on every stage)
+    sel_long_ = verify_long_on() && pos0 >= verify_long_at() ? 1 : 0;
     if (active_tree_ != nullptr) pinned_tree_t_ = T;
     else pinned_linear_t_ = T;
     if (!capture(T, err)) return false;

@@ -5850,7 +5850,6 @@ __global__ void __launch_bounds__(128) k_qsa_tp_sync_envs(const float* __restric
 }
 
 struct QsaTpEntry {
-    htp::HaloIxBlockI8* ix_i8 = nullptr;
     htp::HaloIxSuperEnvI8* ix_env = nullptr;
     int32_t* d_synced = nullptr;
     int32_t* d_plan = nullptr;
@@ -5867,7 +5866,7 @@ struct QsaTpDevState {
 std::mutex g_qsa_tp_mu;
 QsaTpDevState g_qsa_tp_dev[64];
 
-constexpr int kQsaTpMaxBatch = 128;
+constexpr int kQsaTpMaxBatch = 64;
 
 bool qsa_tp_ensure(int dev, const float* pooled, int64_t max_blocks, cudaStream_t st,
                    QsaTpEntry& out_entry, htp::TwoPassScratch& out_tp, int& out_ctx) {
@@ -5904,26 +5903,21 @@ bool qsa_tp_ensure(int dev, const float* pooled, int64_t max_blocks, cudaStream_
     if (need_entry) {
         QsaTpEntry e;
         const size_t n_sb = static_cast<size_t>((max_blocks + htp::kSbBlocks - 1) / htp::kSbBlocks + 1);
-        const size_t i8_b = static_cast<size_t>(max_blocks + 1) * sizeof(htp::HaloIxBlockI8);
         const size_t env_b = n_sb * sizeof(htp::HaloIxSuperEnvI8);
-        if (cudaMalloc(&e.ix_i8, i8_b) != cudaSuccess ||
-            cudaMalloc(&e.ix_env, env_b) != cudaSuccess ||
+        if (cudaMalloc(&e.ix_env, env_b) != cudaSuccess ||
             cudaMalloc(&e.d_synced, sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&e.d_plan, 4 * sizeof(int32_t)) != cudaSuccess) {
             cudaGetLastError();
-            if (e.ix_i8) cudaFree(e.ix_i8);
             if (e.ix_env) cudaFree(e.ix_env);
             if (e.d_synced) cudaFree(e.d_synced);
             if (e.d_plan) cudaFree(e.d_plan);
             return false;
         }
-        cudaMemsetAsync(e.ix_i8, 0, i8_b, st);
         cudaMemsetAsync(e.ix_env, 0, env_b, st);
         cudaMemsetAsync(e.d_synced, 0, sizeof(int32_t), st);
         cudaMemsetAsync(e.d_plan, 0, 4 * sizeof(int32_t), st);
         e.cap_blocks = max_blocks;
         if (it != ds.entries.end()) {
-            cudaFree(it->second.ix_i8);
             cudaFree(it->second.ix_env);
             cudaFree(it->second.d_synced);
             cudaFree(it->second.d_plan);
@@ -5998,15 +5992,14 @@ bool qsa_int8_two_pass_select(const float* pooled, const float* dead, const floa
     int ctx = 0;
     if (!qsa_tp_ensure(dev, pooled, max_blocks, st, e, tp, ctx)) return false;
     k_qsa_tp_sync_plan<<<1, 32, 0, st>>>(steps, static_cast<int>(nq), e.d_synced, e.d_plan);
-    k_qsa_tp_sync_blocks<<<32, 128, 0, st>>>(pooled, e.d_plan, static_cast<int>(max_blocks), e.ix_i8);
     k_qsa_tp_sync_envs<<<32, 128, 0, st>>>(pooled, e.d_plan, static_cast<int>(max_blocks), e.ix_env);
     const int k_sb = qsa_int8_two_pass_sb();
     for (int64_t off = 0; off < nq; off += kQsaTpMaxBatch) {
         const int64_t cur = std::min<int64_t>(kQsaTpMaxBatch, nq - off);
-        if (!htp::halo_qsa_two_pass_select(e.ix_i8, e.ix_env, q_idx + off * (IDX_HEADS * IDX_DIM),
-                                           steps + off * kStepCount, static_cast<int>(cur),
-                                           static_cast<int>(active_blocks), static_cast<int>(cap),
-                                           k_sb, tp, ids + off * cap, st)) {
+        if (!htp::halo_qsa_two_pass_select_fp32_p2(pooled, e.ix_env, q_idx + off * (IDX_HEADS * IDX_DIM),
+                                                   steps + off * kStepCount, static_cast<int>(cur),
+                                                   static_cast<int>(active_blocks), static_cast<int>(cap),
+                                                   k_sb, tp, ids + off * cap, st)) {
             return false;
         }
     }
@@ -6015,7 +6008,7 @@ bool qsa_int8_two_pass_select(const float* pooled, const float* dead, const floa
 
 bool qsa_int8_two_pass_select_dev(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                   int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
-                                  int32_t* ids, void* stream) {
+                                  int32_t* ids, void* stream, bool exact_fallback) {
     if (!qsa_int8_two_pass_on() || nq <= 0 || nq > kQsaTpMaxBatch || !pooled || !q_idx || !steps || !scores || !ids) return false;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     int dev = 0;
@@ -6025,18 +6018,21 @@ bool qsa_int8_two_pass_select_dev(const float* pooled, const float* dead, const 
     htp::TwoPassScratch tp;
     int ctx = 0;
     if (!qsa_tp_ensure(dev, pooled, max_blocks, st, e, tp, ctx)) return false;
-    const int min_blk = qsa_int8_two_pass_min_blocks();
     const int k_sb = qsa_int8_two_pass_sb();
-    const int eff_min = min_blk < k_sb * htp::kSbBlocks ? k_sb * htp::kSbBlocks : min_blk;
     k_qsa_tp_sync_plan<<<1, 32, 0, st>>>(steps, static_cast<int>(nq), e.d_synced, e.d_plan);
-    k_qsa_tp_sync_blocks<<<32, 128, 0, st>>>(pooled, e.d_plan, static_cast<int>(max_blocks), e.ix_i8);
     k_qsa_tp_sync_envs<<<32, 128, 0, st>>>(pooled, e.d_plan, static_cast<int>(max_blocks), e.ix_env);
+    if (!exact_fallback) {
+        return htp::halo_qsa_two_pass_select_dev_fp32_p2(pooled, e.ix_env, q_idx, steps, static_cast<int>(nq),
+                                                         static_cast<int>(cap), k_sb, 0, tp, ids, st);
+    }
+    const int min_blk = qsa_int8_two_pass_min_blocks();
+    const int eff_min = min_blk < k_sb * htp::kSbBlocks ? k_sb * htp::kSbBlocks : min_blk;
     htp::k_qsa_gate_exact_steps<<<static_cast<unsigned>((nq + 31) / 32), 32, 0, st>>>(
         steps, static_cast<int>(nq), eff_min, tp.exact_steps);
     qsa_block_scores(pooled, dead, q_idx, tp.exact_steps, nq, max_blocks, s, scores, stream);
     qsa_block_topk(scores, tp.exact_steps, nq, max_blocks, cap, s, ids, stream);
-    return htp::halo_qsa_two_pass_select_dev(e.ix_i8, e.ix_env, q_idx, steps, static_cast<int>(nq),
-                                             static_cast<int>(cap), k_sb, eff_min, tp, ids, st);
+    return htp::halo_qsa_two_pass_select_dev_fp32_p2(pooled, e.ix_env, q_idx, steps, static_cast<int>(nq),
+                                                     static_cast<int>(cap), k_sb, eff_min, tp, ids, st);
 }
 #else
 bool qsa_int8_two_pass_on() { return false; }
@@ -6046,7 +6042,7 @@ bool qsa_int8_two_pass_prepare(const float*, int64_t, void*) { return false; }
 bool qsa_int8_two_pass_select(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
                               const QsaShapes&, int32_t*, void*, int64_t) { return false; }
 bool qsa_int8_two_pass_select_dev(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
-                                  const QsaShapes&, float*, int32_t*, void*) { return false; }
+                                  const QsaShapes&, float*, int32_t*, void*, bool) { return false; }
 #endif
 
 }  // namespace strata::kernels

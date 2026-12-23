@@ -157,10 +157,11 @@ bool qsa_int8_two_pass_prepare(const float* pooled, int64_t max_blocks, void* st
 bool qsa_int8_two_pass_select(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                               int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
                               void* stream, int64_t active_blocks);
-/// Graph-capturable decode / MTP-verify (n=1..16) entry point: constant capacity-sized grids, device-side gating
-/// (queries below min_blocks run exact FP32 qsa_block_scores + qsa_block_topk; queries >= min_blocks run Two-Pass INT8).
+/// Graph-capturable decode / MTP-verify (n=1..64) entry point: constant capacity-sized grids.
+/// When exact_fallback=true (default), device-side gating runs exact FP32 below min_blocks; when false (long-context
+/// dual-graph variant), skips exact_steps gating and FP32 fallback launches completely.
 bool qsa_int8_two_pass_select_dev(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                   int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
-                                  int32_t* ids, void* stream);
+                                  int32_t* ids, void* stream, bool exact_fallback = true);
 
 }  // namespace strata::kernels
