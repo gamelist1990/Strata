@@ -641,10 +641,10 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
-    if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
+    if (f.had_gu) {   // Hadamard-folded gate/up: quantize rotated x, never raw x (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
-        hadamard_rotate(tmp.data(), (int) f.n_embd, f.had_block, f.gu_signs);
+        hadamard_rotate(tmp.data(), (int) f.n_embd, f.had_block, f.gu_signs, f.had_signs_after);
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
@@ -663,7 +663,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (f.had_d) {
         thread_local std::vector<float> tmp;
         tmp.assign(h, h + f.n_ff);
-        hadamard_rotate(tmp.data(), (int) f.n_ff, f.had_block, f.d_signs);
+        hadamard_rotate(tmp.data(), (int) f.n_ff, f.had_block, f.d_signs, f.had_signs_after);
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);

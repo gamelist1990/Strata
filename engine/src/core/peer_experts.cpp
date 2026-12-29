@@ -464,14 +464,14 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
 
         const float* cur_x = d_x_m + (size_t) tb * H;
         if (f.had_gu) {
-            strata::kernels::hadamard_rows(cur_x, d_x_, n, H, f.had_block, d_sx_, s);
+            strata::kernels::hadamard_rows(cur_x, d_x_, n, H, f.had_block, d_sx_, s, f.had_signs_after);
             strata::kernels::quantize_q8_1_rows(d_x_, n, H, d_q8_, s);
         } else {
             strata::kernels::quantize_q8_1_rows(cur_x, n, H, d_q8_, s);
         }
 
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-        if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+        if (f.had_d) { L.had_block = f.had_block; L.had_signs_after = f.had_signs_after; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(
             L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
             CAP, CAP, d_q8_, d_scratch_, d_out_, s
@@ -546,10 +546,10 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     if (lay.native) {
         const auto& f = lay.fmt[(size_t) layer];
         // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
-        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
+        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s, f.had_signs_after);
         strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-        if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+        if (f.had_d) { L.had_block = f.had_block; L.had_signs_after = f.had_signs_after; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);
     } else {

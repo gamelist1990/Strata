@@ -975,6 +975,72 @@ void dot_iq4_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
     *s = sumf;
 }
 
+void dot_ptq1_s_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    const int qk = QK_PTQ1_S;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+
+    const block_ptq1_s* STRATA_RESTRICT x = (const block_ptq1_s*) vx;
+    const block_q8_0*   STRATA_RESTRICT y = (const block_q8_0*)   vy;
+
+    static const float   step_table[20] = { STRATA_PTQ1_S_STEP_TABLE };
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const size_t  stages[3] = {32, 16, 8};
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        int8_t q[QK_PTQ1_S];
+        int o = 0;
+
+        size_t j = 0;
+        for (size_t st = 0; st < 3; ++st) {
+            const size_t c = stages[st];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t nn = 0; nn < 5; ++nn) {
+                    for (size_t m = 0; m < c; ++m) {
+                        const uint8_t v  = (uint8_t) (x[i].qs[j + m] * pow3[nn]);
+                        const int16_t xi = ((uint16_t) v * 3) >> 8;
+                        q[o++] = (int8_t) (xi - 1);
+                    }
+                }
+            }
+        }
+        for (size_t nn = 0; nn < 4; ++nn) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                const uint8_t v  = (uint8_t) (x[i].qh[h] * pow3[nn]);
+                const int16_t xi = ((uint16_t) v * 3) >> 8;
+                q[o++] = (int8_t) (xi - 1);
+            }
+        }
+
+        const float d0 = fp16_to_fp32(x[i].d);
+        float sumi = 0.0f;
+
+        for (int k = 0; k < 4; k++) {
+            const block_q8_0* STRATA_RESTRICT yb = &y[i * 4 + k];
+            const float d1 = fp16_to_fp32(yb->d);
+            float sum_block = 0.0f;
+            for (int gg = 0; gg < 8; ++gg) {
+                const int g    = 8 * k + gg;
+                const int code = (x[i].st[g >> 2] >> (2 * (g & 3))) & 3;
+                int used = 0;
+                int sg   = 0;
+                for (int e = 0; e < 4; ++e) {
+                    used += (q[4 * g + e] != 0);
+                    sg   += (int) q[4 * g + e] * (int) yb->qs[4 * gg + e];
+                }
+                sum_block += step_table[5 * code + used] * (float) sg;
+            }
+            sumi += d1 * sum_block;
+        }
+        sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
 }  // namespace generic
 
 namespace {
@@ -985,7 +1051,7 @@ const DotKernel kGeneric[] = {
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0), ENTRY(Q2_K, Q8_K, q2_K_q8_K),   ENTRY(Q3_K, Q8_K, q3_K_q8_K),   ENTRY(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY(Q5_K, Q8_K, q5_K_q8_K),   ENTRY(Q6_K, Q8_K, q6_K_q8_K),   ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),  ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY(IQ2_XXS, Q8_K, iq2_xxs_q8_K), ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K), ENTRY(IQ2_S, Q8_K, iq2_s_q8_K), ENTRY(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
-    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K),
+    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K), ENTRY(PTQ1_S, Q8_0, ptq1_s_q8_0),
 };
 #undef ENTRY
 }  // namespace

@@ -58,36 +58,27 @@ struct W45DecodeFastConfig {
 
     static W45DecodeFastConfig from_env() noexcept {
         W45DecodeFastConfig c{};
-        c.enabled = env_bool_default_on("STRATA_W45_DECODE_FAST");
-        c.bkey_buckets = c.enabled && env_bool_default_on("STRATA_W45_BKEY_BUCKETS");
-        c.zero_doorbell = c.enabled && env_bool_default_on("STRATA_W45_ZERO_DOORBELL");
-        c.per_layer_zero_doorbell =
-            c.enabled && c.zero_doorbell && env_bool_default_on("STRATA_W46_PER_LAYER_ZERO_DOORBELL");
-        c.dynamic_zero_doorbell =
-            c.enabled && c.zero_doorbell && env_bool_default_on("STRATA_W47_DYNAMIC_ZERO_DOORBELL");
-        c.bkey_slot_independent =
-            c.enabled && c.bkey_buckets && env_bool_default_on("STRATA_W46_BKEY_NORMALIZE");
-        c.cuda0_opt = c.enabled && env_bool_default_on("STRATA_W45_CUDA0_OPT");
-        c.gdn_sp_opt = c.cuda0_opt && env_bool_default_on("STRATA_W45_GDN_SP_OPT");
-        c.gdn_groups_opt = c.cuda0_opt && env_bool_default_on("STRATA_W45_GDN_GROUPS");
-        c.attn_rows_opt = c.cuda0_opt && env_bool_default_on("STRATA_W45_ATTN_ROWS");
-        c.moe_batch_share = c.cuda0_opt && env_bool_default_on("STRATA_W45_MOE_BATCH_SHARE");
-        c.doorbell_spin_mask = static_cast<uint32_t>(
-            env_i64("STRATA_W45_DOORBELL_SPIN_MASK", 16383, 63, 65535));
-        c.doorbell_query_us = env_i64("STRATA_W45_DOORBELL_QUERY_US", 2000, 500, 200000);
-        c.graph_pool_reserve_mib = env_i64("STRATA_W46_GRAPH_POOL_RESERVE_MIB", 160, 0, 1024);
-        c.layer_scoped_adapt_doorbell =
-            c.enabled && c.zero_doorbell && env_bool_default_on("STRATA_W48_LAYER_SCOPED_ADAPT_DOORBELL");
-        c.proactive_xcache_purge =
-            c.enabled && env_bool_default_on("STRATA_W48_PROACTIVE_XCACHE_PURGE");
-        c.c8_slot_reclaim =
-            c.enabled && env_bool_default_on("STRATA_W48_C8_SLOT_RECLAIM");
-        c.proactive_purge_trigger_mib =
-            env_i64("STRATA_W48_PROACTIVE_PURGE_TRIGGER_MIB", 548, 512, 1024);
-        c.proactive_purge_mib =
-            env_i64("STRATA_W48_PROACTIVE_PURGE_MIB", 64, 16, 256);
-        c.c8_safe_free_floor_mib =
-            env_i64("STRATA_W48_C8_SAFE_FLOOR_MIB", 540, 512, 768);
+        // Standard verified decode fastpath (obsolete W45-W48 toggles removed; bkey_buckets/normalize permanently OFF)
+        c.enabled = true;
+        c.bkey_buckets = false;
+        c.zero_doorbell = true;
+        c.per_layer_zero_doorbell = true;
+        c.dynamic_zero_doorbell = true;
+        c.bkey_slot_independent = false;
+        c.cuda0_opt = true;
+        c.gdn_sp_opt = true;
+        c.gdn_groups_opt = true;
+        c.attn_rows_opt = true;
+        c.moe_batch_share = true;
+        c.doorbell_spin_mask = 16383u;
+        c.doorbell_query_us = 2000;
+        c.graph_pool_reserve_mib = 160;
+        c.layer_scoped_adapt_doorbell = true;
+        c.proactive_xcache_purge = true;
+        c.c8_slot_reclaim = true;
+        c.proactive_purge_trigger_mib = 548;
+        c.proactive_purge_mib = 64;
+        c.c8_safe_free_floor_mib = 544;
         return c;
     }
 };

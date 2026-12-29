@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.77 LANGUAGES CXX)
+project(strata VERSION 0.1.78 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -1070,6 +1070,10 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    add_executable(pack_of_pups_ptq1s_test tests/test_pack_of_pups_ptq1s.cpp)
+    target_include_directories(pack_of_pups_ptq1s_test PRIVATE include ${_strata_gpu_include_directories})
+    target_link_libraries(pack_of_pups_ptq1s_test PRIVATE strata_engine strata_kernels strata_kernels_cpu strata_artifact strata_quant ${_strata_gpu_runtime_target})
+    add_test(NAME pack_of_pups_ptq1s_test COMMAND pack_of_pups_ptq1s_test)
     if(TARGET ggml-cpu)   # (both read ggml's headers and run ggml-cpu as the reference)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})

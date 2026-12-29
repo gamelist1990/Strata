@@ -2128,7 +2128,7 @@ std::optional<int> load_weight_stages(const WeightInputs& input, const WeightHoo
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
             const char* res_ev = std::getenv("STRATA_KV_GROW_RESIDENT");
-            const bool allow_resident = res_ev != nullptr && res_ev[0] != '\0' && res_ev[0] != '0';
+            const bool allow_resident = (res_ev == nullptr || res_ev[0] == '\0') ? true : (res_ev[0] != '0');
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && (!o.resident_cpu_experts || allow_resident) && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&

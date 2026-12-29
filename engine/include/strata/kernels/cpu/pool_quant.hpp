@@ -43,7 +43,7 @@ struct Tr {
     void from_float(const float* x, void* y, int64_t n) const { q(x, y, n); }
 };
 inline Tr traits(int type) {
-    constexpr int kN = 64;   // ggml's ids below the trellis types; those are tq_cpu.hpp's and never asked here
+    constexpr int kN = 256;  // covers standard ggml types + custom PTQ1_0 (143) / PTQ1_S (150)
     static Tr cache[kN];
     static std::once_flag once[kN];
     if (type < 0 || type >= kN) return Tr{};

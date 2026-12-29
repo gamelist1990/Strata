@@ -656,7 +656,8 @@ STRATA_FORCE_INLINE void q5k_row_accum(const block_q5_K& blk, int i, int nb,
         const __m128i prod = _mm_madd_epi16(mins, q8s);
         const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
         const int mtot = _mm_extract_epi32(hsum, 0);
-        acc_m = _mm512_mask3_fmadd_ps(_mm512_set1_ps(-yd * xdmin), _mm512_set1_ps((float) mtot), acc_m, (__mmask16) (1u << (MinBase + T)));
+        const __m512 mprod = _mm512_mul_ps(_mm512_set1_ps(-yd * xdmin), _mm512_set1_ps((float) mtot));
+        acc_m = _mm512_mask_add_ps(acc_m, (__mmask16) (1u << (MinBase + T)), acc_m, mprod);
         const __m512i s0 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc0)), _mm256_set1_epi32(sc1), 1);
         __m512i sumi0 = _mm512_dpwssd_epi32(zero, s0, _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512((const void*) (y->qs))));
         const __m512i s1 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc2)), _mm256_set1_epi32(sc3), 1);
@@ -773,7 +774,8 @@ STRATA_NOINLINE void q5k_rows_direct(const block_q5_K* w, int nb, const void* co
             const __m128i prod = _mm_madd_epi16(mins, q8s);
             const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
             const int mtot = _mm_extract_epi32(hsum, 0);
-            acc_m = _mm256_mask3_fmadd_ps(_mm256_set1_ps(-yd * xdmin), _mm256_set1_ps((float) mtot), acc_m, (__mmask8) (1u << T));
+            const __m256 mprod = _mm256_mul_ps(_mm256_set1_ps(-yd * xdmin), _mm256_set1_ps((float) mtot));
+            acc_m = _mm256_mask_add_ps(acc_m, (__mmask8) (1u << T), acc_m, mprod);
             const __m512i s0 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc0)), _mm256_set1_epi32(sc1), 1);
             __m512i sumi0 = _mm512_dpwssd_epi32(zero, s0, _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512((const void*) (y->qs))));
             const __m512i s1 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc2)), _mm256_set1_epi32(sc3), 1);
@@ -807,7 +809,8 @@ STRATA_NOINLINE void q5k_tile(const Q5KExp* e, int nb, const void* const* act, c
             const __m128i prod = _mm_madd_epi16(b.mins, q8s);
             const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
             const int mtot = _mm_extract_epi32(hsum, 0);
-            acc_m = _mm256_mask3_fmadd_ps(_mm256_set1_ps(-y->d * b.xdmin), _mm256_set1_ps((float) mtot), acc_m, (__mmask8) (1u << T));
+            const __m256 mprod = _mm256_mul_ps(_mm256_set1_ps(-y->d * b.xdmin), _mm256_set1_ps((float) mtot));
+            acc_m = _mm256_mask_add_ps(acc_m, (__mmask8) (1u << T), acc_m, mprod);
             at<T>(acc) = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(q5k_sumi_stream(b, y->qs)), at<T>(acc));
         });
     }
@@ -2069,7 +2072,6 @@ STRATA_FORCE_INLINE void q3k_row_accum(const block_q3_K& blk, int i,
     const __m256i m3 = _mm256_set1_epi8(3);
     const float xd = h2f(blk.d);
     const __m128i scales = q3k_unpack_scales_128(blk.scales);
-    const __m256i scales16 = _mm256_cvtepi8_epi16(scales);
     const __m512i s01 = q6k_scale_zmm(scales, 0, 1);
     const __m512i s23 = q6k_scale_zmm(scales, 2, 3);
     const __m512i s45 = q6k_scale_zmm(scales, 4, 5);
@@ -2098,18 +2100,24 @@ STRATA_FORCE_INLINE void q3k_row_accum(const block_q3_K& blk, int i,
     const __m512i w2 = _mm512_inserti64x4(_mm512_castsi256_si512(q4), q5, 1);
     const __m512i w3 = _mm512_inserti64x4(_mm512_castsi256_si512(q6), q7, 1);
     const __m512i zero = _mm512_setzero_si512();
+    const __m512i four = _mm512_set1_epi8(4);
     constexpr __mmask16 kAccMask = HalfIdx == 0 ? (__mmask16) 0x00FFu : (__mmask16) 0xFF00u;
     unroll_nt<NT>([&]<int T>() {
         const block_q8_K* y = (const block_q8_K*) act[T] + i;
-        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
-        const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales16), 2);
-        __m512i sumi0 = _mm512_dpwssd_epi32(zero, s01, _mm512_maddubs_epi16(w0, _mm512_loadu_si512((const void*) (y->qs))));
-        __m512i sumi1 = _mm512_dpwssd_epi32(zero, s23, _mm512_maddubs_epi16(w1, _mm512_loadu_si512((const void*) (y->qs + 64))));
-        sumi0 = _mm512_dpwssd_epi32(sumi0, s45, _mm512_maddubs_epi16(w2, _mm512_loadu_si512((const void*) (y->qs + 128))));
-        sumi1 = _mm512_dpwssd_epi32(sumi1, s67, _mm512_maddubs_epi16(w3, _mm512_loadu_si512((const void*) (y->qs + 192))));
+        const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
+        const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
+        const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
+        const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+        const __m512i p0 = _mm512_sub_epi16(_mm512_maddubs_epi16(w0, y0), _mm512_maddubs_epi16(four, y0));
+        const __m512i p1 = _mm512_sub_epi16(_mm512_maddubs_epi16(w1, y1), _mm512_maddubs_epi16(four, y1));
+        const __m512i p2 = _mm512_sub_epi16(_mm512_maddubs_epi16(w2, y2), _mm512_maddubs_epi16(four, y2));
+        const __m512i p3 = _mm512_sub_epi16(_mm512_maddubs_epi16(w3, y3), _mm512_maddubs_epi16(four, y3));
+        __m512i sumi0 = _mm512_dpwssd_epi32(zero, s01, p0);
+        __m512i sumi1 = _mm512_dpwssd_epi32(zero, s23, p1);
+        sumi0 = _mm512_dpwssd_epi32(sumi0, s45, p2);
+        sumi1 = _mm512_dpwssd_epi32(sumi1, s67, p3);
         const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
-        const __m256i sumi = _mm256_sub_epi32(
-            _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1)), q8sclsub);
+        const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
         const __m512i s512 = HalfIdx == 0 ? _mm512_castsi256_si512(sumi) : _mm512_broadcast_i64x4(sumi);
         at<T>(acc) = _mm512_mask3_fmadd_ps(_mm512_set1_ps(y->d * xd), _mm512_cvtepi32_ps(s512), at<T>(acc), kAccMask);
     });

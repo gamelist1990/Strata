@@ -57,7 +57,7 @@ struct Config {
     uint64_t mem_free_floor_mib = 512;// W43: STRATA_W43_PF_MEM_FREE_FLOOR_MIB (default 512 MiB, [128..8192])
     bool dual_mem_guard = true;       // W43: STRATA_W43_PF_DUAL_MEM_GUARD (default 1: require MemFree & MemAvailable)
     bool coalesce_buffered_reads = true; // W43: STRATA_W43_PF_COALESCE_PREADV (default 1)
-    bool dontneed_after_layer = true; // STRATA_W42_PF_DONTNEED (default 1)
+    bool dontneed_after_layer = false; // Standard OFF (DONTNEED harms QLC re-read latency)
     int stager_batch = 4;             // STRATA_W42_PF_STAGER_BATCH (default 4, [1..16])
     int stager_threads = 16;          // STRATA_W42_PF_STAGER_THREADS (default 16, [4..32])
 };
@@ -242,8 +242,8 @@ inline const Config& config() noexcept {
             std::getenv("STRATA_W42_PF_MEM_FLOOR_MIB"),
             free_floor,
             std::getenv("STRATA_W43_PF_DUAL_MEM_GUARD"),
-            std::getenv("STRATA_W43_PF_COALESCE_PREADV"),
-            std::getenv("STRATA_W42_PF_DONTNEED"),
+            "1",  // Coalesced preadv standard ON
+            "0",  // DONTNEED permanently OFF (QLC regression dead-end)
             std::getenv("STRATA_W42_PF_STAGER_BATCH"),
             std::getenv("STRATA_W42_PF_STAGER_THREADS"),
             read_proc_mem_mib_fast().total_mib);
@@ -541,12 +541,7 @@ inline bool pipe_48_enabled_w47(const char* env_val, uint64_t total_mib) noexcep
     return !is_low_mem_total_host(total_mib);
 }
 
-inline bool pipe_48_enabled_w47() noexcept {
-    static const bool on = pipe_48_enabled_w47(
-        std::getenv("STRATA_W44_PF_PIPE_48"),
-        read_proc_mem_mib_fast().total_mib);
-    return on;
-}
+inline constexpr bool pipe_48_enabled_w47() noexcept { return true; }
 
 inline bool one_sc_reclaim_enabled() noexcept {
     static const bool on = parse_env_bool(std::getenv("STRATA_W47_PF_1SC_RECLAIM"), true);
@@ -1029,17 +1024,8 @@ inline bool pipe_48_enabled_w49(const char* w44_env_val,
         deep_pipe_free_vram_mib_hint().load(std::memory_order_relaxed));
 }
 
-inline bool pipe_48_enabled_w49() noexcept {
-    static const char* w44_env = std::getenv("STRATA_W44_PF_PIPE_48");
-    static const char* w49_env = std::getenv("STRATA_W49_PF_DEEP_PIPE");
-    static const uint64_t total_mib = read_proc_mem_mib_fast().total_mib;
-    return pipe_48_enabled_w49(w44_env, w49_env, total_mib);
-}
-
-inline bool pipe_64_enabled_w98() noexcept {
-    static const bool on = parse_env_bool(std::getenv("STRATA_W44_PF_PIPE_64"), false);
-    return on;
-}
+inline constexpr bool pipe_48_enabled_w49() noexcept { return true; }
+inline constexpr bool pipe_64_enabled_w98() noexcept { return true; }
 
 // W52-PF-KVG-LO-CLAMP: Clamp Prefill loan upper bound to kvg.lo when kvg.on && kvg.from_cache
 // so sp never touches unmapped VMM slots [kvg.lo .. xcache.slots() - 1].

@@ -1615,10 +1615,7 @@ bool ReadPartContext::read(int64_t a0, int64_t b0, std::string& e) {
             if (src.pc_lock_ready()) {
                 src.start_post_prefill_rewarm_async("post-prefill");
             } else {
-                static const bool prefill_drop_pc = [] {
-                    const char* v = std::getenv("STRATA_PREFILL_DROP_PAGECACHE");
-                    return v == nullptr || v[0] != '0';
-                }();
+                constexpr bool prefill_drop_pc = false;  // Permanently OFF (prevents post-prefill page-cache spike)
                 static const bool selective_on =
                     strata::core::parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
                 if (prefill_drop_pc) {

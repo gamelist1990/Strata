@@ -160,6 +160,9 @@ struct AdaptiveTierController {
     void adapt_quiesce();
     void a_pl_settle();
     void save_profile(const char* why);
+    void on_request_complete();
+    bool run_idle_global_rebalance(const std::function<bool()>& should_preempt);
+    double idle_rebalance_trigger_s() const;
     void run_warm_seed_swaps(const strata::core::PrefillWarmSeedResult& sr, const char* tag, int active_b = 1);
     void save_prefix_expert_profiles(const std::vector<int64_t>& prompt_ids, int64_t anchor1, int64_t anchor2);
     bool try_cached_prefix_warm_seed(const std::vector<int64_t>& prompt_ids, int64_t reuse_len, int slot_id = -1);

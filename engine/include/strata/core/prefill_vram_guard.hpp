@@ -232,24 +232,9 @@ inline bool w48_pf_1sc_enabled(const char* env_val) noexcept {
     return !(env_val[0] == '0' && env_val[1] == '\0');
 }
 
-inline bool w48_pf_1sc_enabled() noexcept {
-    static const bool on = w48_pf_1sc_enabled(std::getenv("STRATA_W48_PF_1SC"));
-    return on;
-}
-
-inline int64_t w67_1sc_mid_prompt_tokens_min() noexcept {
-    static const int64_t v = read_env_i64("STRATA_W67_1SC_MIN_TOKENS", 2560);
-    return v;
-}
-
-inline bool w102_vram_q8_loan_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_W102_VRAM_Q8_LOAN");
-        if (v == nullptr || v[0] == '\0') return true;
-        return !(v[0] == '0' && v[1] == '\0');
-    }();
-    return on;
-}
+inline constexpr bool w48_pf_1sc_enabled() noexcept { return true; }
+inline constexpr int64_t w67_1sc_mid_prompt_tokens_min() noexcept { return 4096; }
+inline constexpr bool w102_vram_q8_loan_enabled() noexcept { return true; }
 
 inline int64_t prefill_pre_evict_target_mib(int64_t floor_mib, int64_t prompt_tokens, bool co_read,
                                             bool w48_1sc_on) {

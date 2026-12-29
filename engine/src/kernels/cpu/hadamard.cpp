@@ -65,6 +65,13 @@ bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, 
             std::string extra;
             if (ss >> extra) { err = path + ": a signs line longer than its width"; return false; }
             h.signs.emplace((int) w, std::move(v));
+        } else if (key == "sign_mode") {
+            std::string mode;
+            if (!(ss >> mode) || (mode != "identity" && mode != "explicit" && mode != "explicit-post")) {
+                err = path + ": bad sign_mode line: " + line;
+                return false;
+            }
+            h.signs_after = (mode == "explicit-post");
         } else if (key == "layer") {
             long long l = -1;
             int g = -1, u = -1, d = -1;
@@ -89,8 +96,8 @@ bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, 
     return true;
 }
 
-void hadamard_rotate(float* x, int n, int block, const float* signs) {
-    if (signs)
+void hadamard_rotate(float* x, int n, int block, const float* signs, bool signs_after) {
+    if (signs && !signs_after)
         for (int i = 0; i < n; ++i) x[i] *= signs[i];
     const float scale = 1.0f / std::sqrt((float) block);
     for (int b0 = 0; b0 < n; b0 += block) {
@@ -105,6 +112,8 @@ void hadamard_rotate(float* x, int n, int block, const float* signs) {
                 }
         for (int i = 0; i < block; ++i) v[i] *= scale;
     }
+    if (signs && signs_after)
+        for (int i = 0; i < n; ++i) x[i] *= signs[i];
 }
 
 }  // namespace strata::kernels::cpu

@@ -3523,20 +3523,8 @@ template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
     occ = o;
     d.t75_set |= t75_bit(T, GU);
 }
-bool w110_fused_q3k_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_W110_FUSED_Q3K");
-        return v != nullptr && v[0] != '0';
-    }();
-    return on;
-}
-bool w104_fused_2cta_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_W104_FUSED_2CTA");
-        return v == nullptr || v[0] != '0';
-    }();
-    return on;
-}
+constexpr bool w110_fused_q3k_enabled() { return false; }  // Permanently OFF (proven slower)
+constexpr bool w104_fused_2cta_enabled() { return true; }  // Standard sm_75 2-CTA/SM fused path
 template <int T, bool GU> void t75_setup_nt(DevInfo& d) {
 #if STRATA_PF_WIDE_PARAMS
     if ((kT75Formats & t75_bit(T, GU)) == 0) return;

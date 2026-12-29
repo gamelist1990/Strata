@@ -60,7 +60,6 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -74,6 +73,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight") t[r] = &ti;
         if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+        const int64_t H = (int64_t) t[0]->shape[0], FF_FULL = (int64_t) t[0]->shape[1], FF = FF_FULL;
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
@@ -103,7 +103,17 @@ int main(int argc, char** argv) {
         const int CAP = std::getenv("BENCH_CAP") ? std::max(G, std::atoi(std::getenv("BENCH_CAP"))) : G, CAPE = std::max(NE, CAP);
         std::vector<unsigned long long> ptr(G);
         std::vector<int32_t> start(G + 1), dst(NE), tok(NE);
-        const auto L = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
+        auto L = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
+        float* dsigns = nullptr;
+        if (f.gu_type == 150) {
+            L.had_block = 512;
+            L.had_signs_after = true;
+            std::vector<float> hsigns((size_t) FF);
+            for (int64_t i = 0; i < FF; ++i) hsigns[i] = (i & 1) ? -1.0f : 1.0f;
+            cudaMalloc(&dsigns, (size_t) FF * 4);
+            cudaMemcpy(dsigns, hsigns.data(), (size_t) FF * 4, cudaMemcpyHostToDevice);
+            L.d_signs = dsigns;
+        }
         uint8_t* dblob;
         void *dx, *dxq, *dscr;
         float* dout;

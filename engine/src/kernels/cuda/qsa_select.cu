@@ -26,6 +26,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
+
+#if !defined(__HIPCC__)
+#include "../../q4lite/q4_qsa_two_pass.cuh"
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -3841,11 +3846,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         }
         if (dev_cc_val < 80) {
             if (dev_cc_val == 75) {
-                static const bool tc_sm75_on = [] {
-                    const char* v = std::getenv("STRATA_SELECT_TC_SM75");
-                    return v != nullptr && v[0] == '1' && v[1] == '\0';
-                }();
-                if (tc_sm75_on) {
+                if (true) {  // Standard sm_75 TC block_scores
                     static std::atomic<int> sm75_bin_ok[64];
                     int bok75 = sm75_bin_ok[dev].load(std::memory_order_acquire);
                     if (bok75 == 0) {
@@ -5735,6 +5736,379 @@ bool qsa_block_scores_two_pass(const float*, const float*, const float*, const i
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }
+#endif
+
+// ==== STRATA_QSA_TWO_PASS (64-token bounding-box hierarchical INT8 __dp4a scorer + VGPR Top-512, sm_61+/sm_75) ====
+#if !defined(__HIPCC__)
+namespace {
+namespace htp = strata::q4lite::halo_qsa;
+
+static_assert(kStepCount == 4 && kStepPos == 0 && kStepNKv == 1 && kStepNBid == 2 && kStepWidth == 3,
+              "q4_qsa_two_pass.cuh step layout must match strata::kernels");
+
+__device__ __forceinline__ uint64_t qsa_tp_hash_mix(uint64_t h, uint32_t v) {
+    h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+__device__ __forceinline__ uint64_t qsa_tp_sample_fp(const float* __restrict__ ix_pooled, int anchor_nbid, int lane) {
+    // 5 anchor blocks across [0, anchor_nbid): detects conversation switches even with identical n_bid & shared prefix.
+    const int bs[5] = {0, anchor_nbid >> 2, anchor_nbid >> 1, (anchor_nbid * 3) >> 2, anchor_nbid - 1};
+    uint64_t h = 0xcbf29ce484222325ull ^ static_cast<uint64_t>(lane * 1315423911u);
+#pragma unroll
+    for (int s = 0; s < 5; ++s) {
+        const int b = bs[s];
+        const float4 v = *reinterpret_cast<const float4*>(ix_pooled + static_cast<size_t>(b) * htp::kIxDim + lane * 4);
+        h = qsa_tp_hash_mix(h, __float_as_uint(v.x));
+        h = qsa_tp_hash_mix(h, __float_as_uint(v.y));
+        h = qsa_tp_hash_mix(h, __float_as_uint(v.z));
+        h = qsa_tp_hash_mix(h, __float_as_uint(v.w));
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(h), o);
+        const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(h >> 32), o);
+        h ^= (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+__global__ void __launch_bounds__(32) k_qsa_tp_sync_plan(const float* __restrict__ ix_pooled,
+                                                         const int32_t* __restrict__ steps, int nq, int max_blocks,
+                                                         int32_t* __restrict__ d_synced,
+                                                         int32_t* __restrict__ d_plan) {
+    const int lane = threadIdx.x & 31;
+    int max_nbid = 0;
+    for (int i = 0; i < nq; ++i) {
+        const int nb = steps[static_cast<size_t>(i) * kStepCount + kStepNBid];
+        if (nb > max_nbid) max_nbid = nb;
+    }
+    if (max_nbid > max_blocks) max_nbid = max_blocks;
+    if (max_nbid <= 0) {
+        if (lane == 0) {
+            d_plan[0] = 0; d_plan[1] = 0; d_plan[2] = 0;
+            d_synced[0] = 0; d_synced[1] = 0; d_synced[2] = 0; d_synced[3] = 0;
+        }
+        return;
+    }
+    const int prev = d_synced[0];
+    const uint64_t prev_fp = (static_cast<uint64_t>(static_cast<uint32_t>(d_synced[2])) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(d_synced[1]));
+    const int prev_anchor = d_synced[3];
+
+    bool need_full = (prev <= 0 || max_nbid < prev || prev_anchor <= 0 || prev_anchor > max_nbid);
+    if (!need_full) {
+        const uint64_t fp_check = qsa_tp_sample_fp(ix_pooled, prev_anchor, lane);
+        if (fp_check != prev_fp) need_full = true;
+    }
+    if (need_full) {
+        const uint64_t new_fp = qsa_tp_sample_fp(ix_pooled, max_nbid, lane);
+        if (lane == 0) {
+            d_plan[0] = 0;
+            d_plan[1] = max_nbid;
+            d_plan[2] = 1;
+            d_synced[0] = max_nbid;
+            d_synced[1] = static_cast<int32_t>(static_cast<uint32_t>(new_fp));
+            d_synced[2] = static_cast<int32_t>(static_cast<uint32_t>(new_fp >> 32));
+            d_synced[3] = max_nbid;
+        }
+        return;
+    }
+    if (max_nbid == prev) {
+        if (lane == 0) {
+            d_plan[0] = 0; d_plan[1] = 0; d_plan[2] = 0;
+        }
+        return;
+    }
+    const bool advance_anchor = (max_nbid >= prev_anchor + 256);
+    const uint64_t new_fp = advance_anchor ? qsa_tp_sample_fp(ix_pooled, max_nbid, lane) : prev_fp;
+    if (lane == 0) {
+        const int b0 = prev > 1 ? prev - 1 : 0;
+        d_plan[0] = b0;
+        d_plan[1] = max_nbid;
+        d_plan[2] = (max_nbid > b0) ? 1 : 0;
+        d_synced[0] = max_nbid;
+        if (advance_anchor) {
+            d_synced[1] = static_cast<int32_t>(static_cast<uint32_t>(new_fp));
+            d_synced[2] = static_cast<int32_t>(static_cast<uint32_t>(new_fp >> 32));
+            d_synced[3] = max_nbid;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) k_qsa_tp_sync_blocks(const float* __restrict__ ix_pooled,
+                                                            const int32_t* __restrict__ d_plan,
+                                                            int max_blocks,
+                                                            htp::HaloIxBlockI8* __restrict__ out) {
+    if (!d_plan[2]) return;
+    const int b0 = d_plan[0];
+    const int b1 = min(d_plan[1], max_blocks);
+    if (b1 <= b0) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int step = static_cast<int>(gridDim.x) * 4;
+    for (int b = b0 + static_cast<int>(blockIdx.x) * 4 + warp; b < b1; b += step) {
+        const float4 v = *reinterpret_cast<const float4*>(ix_pooled + static_cast<size_t>(b) * htp::kIxDim + lane * 4);
+        float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+        auto qclamp = [](float x) -> int8_t {
+            int q = static_cast<int>(rintf(x));
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            return static_cast<int8_t>(q);
+        };
+        int8_t* dst = out[b].k + lane * 4;
+        dst[0] = qclamp(v.x * inv);
+        dst[1] = qclamp(v.y * inv);
+        dst[2] = qclamp(v.z * inv);
+        dst[3] = qclamp(v.w * inv);
+        if (lane == 0) out[b].scale = am / 127.0f;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_qsa_tp_sync_envs(const float* __restrict__ ix_pooled,
+                                                          const int32_t* __restrict__ d_plan,
+                                                          int max_blocks,
+                                                          htp::HaloIxSuperEnvI8* __restrict__ env) {
+    if (!d_plan[2]) return;
+    const int b0 = d_plan[0];
+    const int b1 = min(d_plan[1], max_blocks);
+    if (b1 <= b0) return;
+    __shared__ float s_am[4];
+    const int d = threadIdx.x;   // 0..127
+    const int sb0 = b0 >> 4;
+    const int sb1 = ((b1 - 1) >> 4) + 1;
+    for (int sb = sb0 + static_cast<int>(blockIdx.x); sb < sb1; sb += static_cast<int>(gridDim.x)) {
+        const int b_lo = sb * htp::kSbBlocks;
+        const int b_hi = min(b_lo + htp::kSbBlocks, b1);
+        float lo = 1e30f, hi = -1e30f;
+        for (int b = b_lo; b < b_hi; ++b) {
+            const float v = ix_pooled[static_cast<size_t>(b) * htp::kIxDim + d];
+            lo = fminf(lo, v);
+            hi = fmaxf(hi, v);
+        }
+        if (b_lo >= b_hi) { lo = 0.0f; hi = 0.0f; }
+        float am = fmaxf(fabsf(lo), fabsf(hi));
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        if ((d & 31) == 0) s_am[d >> 5] = am;
+        __syncthreads();
+        am = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
+        const float sc = am > 0.0f ? am / 127.0f : 0.0f;
+        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+        int qhi = am > 0.0f ? static_cast<int>(ceilf(hi * inv)) : 0;
+        int qlo = am > 0.0f ? static_cast<int>(floorf(lo * inv)) : 0;
+        qhi = qhi < -127 ? -127 : (qhi > 127 ? 127 : qhi);
+        qlo = qlo < -127 ? -127 : (qlo > 127 ? 127 : qlo);
+        env[sb].k_max[d] = static_cast<int8_t>(qhi);
+        env[sb].k_min[d] = static_cast<int8_t>(qlo);
+        if (d == 0) env[sb].scale = sc;
+        __syncthreads();
+    }
+}
+
+struct QsaTpEntry {
+    htp::HaloIxSuperEnvI8* ix_env = nullptr;
+    int32_t* d_synced = nullptr;
+    int32_t* d_plan = nullptr;
+    int64_t cap_blocks = 0;
+};
+
+struct QsaTpDevState {
+    std::unordered_map<const float*, QsaTpEntry> entries;
+    void* scratch = nullptr;
+    size_t scratch_bytes = 0;
+    int scratch_ctx = 0;
+};
+
+std::mutex g_qsa_tp_mu;
+QsaTpDevState g_qsa_tp_dev[64];
+
+constexpr int kQsaTpMaxBatch = 64;
+
+bool qsa_tp_ensure(int dev, const float* pooled, int64_t max_blocks, cudaStream_t st,
+                   QsaTpEntry& out_entry, htp::TwoPassScratch& out_tp, int& out_ctx) {
+    if (dev < 0 || dev >= 64 || !pooled || max_blocks <= 0) return false;
+    const int64_t max_supported_blocks = static_cast<int64_t>(htp::kMaxSbSupported) * htp::kSbBlocks + 2;
+    if (max_blocks > max_supported_blocks) return false;
+    std::lock_guard<std::mutex> lk(g_qsa_tp_mu);
+    QsaTpDevState& ds = g_qsa_tp_dev[dev];
+    const int want_ctx = static_cast<int>((max_blocks - 2 > 0 ? max_blocks - 2 : max_blocks) * htp::kIxBlock);
+    const bool need_scratch = (ds.scratch == nullptr || want_ctx > ds.scratch_ctx);
+    auto it = ds.entries.find(pooled);
+    const bool need_entry = (it == ds.entries.end() || it->second.cap_blocks < max_blocks);
+    if (need_scratch || need_entry) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+    }
+    if (need_scratch) {
+        const size_t need = htp::two_pass_scratch_bytes(kQsaTpMaxBatch, want_ctx);
+        if (need > ds.scratch_bytes) {
+            if (ds.scratch) {
+                (void) cudaDeviceSynchronize();
+                cudaFree(ds.scratch);
+            }
+            ds.scratch = nullptr;
+            if (cudaMalloc(&ds.scratch, need) != cudaSuccess) {
+                cudaGetLastError();
+                ds.scratch_bytes = 0;
+                ds.scratch_ctx = 0;
+                return false;
+            }
+            ds.scratch_bytes = need;
+        }
+        ds.scratch_ctx = want_ctx;
+    }
+    if (need_entry) {
+        QsaTpEntry e;
+        const size_t n_sb = static_cast<size_t>((max_blocks + htp::kSbBlocks - 1) / htp::kSbBlocks + 1);
+        const size_t env_b = n_sb * sizeof(htp::HaloIxSuperEnvI8);
+        if (cudaMalloc(&e.ix_env, env_b) != cudaSuccess ||
+            cudaMalloc(&e.d_synced, 4 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&e.d_plan, 4 * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            if (e.ix_env) cudaFree(e.ix_env);
+            if (e.d_synced) cudaFree(e.d_synced);
+            if (e.d_plan) cudaFree(e.d_plan);
+            return false;
+        }
+        cudaMemsetAsync(e.ix_env, 0, env_b, st);
+        cudaMemsetAsync(e.d_synced, 0, 4 * sizeof(int32_t), st);
+        cudaMemsetAsync(e.d_plan, 0, 4 * sizeof(int32_t), st);
+        e.cap_blocks = max_blocks;
+        if (it != ds.entries.end()) {
+            (void) cudaDeviceSynchronize();
+            cudaFree(it->second.ix_env);
+            cudaFree(it->second.d_synced);
+            cudaFree(it->second.d_plan);
+        }
+        it = ds.entries.insert_or_assign(pooled, e).first;
+    }
+    out_entry = it->second;
+    out_ctx = ds.scratch_ctx;
+    htp::two_pass_scratch_assign(kQsaTpMaxBatch, out_ctx, ds.scratch, out_tp);
+    return true;
+}
+
+bool qsa_tp_truthy(const char* v) {
+    if (!v || !v[0]) return false;
+    return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y' ||
+           ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N'));
+}
+}  // namespace
+
+bool qsa_int8_two_pass_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_QSA_TWO_PASS");
+        const bool en = (e == nullptr || e[0] == '\0') ? true : qsa_tp_truthy(e);
+        if (en) {
+            std::fprintf(stderr, "[strata] QSA two-pass INT8 enabled (min_blocks=%d, sb=%d)\n",
+                         qsa_int8_two_pass_min_blocks(), qsa_int8_two_pass_sb());
+        }
+        return en;
+    }();
+    return on;
+}
+
+int qsa_int8_two_pass_min_blocks() {
+    static const int mb = [] {
+        const char* e = std::getenv("STRATA_QSA_TWO_PASS_MIN_BLOCKS");
+        return (e && e[0]) ? std::max(0, std::atoi(e)) : 4096;
+    }();
+    return mb;
+}
+
+int qsa_int8_two_pass_sb() {
+    static const int sb = [] {
+        const char* e = std::getenv("STRATA_QSA_TWO_PASS_SB");
+        const int v = (e && e[0]) ? std::atoi(e) : htp::kCandSbDefault;
+        return std::max(64, std::min(htp::kCandSbMax, v));
+    }();
+    return sb;
+}
+
+bool qsa_int8_two_pass_prepare(const float* pooled, int64_t max_blocks, void* stream) {
+    if (!qsa_int8_two_pass_on() || !pooled || max_blocks <= 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    QsaTpEntry e;
+    htp::TwoPassScratch tp;
+    int ctx = 0;
+    return qsa_tp_ensure(dev, pooled, max_blocks, static_cast<cudaStream_t>(stream), e, tp, ctx);
+}
+
+bool qsa_int8_two_pass_select(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                              int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
+                              void* stream, int64_t active_blocks) {
+    (void) dead;
+    if (!qsa_int8_two_pass_on() || nq <= 0 || !pooled || !q_idx || !steps || !ids) return false;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    const int min_blk = qsa_int8_two_pass_min_blocks();
+    if (active_blocks < min_blk) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    QsaTpEntry e;
+    htp::TwoPassScratch tp;
+    int ctx = 0;
+    if (!qsa_tp_ensure(dev, pooled, max_blocks, st, e, tp, ctx)) return false;
+    k_qsa_tp_sync_plan<<<1, 32, 0, st>>>(pooled, steps, static_cast<int>(nq), static_cast<int>(max_blocks), e.d_synced, e.d_plan);
+    k_qsa_tp_sync_envs<<<32, 128, 0, st>>>(pooled, e.d_plan, static_cast<int>(max_blocks), e.ix_env);
+    const int k_sb = qsa_int8_two_pass_sb();
+    for (int64_t off = 0; off < nq; off += kQsaTpMaxBatch) {
+        const int64_t cur = std::min<int64_t>(kQsaTpMaxBatch, nq - off);
+        if (!htp::halo_qsa_two_pass_select_fp32_p2(pooled, e.ix_env, q_idx + off * (IDX_HEADS * IDX_DIM),
+                                                   steps + off * kStepCount, static_cast<int>(cur),
+                                                   static_cast<int>(active_blocks), static_cast<int>(cap),
+                                                   k_sb, tp, ids + off * cap, st)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool qsa_int8_two_pass_select_dev(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                  int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                                  int32_t* ids, void* stream, bool exact_fallback) {
+    if (!qsa_int8_two_pass_on() || nq <= 0 || nq > kQsaTpMaxBatch || !pooled || !q_idx || !steps || !scores || !ids) return false;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    QsaTpEntry e;
+    htp::TwoPassScratch tp;
+    int ctx = 0;
+    if (!qsa_tp_ensure(dev, pooled, max_blocks, st, e, tp, ctx)) return false;
+    const int k_sb = qsa_int8_two_pass_sb();
+    k_qsa_tp_sync_plan<<<1, 32, 0, st>>>(pooled, steps, static_cast<int>(nq), static_cast<int>(max_blocks), e.d_synced, e.d_plan);
+    k_qsa_tp_sync_envs<<<32, 128, 0, st>>>(pooled, e.d_plan, static_cast<int>(max_blocks), e.ix_env);
+    const int env_nsb = static_cast<int>((e.cap_blocks + htp::kSbBlocks - 1) / htp::kSbBlocks + 1);
+    if (!exact_fallback) {
+        return htp::halo_qsa_two_pass_select_dev_fp32_p2(pooled, e.ix_env, q_idx, steps, static_cast<int>(nq),
+                                                         static_cast<int>(cap), k_sb, 0, tp, ids, st, env_nsb);
+    }
+    const int min_blk = qsa_int8_two_pass_min_blocks();
+    const int eff_min = min_blk < k_sb * htp::kSbBlocks ? k_sb * htp::kSbBlocks : min_blk;
+    htp::k_qsa_gate_exact_steps<<<static_cast<unsigned>((nq + 31) / 32), 32, 0, st>>>(
+        steps, static_cast<int>(nq), eff_min, tp.exact_steps);
+    qsa_block_scores(pooled, dead, q_idx, tp.exact_steps, nq, max_blocks, s, scores, stream);
+    qsa_block_topk(scores, tp.exact_steps, nq, max_blocks, cap, s, ids, stream);
+    return htp::halo_qsa_two_pass_select_dev_fp32_p2(pooled, e.ix_env, q_idx, steps, static_cast<int>(nq),
+                                                     static_cast<int>(cap), k_sb, eff_min, tp, ids, st, env_nsb);
+}
+#else
+bool qsa_int8_two_pass_on() { return false; }
+int qsa_int8_two_pass_min_blocks() { return 4096; }
+int qsa_int8_two_pass_sb() { return 128; }
+bool qsa_int8_two_pass_prepare(const float*, int64_t, void*) { return false; }
+bool qsa_int8_two_pass_select(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
+                              const QsaShapes&, int32_t*, void*, int64_t) { return false; }
+bool qsa_int8_two_pass_select_dev(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
+                                  const QsaShapes&, float*, int32_t*, void*, bool) { return false; }
 #endif
 
 }  // namespace strata::kernels

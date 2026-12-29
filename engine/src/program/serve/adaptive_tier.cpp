@@ -1,6 +1,9 @@
 // src/program/serve/adaptive_tier.cpp - Adaptive VRAM tier, async swap state machine & warm-seed controller (C16).
 
 #include "adaptive_tier.hpp"
+#include "strata/core/profile_ema_guard.hpp"
+#include "strata/core/idle_global_rebalance.hpp"
+#include "strata/core/pagecache_resident_lock.hpp"
 
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -30,6 +33,50 @@ using strata::program::helpers::pin_blobs_on;
 using strata::program::helpers::resident_stage_swaps;
 using strata::program::startup::GpuStage;
 
+namespace {
+struct IdleEmaRuntime {
+    strata::core::profile_ema::Tracker ema;
+    strata::core::idle_rebalance::Config ir_cfg = strata::core::idle_rebalance::Config::from_env();
+    std::vector<uint64_t> layer_blob_bytes;
+    int64_t reqs_since_rebalance = 0;
+    Clock::time_point last_rebalance_at{};
+    bool has_rebalanced = false;
+    int64_t total_idle_rebalances = 0;
+    int64_t total_idle_swaps = 0;
+    int64_t total_preemptions = 0;
+    bool logged_init = false;
+};
+
+IdleEmaRuntime& idle_ema_rt(const AdaptiveTierController* self) {
+    static IdleEmaRuntime rt;
+    if (!rt.ema.initialized() && self != nullptr && self->g.n_layers > 0 && self->g.n_expert > 0) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        rt.layer_blob_bytes.resize((size_t) self->g.n_layers, 0);
+        for (int64_t l = 0; l < self->g.n_layers; ++l) {
+            rt.layer_blob_bytes[(size_t) l] = (uint64_t) lay.blob_bytes(l);
+        }
+        rt.ema.init(self->g.n_layers, self->g.n_expert, self->profile_loaded, rt.layer_blob_bytes);
+        if (!rt.logged_init) {
+            rt.logged_init = true;
+            std::fprintf(stderr,
+                         "strata serve: profile-ema %s (slow_alpha=%.3f, fast_alpha=%.3f, prior_blend=%.2f, "
+                         "req_cap=%.1f, burst_cap=%.1f/min, ema_save=%d); idle-rebalance %s (idle_s=%.0f, "
+                         "cooldown_s=%.0f, chunk=%d, max_swaps=%d, max_ssd=%d, min_gain=%.2f%%)\n",
+                         rt.ema.enabled() ? "ON" : "OFF",
+                         (double) rt.ema.config().slow_alpha, (double) rt.ema.config().fast_alpha,
+                         (double) rt.ema.config().prior_blend, (double) rt.ema.config().max_req_weight,
+                         (double) rt.ema.config().burst_cap_per_min, rt.ema.config().ema_rank_save ? 1 : 0,
+                         rt.ir_cfg.enabled() ? "ON" : "OFF",
+                         rt.ir_cfg.idle_trigger_s, rt.ir_cfg.cooldown_s,
+                         rt.ir_cfg.chunk_swaps, rt.ir_cfg.max_swaps, rt.ir_cfg.max_ssd_swaps,
+                         100.0 * (double) rt.ir_cfg.min_rel_gain);
+        }
+    }
+    return rt;
+}
+}  // namespace
+
+
 bool AdaptiveTierController::a_due(const std::vector<uint8_t>& v) {
     return std::any_of(v.begin(), v.end(), [](uint8_t b) { return b != 0; });
 }
@@ -44,6 +91,7 @@ void AdaptiveTierController::a_mark(AHome& h) {
 std::vector<float> AdaptiveTierController::snapshot_usage() {
     std::vector<float> snap = drive.d.usage;
     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
+    idle_ema_rt(this).ema.observe_round(snap.data(), snap.size(), host_res.data(), host_res.size());
     const float eff_decay = vram_live_tuner.effective_ema_decay(o.adapt_decay);
     for (float& v : drive.d.usage) v *= eff_decay;
     return snap;
@@ -464,7 +512,7 @@ void AdaptiveTierController::a_pick() {
         // is active so synchronous NVMe reads never stall an async round for 500-765 ms.
         static const int max_ssd_swaps = [] {
             const char* e = std::getenv("STRATA_ADAPT_MAX_SSD_SWAPS");
-            const int v = (e && e[0]) ? std::atoi(e) : 4;
+            const int v = (e && e[0]) ? std::atoi(e) : 0;  // Default 0: never stall async round on QLC SSD
             return std::clamp(v, 0, 64);
         }();
         const bool cap_ssd = src.complement_ready();
@@ -769,6 +817,7 @@ bool AdaptiveTierController::adapt_tick(bool drain, bool count) {
             }
             // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
             for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+            idle_ema_rt(this).ema.observe_round(drive.d.usage.data(), drive.d.usage.size(), host_res.data(), host_res.size());
             {
                 const float eff_a_decay = vram_live_tuner.effective_ema_decay(o.adapt_decay);
                 for (float& v : drive.d.usage) v *= eff_a_decay;
@@ -1019,11 +1068,15 @@ void AdaptiveTierController::save_profile(const char* why) {
     if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
         for (const ASwap& w : aswaps) resident[(size_t) w.in_layer * g.n_expert + w.in] = 1;
     std::string e;
-    const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
-                                                           profile_loaded);
+    auto& rt = idle_ema_rt(this);
+    const bool use_ema_save = rt.ema.enabled() && rt.ema.config().ema_rank_save && rt.ema.rounds() > 0;
+    const auto ranked = use_ema_save
+        ? rt.ema.rank_for_save()
+        : strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat, profile_loaded);
     if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
-        std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
-                     why);
+        std::fprintf(stderr, "strata serve: expert profile saved to %s (%s%s, rounds=%lld, burst_attenuated=%lld)\n",
+                     o.expert_profile_save.c_str(), why, use_ema_save ? ", ema-guarded" : "",
+                     (long long) rt.ema.rounds(), (long long) rt.ema.attenuated_rounds());
     else
         std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
     profile_saved_at = Clock::now();
@@ -1118,5 +1171,265 @@ bool AdaptiveTierController::try_cached_prefix_warm_seed(const std::vector<int64
     return true;
 }
 
+
+
+void AdaptiveTierController::on_request_complete() {
+    auto& rt = idle_ema_rt(this);
+    rt.ema.on_request_end();
+    ++rt.reqs_since_rebalance;
+}
+
+double AdaptiveTierController::idle_rebalance_trigger_s() const {
+    auto& rt = idle_ema_rt(this);
+    if (!rt.ir_cfg.enabled() || all_experts_resident || multi_gpu || peer.valid() || remote_opt ||
+        host_res.empty() || xcache.slots() <= 0 || ahomes.empty()) {
+        return 0.0;
+    }
+    return rt.ir_cfg.idle_trigger_s;
+}
+
+bool AdaptiveTierController::run_idle_global_rebalance(const std::function<bool()>& should_preempt) {
+    auto& rt = idle_ema_rt(this);
+    const auto& cfg = rt.ir_cfg;
+    if (!cfg.enabled() || all_experts_resident || multi_gpu || peer.valid() || remote_opt ||
+        host_res.empty() || xcache.slots() <= 0 || ahomes.empty()) {
+        return false;
+    }
+    if (should_preempt && should_preempt()) return false;
+    if (rt.reqs_since_rebalance < cfg.min_reqs_between) return false;
+    const auto now = Clock::now();
+    if (rt.has_rebalanced &&
+        std::chrono::duration<double>(now - rt.last_rebalance_at).count() < cfg.cooldown_s) {
+        return false;
+    }
+
+    apply_pending(true);
+    if (ajob && astate != AState::Idle) {
+        if (!adapt_tick(true, false)) return false;
+    }
+    if (should_preempt && should_preempt()) return false;
+
+    const auto t0 = Clock::now();
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const bool has_comp = !a_arena && src.complement_ready();
+
+    std::vector<double> scores;
+    if (rt.ema.enabled()) {
+        scores = rt.ema.rebalance_scores();
+    } else {
+        scores.assign((size_t) (g.n_layers * g.n_expert), 0.0);
+        for (size_t i = 0; i < scores.size() && i < heat.size(); ++i) scores[i] = heat[i];
+    }
+    const auto& miss_ema = rt.ema.layer_miss_ema();
+
+    auto can_admit = [&](int64_t l, int32_t e) -> bool {
+        if (nib::layer(l).on) return false;
+        return !helper_holds(l, e);
+    };
+    auto can_evict = [&](int64_t l, int32_t e, int32_t slot) -> bool {
+        if (nib::layer(l).on) return false;
+        if (kvg.on && kvg.from_cache && slot >= kvg.lo && slot < kvg.top) return false;
+        const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
+        if (!pinned_pair.empty() && idx < pinned_pair.size() && pinned_pair[idx] != 0) return false;
+        return true;
+    };
+    auto is_in_ram = [&](int64_t l, int32_t e) -> bool {
+        return a_arena ? true : (has_comp && src.has_resident(l, e));
+    };
+    auto slot_fits = [&](int64_t out_l, int32_t slot, int64_t in_l) -> bool {
+        if (nib::layer(in_l).on || nib::layer(out_l).on) return false;
+        return xcache.can_move_slot(slot, (int64_t) lay.blob_bytes(in_l));
+    };
+    auto can_cross_pair = [&](int64_t in_l, int32_t in_e, int64_t out_l, int32_t out_e) -> bool {
+        if (!has_comp) return true;
+        const bool need_x = src.has_resident(in_l, in_e) && !src.has_resident(out_l, out_e);
+        if (!need_x) return true;
+        if (lay.blob_bytes(in_l) != lay.blob_bytes(out_l)) return false;
+        return !a_exchange_safe || src.can_stage_exchange_cross(in_l, in_e, out_l, out_e, 0);
+    };
+
+    const auto plan = strata::core::idle_rebalance::plan_global_kkt_swaps(
+        g.n_layers, g.n_expert, g.n_expert_used,
+        scores, miss_ema, host_res, rt.layer_blob_bytes, cfg,
+        can_admit, can_evict, is_in_ram, slot_fits, can_cross_pair);
+
+    rt.reqs_since_rebalance = 0;
+    rt.last_rebalance_at = now;
+    rt.has_rebalanced = true;
+
+    if (!plan.should_run || plan.swaps.empty()) {
+        std::fprintf(stderr,
+                     "strata serve: idle-rebalance: skipped (%s; candidates=%zu, rel_gain=+%.2f%%, layers=%d..%d)\n",
+                     plan.skip_reason ? plan.skip_reason : "hysteresis",
+                     plan.swaps.size(), 100.0 * plan.rel_gain,
+                     plan.cur_min_slots, plan.cur_max_slots);
+        std::fflush(stderr);
+        return false;
+    }
+
+    const auto mem0 = strata::core::pc_lock::sample_system_memory();
+    const uint64_t pswp0 = mem0.valid_vmstat ? mem0.pswpout_pages : 0ull;
+    const int chunk_cap = std::max(1, std::min<int>(cfg.chunk_swaps, std::max<int>(1, (int) a_cap)));
+
+    int64_t done_swaps = 0;
+    int64_t done_cross = 0;
+    int64_t done_same = 0;
+    int64_t done_ram_exch = 0;
+    int64_t done_ssd = 0;
+    bool preempted = false;
+    bool swap_aborted = false;
+
+    size_t cursor = 0;
+    while (cursor < plan.swaps.size()) {
+        if (should_preempt && should_preempt()) {
+            preempted = true;
+            ++rt.total_preemptions;
+            break;
+        }
+
+        aswaps.clear();
+        auto has_dup = [&](int32_t in_l, int32_t in_e, int32_t out_l, int32_t out_e) -> bool {
+            for (const ASwap& p : aswaps) {
+                if ((p.in_layer == in_l && p.in == in_e) || (p.out_layer == out_l && p.out == out_e) ||
+                    (p.in_layer == out_l && p.in == out_e) || (p.out_layer == in_l && p.out == in_e)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        while (cursor < plan.swaps.size() && (int) aswaps.size() < chunk_cap) {
+            const auto& ps = plan.swaps[cursor++];
+            const size_t in_idx = (size_t) ps.in_layer * (size_t) g.n_expert + (size_t) ps.in_expert;
+            const size_t out_idx = (size_t) ps.out_layer * (size_t) g.n_expert + (size_t) ps.out_expert;
+            if (in_idx >= host_res.size() || out_idx >= host_res.size()) continue;
+            if (host_res[in_idx] >= 0 || host_res[out_idx] != ps.slot) continue;
+            if (kvg.on && kvg.from_cache && ps.slot >= kvg.lo && ps.slot < kvg.top) continue;
+            if (has_dup(ps.in_layer, ps.in_expert, ps.out_layer, ps.out_expert)) continue;
+
+            const bool cur_in_ram = a_arena ? true : (has_comp && src.has_resident(ps.in_layer, ps.in_expert));
+            if (!cur_in_ram) {
+                if (cfg.max_ssd_swaps <= 0 || swap_aborted) continue;
+                const auto mcur = strata::core::pc_lock::sample_system_memory();
+                if (mcur.valid_vmstat && mcur.pswpout_pages > pswp0) {
+                    swap_aborted = true;
+                    continue;
+                }
+                if (mcur.valid_meminfo &&
+                    (mcur.mem_available_bytes < ((uint64_t) cfg.min_avail_mib_for_ssd << 20) ||
+                     mcur.mem_free_bytes < ((uint64_t) cfg.min_free_mib_for_ssd << 20))) {
+                    swap_aborted = true;
+                    continue;
+                }
+            }
+            const int64_t q = (int64_t) aswaps.size();
+            const bool x = has_comp && cur_in_ram && !src.has_resident(ps.out_layer, ps.out_expert);
+            if (x && a_exchange_safe &&
+                !src.can_stage_exchange_cross(ps.in_layer, ps.in_expert, ps.out_layer, ps.out_expert, q)) {
+                continue;
+            }
+            aswaps.push_back({ps.in_layer, ps.out_layer, ps.in_expert, ps.out_expert, ps.slot, 0, q, x, nullptr});
+        }
+        if (aswaps.empty()) continue;
+
+        if (has_comp && a_exchange_safe) src.set_exchange_round_active(true);
+        for (AHome& h : ahomes) h.used = false;
+        a_err = false;
+
+        a_back(0);
+        if (ahomes[0].used) {
+            const strata::core::OnDevice on(ahomes[0].dev);
+            if (cudaEventSynchronize(ahomes[0].ev) != cudaSuccess) a_err = true;
+        }
+        if (a_err.load()) {
+            if (has_comp) src.set_exchange_round_active(false);
+            aswaps.clear();
+            break;
+        }
+
+        size_t k = 0;
+        for (size_t i = 0; i < aswaps.size(); ++i) {
+            ASwap w = aswaps[i];
+            const size_t out_idx = (size_t) w.out_layer * (size_t) g.n_expert + (size_t) w.out;
+            if (host_res[out_idx] != w.slot) continue;
+            if (w.exchange && !src.stage_exchange_cross(w.in_layer, w.in, w.out_layer, w.out, w.j)) {
+                continue;
+            }
+            host_res[out_idx] = strata::core::kNotResident;
+            aswaps[k++] = w;
+        }
+        aswaps.resize(k);
+        if (aswaps.empty()) {
+            if (has_comp) src.set_exchange_round_active(false);
+            continue;
+        }
+
+        for (AHome& h : ahomes) h.used = false;
+        bool any_in = false;
+        for (ASwap& w : aswaps) {
+            w.from = a_from(w);
+            if (w.from != nullptr) {
+                a_in_one(w, w.from);
+                any_in = true;
+            }
+        }
+        if (any_in) {
+            a_mark(ahomes[0]);
+            const strata::core::OnDevice on(ahomes[0].dev);
+            if (cudaEventSynchronize(ahomes[0].ev) != cudaSuccess) a_err = true;
+        }
+
+        for (const ASwap& w : aswaps) {
+            if (w.from == nullptr) continue;
+            const size_t in_idx = (size_t) w.in_layer * (size_t) g.n_expert + (size_t) w.in;
+            host_res[in_idx] = w.slot;
+            srcp->release(w.in_layer, w.in);
+            ++done_swaps;
+            if (w.in_layer != w.out_layer) ++done_cross;
+            else ++done_same;
+            if (w.exchange) ++done_ram_exch;
+            else ++done_ssd;
+        }
+        if (has_comp) {
+            if (!src.exchange_rotation()) src.commit_copies();
+            src.commit_flip();
+            src.set_exchange_round_active(false);
+        }
+        aswaps.clear();
+        if (a_err.load()) break;
+    }
+
+    if (done_swaps > 0) {
+        if (res_upload() == cudaSuccess) {
+            drive.d.res_dirty = false;
+            drive.d.res_dirty_idx.clear();
+        }
+        if (a_zero_stall_res && a_slot_table.size() == host_res.size()) {
+            std::vector<strata::core::PatchPair> full_sync;
+            full_sync.reserve(host_res.size());
+            for (size_t i = 0; i < host_res.size(); ++i)
+                full_sync.push_back({(int32_t) i, host_res[i]});
+            (void) a_slot_table.apply_and_flip(full_sync);
+        }
+        a_swapped += done_swaps;
+        ++rt.total_idle_rebalances;
+        rt.total_idle_swaps += done_swaps;
+    }
+
+    const auto mem1 = strata::core::pc_lock::sample_system_memory();
+    const uint64_t pswp_delta = (mem1.valid_vmstat && mem1.pswpout_pages >= pswp0) ? (mem1.pswpout_pages - pswp0) : 0ull;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    std::fprintf(stderr,
+                 "strata serve: idle-rebalance: swapped=%lld/%zu (cross=%lld, same=%lld, ram_exch=%lld, ssd=%lld) "
+                 "in %.1f ms (preempted=%d, gain=+%.2f%%, pswpout_delta=%llu, kv_preserved=1)\n",
+                 (long long) done_swaps, plan.swaps.size(),
+                 (long long) done_cross, (long long) done_same,
+                 (long long) done_ram_exch, (long long) done_ssd,
+                 elapsed_ms, preempted ? 1 : 0, 100.0 * plan.rel_gain,
+                 (unsigned long long) pswp_delta);
+    std::fflush(stderr);
+    return done_swaps > 0;
+}
 
 }  // namespace strata::program::serve

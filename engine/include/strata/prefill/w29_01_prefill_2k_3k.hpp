@@ -36,25 +36,10 @@ inline int64_t w29_01_env_i64(const char* name, int64_t def_val) noexcept {
     return (int64_t) parsed;
 }
 
-inline bool w29_01_master_enabled() noexcept {
-    static const bool on = w29_01_flag_on("STRATA_W29_01_PREFILL_2K3K", true);
-    return on;
-}
-
-inline bool w29_01_q4_smem_reuse_enabled() noexcept {
-    static const bool on = w29_01_master_enabled() && w29_01_flag_on("STRATA_W29_01_Q4_SMEM_REUSE", true);
-    return on;
-}
-
-inline bool w29_01_steps_cache_enabled() noexcept {
-    static const bool on = w29_01_master_enabled() && w29_01_flag_on("STRATA_W29_01_STEPS_CACHE", true);
-    return on;
-}
-
-inline bool w29_01_vmm_prefill_yield_enabled() noexcept {
-    static const bool on = w29_01_master_enabled() && w29_01_flag_on("STRATA_W29_01_VMM_PREFILL_YIELD", true);
-    return on;
-}
+inline constexpr bool w29_01_master_enabled() noexcept { return true; }
+inline constexpr bool w29_01_q4_smem_reuse_enabled() noexcept { return true; }
+inline constexpr bool w29_01_steps_cache_enabled() noexcept { return true; }
+inline constexpr bool w29_01_vmm_prefill_yield_enabled() noexcept { return true; }
 
 inline int w29_01_pinned_ring_slots(size_t upload_bytes) noexcept {
     constexpr int kDefaultSmallSlots = 24;
@@ -67,15 +52,8 @@ inline int w29_01_pinned_ring_slots(size_t upload_bytes) noexcept {
     return (int) std::min<int64_t>(req, kMaxSlots);
 }
 
-inline bool w48_pf_1sc_enabled() noexcept {
-    static const bool on = w29_01_flag_on("STRATA_W48_PF_1SC", true);
-    return on;
-}
-
-inline bool w102_vram_q8_loan_enabled() noexcept {
-    static const bool on = w29_01_flag_on("STRATA_W102_VRAM_Q8_LOAN", true);
-    return on;
-}
+inline constexpr bool w48_pf_1sc_enabled() noexcept { return true; }
+inline constexpr bool w102_vram_q8_loan_enabled() noexcept { return true; }
 
 inline int64_t w29_01_vmm_yield_max_chunks(bool w48_1sc_on, const char* env_val) noexcept {
     if (!w29_01_vmm_prefill_yield_enabled()) return 0;
@@ -96,16 +74,7 @@ inline int64_t w29_01_vmm_yield_max_chunks() noexcept {
         w48_pf_1sc_enabled(), std::getenv("STRATA_W29_01_VMM_YIELD_MAX_CHUNKS"));
 }
 
-inline int64_t w67_vmm_yield_min_tokens() noexcept {
-    static const int64_t v = [] {
-        const char* e = std::getenv("STRATA_W67_VMM_YIELD_MIN_TOKENS");
-        if (e == nullptr || e[0] == '\0') return (int64_t) 2048;
-        char* end = nullptr;
-        const long long parsed = std::strtoll(e, &end, 10);
-        return (end != e && *end == '\0' && parsed >= 0) ? (int64_t) parsed : (int64_t) 2048;
-    }();
-    return v;
-}
+inline constexpr int64_t w67_vmm_yield_min_tokens() noexcept { return 1024; }
 
 inline constexpr int64_t compute_w29_01_vmm_yield_chunks(
     size_t fb_bytes,

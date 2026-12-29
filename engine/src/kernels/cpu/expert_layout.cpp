@@ -626,6 +626,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             f.had_block = hs.block;
             f.had_gu = hs.gu(l);
             f.had_d = hs.down(l);
+            f.had_signs_after = hs.signs_after;
             if ((f.had_gu && f.n_embd % hs.block) || (f.had_d && f.n_ff % hs.block)) {
                 err = "hadamard.txt: block " + std::to_string(hs.block) + " does not divide layer " +
                       std::to_string(l) + "'s expert widths";

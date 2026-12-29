@@ -1,0 +1,61 @@
+{
+  "mape_pct": 7.26,
+  "max_err_pct": 19.61,
+  "coef": {
+    "base_b1_ms": 15.0,
+    "base_b2_ms": 60.75,
+    "ms_per_nvme_mib": 1.327,
+    "eff_nvme_bw_mib_s": 753.6,
+    "ms_per_ram_slot": 1.47
+  },
+  "results": [
+    {
+      "label": "現行本番 TESSERA bal (MTP)",
+      "solo_ja": 46.8,
+      "solo_code": 58.4,
+      "b2_ja": 30.7,
+      "b2_code": 40.3,
+      "b2_code_nvme_mib": 2582.1
+    },
+    {
+      "label": "v4-A: Layer適応L + SM75 TC床(T>=4)",
+      "solo_ja": 51.2,
+      "solo_code": 64.1,
+      "b2_ja": 31.6,
+      "b2_code": 41.4,
+      "b2_code_nvme_mib": 2453.0
+    },
+    {
+      "label": "v4-B: DFlash2 保守 (tau=3.0/3.6)",
+      "solo_ja": 78.2,
+      "solo_code": 99.0,
+      "b2_ja": 50.0,
+      "b2_code": 62.8,
+      "b2_code_nvme_mib": 1541.9
+    },
+    {
+      "label": "v4-C: DFlash2 標準 (tau=3.6/4.4)",
+      "solo_ja": 93.8,
+      "solo_code": 121.0,
+      "b2_ja": 60.4,
+      "b2_code": 77.9,
+      "b2_code_nvme_mib": 1242.1
+    },
+    {
+      "label": "v4-D: DFlash2 強気 (tau=4.2/5.2)",
+      "solo_ja": 109.4,
+      "solo_code": 143.0,
+      "b2_ja": 69.5,
+      "b2_code": 89.2,
+      "b2_code_nvme_mib": 1064.6
+    },
+    {
+      "label": "v4-NoLock: DFlash2 (Block-Lock無し)",
+      "solo_ja": 75.8,
+      "solo_code": 98.7,
+      "b2_ja": 53.1,
+      "b2_code": 70.0,
+      "b2_code_nvme_mib": 1721.5
+    }
+  ]
+}

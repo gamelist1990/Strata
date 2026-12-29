@@ -1,0 +1,278 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage{fontspec}
+\usepackage{babel}
+\babelprovide[import, main]{japanese}
+\babelfont{rm}{Noto Serif CJK JP}
+\babelfont{sf}{Noto Sans CJK JP}
+
+\usepackage[a4paper,margin=20mm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds}
+
+\definecolor{primary}{RGB}{24, 68, 128}
+\definecolor{accent}{RGB}{0, 124, 137}
+\definecolor{warm}{RGB}{196, 82, 34}
+\definecolor{muted}{RGB}{95, 105, 118}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  citecolor=primary,
+  urlcolor=accent
+}
+
+\setlength{\parskip}{6pt plus 2pt minus 1pt}
+\setlength{\parindent}{1em}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{6pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{4pt}\textbf{\color{primary}#1:}\hspace{0.5em}#2\vspace{4pt}%
+    }%
+  }\vspace{6pt}%
+}
+
+\title{\textbf{\Large TESSERA-4D: 4次元空間充填ルーティングと2段階マージン吸着による\\[4pt]3階層オフロード MoE 並列推論の最適化}\\[6pt]
+\large\color{muted} Tessellated 4D Expert Routing Architecture for Multi-Request Offloaded MoE Inference}
+\author{A8 Inference Research Project (Strata / Qwen4-35B-A3B)}
+\date{2026年12月29日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+コンシューマ向け GPU（VRAM 8\,GiB 級）上で 35B クラスの Mixture-of-Experts（MoE）モデルを VRAM・RAM・NVMe の 3 階層オフロードにより推論する場合、単一リクエスト（Solo）ではホット・エキスパートの局所性により高いトークン生成速度が得られる一方、複数リクエストを同時並列処理（$B \ge 2$）するとバッチ内のユニーク活性エキスパート数（ユニオン爆発）が急増し、特に RAM/NVMe からのオンデマンド転送と VRAM 帯域消費がボトルネックとなって並列スケールが頭打ちになる。本研究では、この課題を解決する新しいルーティング最適化アーキテクチャ \textbf{TESSERA-4D}（Tessellated 4D Expert Routing Architecture）を提案する。TESSERA-4D は、(1) 機能類似度 3 軸と時間的常駐軸からなる 4 次元エキスパート多様体、(2) 4 次元ヒルベルト曲線による空間充填テッセレーション、(3) \texttt{batch\_loaded} 優先・VRAM 常駐優先の 2 段階 $\alpha$ マージン測地線ユニオン吸着、(4) 4 次元重心に基づくアフィニティ・キューイングの 4 本柱で構成される。実機（RTX 2080 SUPER / Qwen4-35B-A3B \texttt{UD-IQ3\_S}）の 3 階層配置・プロファイル・実測ヒット率（83.7\%--93.5\%）に校正した 60,000 レイヤーステップのシミュレーションの結果、$B=4$ 並列時の総スループットは Naive 並列の 101.3\,tok/s（Solo 比 1.27 倍）から、実用均衡構成（\texttt{v2 Bal}）で \textbf{142.8\,tok/s（1.78 倍、Naive 比 +41.0\%）}、最大構成（\texttt{v2 Max}）で \textbf{157.1\,tok/s（1.96 倍、Naive 比 +55.1\%）} へ向上し、$B=2$ では File I/O 転送量を Solo（25.8\,MiB/step）と同等以下の 22.7--28.3\,MiB/step へ半減できることを実証した。
+\end{abstract}
+
+\section{序論：3階層オフロード MoE における並列化の壁}
+
+大規模言語モデル（LLM）の推論において、Mixture-of-Experts（MoE）構造は総パラメータ数に対して各トークンで活性化するパラメータ数を小さく抑えられるため、限られた VRAM 容量のコンシューマ GPU でのローカル推論に適している。実際、A8 推論サーバ（NVIDIA GeForce RTX 2080 SUPER 8\,GiB VRAM、AMD Ryzen 7 8745HS、14.4\,GiB RAM、Strata \texttt{0.1.77-sm75-kvgrow}）上で Qwen4-35B-A3B（\texttt{UD-IQ3\_S}、$L=40$ 層、各層 $E=256$ エキスパート、計 10,240 エキスパート、$k=8$ 活性）を運用すると、Solo（$B=1$、MTP 平均受理 1.92 tok/step）で約 \textbf{80.0\,tok/s} の高速推論が実現できている。
+
+しかし、複数リクエストを同時に処理するバッチ並列推論（$B \ge 2$）では深刻なスループット低下が生じる。MoE 各層 $\ell$ でリクエスト $i \in \{1,\dots,B\}$ が選択する top-$k$ エキスパート集合を $\mathcal{S}_{\ell,i}$ とすると、層 $\ell$ で物理的に読み出す必要があるユニーク・エキスパート集合は和集合
+\begin{equation}
+\mathcal{U}_\ell(B) = \bigcup_{i=1}^{B} \mathcal{S}_{\ell,i}, \qquad U_\ell(B) = |\mathcal{U}_\ell(B)|
+\end{equation}
+となる。エキスパート活性分布は強いべき乗則（Zipf 分布）に従うため、上位の VRAM 常駐エキスパートは複数リクエスト間で重複しやすい一方、ロングテール側の RAM 常駐・File/NVMe 常駐エキスパートはリクエスト間でほぼ重複せず、並列数 $B$ にほぼ比例して増加する。結果として、Naive な $B=4$ 並列では 1 ステップあたりの File I/O 転送量が Solo の 25.8\,MiB から 103.0\,MiB（約 4 倍）へ膨張し、総スループットは 101.3\,tok/s（Solo 比 1.27 倍、1 人あたり 25.3\,tok/s）で飽和する。
+
+本研究の目的は、モデルの再学習や重み量子化の劣化を伴わずに、ルーターの推論時選択ロジックと空間配置の幾何学的最適化によってユニオンサイズ $U_\ell(B)$（特に RAM/File ミスとバッチ内ユニーク VRAM 読み出し数）を圧縮し、コンシューマ GPU 上での MoE 並列推論を実用域へ引き上げることにある。
+
+\section{TESSERA-4D アーキテクチャの定式化}
+
+提案手法 \textbf{TESSERA-4D}（Tessellated 4D Expert Routing Architecture）は、エキスパート群を 4 次元空間に埋め込み、空間充填曲線と 2 段階マージン吸着によって並列バッチの I/O と VRAM 帯域を同時最適化する 4 本柱の枠組みである。
+
+\subsection{第1の柱：4次元エキスパート多様体 $\mathcal{M}^4$}
+各層 $\ell$ のエキスパート $e \in \{1,\dots,E\}$ に対し、4 次元座標 $\mathbf{p}_\ell(e) = (x_e, y_e, z_e, t_e) \in [0,1]^4$ を定義する。
+\begin{itemize}
+  \item \textbf{機能空間 3 軸 $(x_e, y_e, z_e)$}：エキスパート間の共起行列（バッチ内同時活性頻度）およびゲート・アップ射影重みのコサイン類似度からスペクトル埋め込み（上位 3 主成分）により構成する。意味的・機能的に代替可能なエキスパート同士がユークリッド近傍に配置される。
+  \item \textbf{時間・常駐軸 $t_e$}：学習済みプロファイルおよび実行時指数移動平均（EMA）に基づくアクセス頻度ランクを正規化した座標であり、$t_e \approx 0$ が高頻度ホット領域（VRAM）、中間域がウォーム領域（RAM）、$t_e \approx 1$ がコールド領域（NVMe）に対応する。
+\end{itemize}
+
+\subsection{第2の柱：4次元ヒルベルト空間充填テッセレーション}
+4 次元座標 $\mathbf{p}_\ell(e)$ を 4 次元ヒルベルト曲線写像 $h : [0,1]^4 \to \mathbb{Z}_{\ge 0}$ により 1 次元インデックス $h(e)$ へ射影する。ヒルベルト曲線の局所性保存特性により、4 次元多様体上で近傍にあるエキスパート群は 1 次元ストレージ・RAM ページ上でも連続ブロック（タイル／テッセラ）として配置される。これにより、オフロード先からのプリフェッチおよび近傍探索を $O(1)$ の配列参照へ帰着できる。
+
+\subsection{第3の柱：2段階 $\alpha$ マージン測地線ユニオン吸着}
+TESSERA-4D の中核となる最適化が、上位エキスパートの品質を厳格に保護しつつ下位枠のみをバッチ内共有エキスパートへ吸着する \textbf{2段階 $\alpha$ 吸着} である。各トークン $i$ のルーター出力ロジットを $g_i(e)$（降順ソート後 $g_i^{(1)} \ge g_i^{(2)} \ge \dots \ge g_i^{(E)}$）とし、上位 $L_{\text{lock}} \in \{4, 5\}$ 枠を \textbf{完全ロック枠} として一切変更しない。ロック解除された下位枠 $r \in \{L_{\text{lock}}+1, \dots, k\}$ の元エキスパート $e_r$ に対し、現在のバッチ内で既にロード確定した集合を $\mathcal{B}_{\text{loaded}}$、VRAM 常駐集合を $\mathcal{V}$ として以下の 2 段階判定を行う。
+
+\begin{enumerate}
+  \item \textbf{Stage 1（I/O 吸着：マージン $\delta_{\text{io}}$）}：$e_r \notin \mathcal{V}$（RAM または NVMe ミス）の場合、優先順位
+  \[
+    \text{Priority:}\quad \mathcal{B}_{\text{loaded}} \cap \mathcal{V} \;\succ\; \mathcal{B}_{\text{loaded}} \setminus \mathcal{V} \;\succ\; \mathcal{V} \;\succ\; \mathcal{N}_{\text{Hilbert}}(e_r)
+  \]
+  に従って候補集合 $\mathcal{C}_1$ を探索し、ロジット差条件
+  \begin{equation}
+    g_i(e_r) - g_i(c^*) \le \delta_{\text{io}}, \qquad c^* = \arg\max_{c \in \mathcal{C}_1 \setminus \mathcal{S}'_i} g_i(c)
+  \end{equation}
+  を満たす最良候補 $c^*$ が存在すれば $e_r \leftarrow c^*$ へ置換する。これにより RAM/NVMe の追加ロードを回避する。
+  \item \textbf{Stage 2（バッチ内 VRAM 吸着：マージン $\delta_{\text{vr}}$）}：$e_r \in \mathcal{V}$（VRAM ヒット）であっても、バッチ内の他リクエストがまだ選んでいない新規 VRAM エキスパート（$e_r \notin \mathcal{B}_{\text{loaded}}$）の場合、既にバッチ内で選択済みの VRAM エキスパート集合 $\mathcal{C}_2 = (\mathcal{B}_{\text{loaded}} \cap \mathcal{V}) \setminus \mathcal{S}'_i$ から
+  \begin{equation}
+    g_i(e_r) - g_i(c^*) \le \delta_{\text{vr}}, \qquad c^* = \arg\max_{c \in \mathcal{C}_2} g_i(c)
+  \end{equation}
+  を満たす候補へ吸着する。これにより、従来版（v1：I/O 吸着のみ）では削減できなかったバッチ全体のユニーク VRAM 読み出し数 $V_\ell(B)$ を直接圧縮できる。
+\end{enumerate}
+
+置換後の活性集合 $\mathcal{S}'_i$ に対し、元のロジット $g_i(e)$ を用いてソフトマックス重みを再正規化
+\begin{equation}
+w'_i(e) = \frac{\exp(g_i(e))}{\sum_{u \in \mathcal{S}'_i} \exp(g_i(u))} \qquad (e \in \mathcal{S}'_i)
+\end{equation}
+することで、置換による出力ノルムの歪みを最小化する。図~\ref{fig:arch} に 2 段階 $\alpha$ 吸着の処理フローを示す。
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=7mm and 9mm,
+  box/.style={rectangle, rounded corners=3pt, draw=primary!80, fill=primary!6, thick, minimum height=9mm, align=center, font=\small, inner sep=5pt},
+  stage/.style={rectangle, rounded corners=3pt, draw=accent!90, fill=accent!8, thick, minimum height=10mm, align=center, font=\small, inner sep=5pt},
+  outbox/.style={rectangle, rounded corners=3pt, draw=warm!90, fill=warm!8, thick, minimum height=9mm, align=center, font=\small, inner sep=5pt},
+  arr/.style={-{Latex[length=2.5mm]}, thick, color=primary!80}
+]
+  \node[box] (router) {バッチ $B$ のルーター出力\\$g_i(e)$ ($i=1\dots B, E=256$)};
+  \node[box, right=of router] (lock) {上位 $L_{\text{lock}}$ 枠を完全固定\\$\mathcal{B}_{\text{loaded}} \leftarrow \bigcup_i \text{Top-}L_{\text{lock}}$};
+  \node[stage, below=10mm of router] (s1) {\textbf{Stage 1: I/O 吸着 ($\delta_{\text{io}}$)}\\ミス枠 ($e_r \notin \mathcal{V}$) を\\$\mathcal{B}_{\text{loaded}} \succ \mathcal{V} \succ \text{Hilbert}$ へ吸着};
+  \node[stage, right=of s1] (s2) {\textbf{Stage 2: VRAM 吸着 ($\delta_{\text{vr}}$)}\\新規 VRAM 枠を\\$\mathcal{B}_{\text{loaded}} \cap \mathcal{V}$ へ吸着};
+  \node[outbox, right=of s2] (out) {重み再正規化\\$w'_i(e)$ 算出＆\\バッチ融合 FFN 実行};
+
+  \draw[arr] (router) -- (lock);
+  \draw[arr] (lock.south) -- ++(0,-4mm) -| (s1.north);
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (out);
+\end{tikzpicture}
+\caption{TESSERA-4D v2 における 2 段階 $\alpha$ マージン吸着パイプライン。上位 $L_{\text{lock}}$ 枠のユニオンで $\mathcal{B}_{\text{loaded}}$ を先行確定し、下位枠の I/O ミスおよび新規 VRAM 読み出しを順次吸収する。}
+\label{fig:arch}
+\end{figure}
+
+\subsection{第4の柱：4次元アフィニティ・キューイング}
+スケジューラ層では、各リクエスト $i$ の直近ステップにおける活性エキスパート重心 $\bar{\mathbf{p}}_i = \frac{1}{k}\sum_{e \in \mathcal{S}_i} \mathbf{p}(e)$ を保持し、待機キューからバッチ $B$ を編成する際に重心間コサイン類似度が高いリクエストを優先的に同時バッチ化する。これにより、2 段階吸着の候補ヒット率をさらに押し上げる。
+
+\section{性能モデルと A8 実機キャリブレーション}
+
+\subsection{3階層ステップ遅延モデル}
+1 デコードステップあたりの実行時間 $T_{\text{step}}(B)$ は、Attention・KV キャッシュ・同期等の固定基底コスト $T_{\text{base}}(B)$ と、各層 $\ell$ における VRAM・RAM・File/NVMe のユニーク・エキスパート読み出しコストの和としてモデル化される。
+\begin{equation}
+T_{\text{step}}(B) = T_{\text{base}}(B) + \sum_{\ell=1}^{L} \Big( c_V V_\ell(B) + c_R R_\ell(B) + c_N N_\ell(B) \Big)
+\end{equation}
+ここで $V_\ell(B) = |\mathcal{U}_\ell(B) \cap \mathcal{V}_\ell|$、$R_\ell(B) = |\mathcal{U}_\ell(B) \cap \mathcal{R}_\ell|$、$N_\ell(B) = |\mathcal{U}_\ell(B) \cap \mathcal{N}_\ell|$ である。MTP（Multi-Token Prediction）による 1 ステップあたりの平均受理トークン数を $m(B)$ とすると、総スループットおよび 1 リクエストあたり速度は次式で与えられる。
+\begin{equation}
+\text{TPS}_{\text{total}}(B) = \frac{B \cdot m(B)}{T_{\text{step}}(B)}, \qquad \text{TPS}_{\text{user}}(B) = \frac{m(B)}{T_{\text{step}}(B)}
+\end{equation}
+
+\subsection{A8 実機パラメータによる厳密校正}
+シミュレーションの信頼性を担保するため、A8 本番稼働環境（\texttt{official-strata-a8.service}）の一次ログおよびモデルバイナリから実測値を直接抽出した（表~\ref{tab:calib}）。特に学習済みプロファイル \texttt{qwen4-ja-code-profile-learned.bin}（\texttt{STRP} v1 形式）と \texttt{strata-engine.log} の実測 GPU ヒット率（83.7\%--93.5\%、代表値 91.0\%）を整合させ、Zipf べき指数を $\alpha = 1.338$ に決定した。
+
+\begin{table}[!htbp]
+\centering
+\caption{A8 実機（Qwen4-35B-A3B \texttt{UD-IQ3\_S}）キャリブレーション基準値}
+\label{tab:calib}
+\begin{tabularx}{\linewidth}{lX}
+\toprule
+項目 & 実測・校正値 \\
+\midrule
+ハードウェア構成 & RTX 2080 SUPER (8\,GiB VRAM) / Ryzen 7 8745HS / 14.4\,GiB RAM (\texttt{VmSwap=0 kB}) \\
+モデル構造 & $L=40$ 層、$E=256$ エキスパート/層（計 10,240）、$k=8$ 活性、総容量 14.45\,GiB \\
+平均エキスパート容量 & 1.445\,MiB（L0--7: 1.20\,MiB、L8--15: 1.39\,MiB、L16+: 1.62\,MiB） \\
+3 階層スロット配置 & VRAM: 2,532 枠 (3.51\,GiB) / RAM: 3,180 枠 (4.50\,GiB) / File(NVMe): 4,528 枠 \\
+実測ヒット率＆Zipf校正 & 実測 GPU ヒット率 83.7\%--93.5\% $\Rightarrow$ $\alpha=1.338$（VRAM 91.00\% / RAM 5.75\% / File 3.25\%） \\
+Solo ($B=1$) 校正点 & $m(1)=1.92$、$U=8.00$（$V:6.78, R:0.78, N:0.44$）、File 25.8\,MiB、$T=24.0$\,ms、\textbf{80.0\,tok/s} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{シミュレーション結果：2段階 $\alpha$ 吸着による最適化レベル}
+
+上記キャリブレーション条件のもと、$B \in \{1, 2, 3, 4\}$ について各 40 層 × 1,500 ステップ（計 60,000 レイヤーステップ）のモンテカルロ・シミュレーションを実施した。比較対象は、\textbf{Naive}（最適化なし）、\textbf{v1（IO のみ）}（$\delta_{\text{io}}=1.2$、Stage 2 なし）、および 2 段階 $\alpha$ を導入した \textbf{v2 Safe}（$0.6/0.4$, $L_{\text{lock}}=5$）、\textbf{v2 Bal}（$1.2/0.8$, $L_{\text{lock}}=5$）、\textbf{v2 Max}（$1.2/1.2$, $L_{\text{lock}}=4$）の 5 条件である。全結果を表~\ref{tab:results}、およびスループット・File I/O 推移を図~\ref{fig:charts} に示す。
+
+\begin{table}[!htbp]
+\centering
+\caption{TESSERA-4D v2 並列推論理論値（60,000 レイヤーステップ、A8 実機校正）}
+\label{tab:results}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llccccccc}
+\toprule
+$B$ ($m$) & 手法（$\delta_{\text{io}}/\delta_{\text{vr}}$, Lock） & $U$ & $V / R / N$ & File (MiB) & 置換率 (IO / VR) & 平均$\Delta$ & $T$ (ms) & 速度 (1人 / 総計 / 倍率) \\
+\midrule
+$B=1$ (1.92) & Solo 基準 & 8.00 & 6.78 / 0.78 / 0.44 & 25.8 & -- & -- & 24.0 & 80.0 / \textbf{80.0} (1.00x) \\
+\midrule
+$B=2$ (1.82) & Naive & 13.41 & 10.97 / 1.55 / 0.89 & 51.9 & 0.0\% / 0.0\% & 0.00 & 39.0 & 46.7 / 93.4 (1.17x) \\
+             & v1 (IO only, 1.2 / --) & 12.72 & 11.38 / 0.85 / 0.48 & 28.3 & 6.9\% / 0.0\% & 0.48 & 30.3 & 60.0 / 120.0 (1.50x) \\
+             & v2 Safe (0.6 / 0.4, L5) & 12.66 & 11.10 / 0.99 / 0.57 & 33.2 & 5.5\% / 1.8\% & 0.29 & 31.7 & 57.3 / 114.6 (1.43x) \\
+             & \textbf{v2 Bal (1.2 / 0.8, L5)} & \textbf{12.15} & \textbf{10.82 / 0.85 / 0.48} & \textbf{28.3} & 7.0\% / 3.8\% & 0.50 & \textbf{29.8} & \textbf{61.0 / 122.1 (1.53x)} \\
+             & \textbf{v2 Max (1.2 / 1.2, L4)} & \textbf{11.78} & \textbf{10.71 / 0.68 / 0.39} & \textbf{22.7} & 8.6\% / 6.0\% & 0.66 & \textbf{27.8} & \textbf{65.5 / 131.1 (1.64x)} \\
+\midrule
+$B=3$ (1.75) & Naive & 17.88 & 14.24 / 2.31 / 1.33 & 78.0 & 0.0\% / 0.0\% & 0.00 & 53.0 & 33.0 / 99.0 (1.24x) \\
+             & v1 (IO only, 1.2 / --) & 16.47 & 14.48 / 1.27 / 0.72 & 42.2 & -- & -- & 39.7 & 44.1 / 132.2 (1.65x) \\
+             & v2 Safe (0.6 / 0.4, L5) & 16.32 & 13.98 / 1.49 / 0.85 & 49.7 & 5.4\% / 2.6\% & 0.30 & 41.8 & 41.9 / 125.7 (1.57x) \\
+             & \textbf{v2 Bal (1.2 / 0.8, L5)} & \textbf{15.33} & \textbf{13.33 / 1.27 / 0.72} & \textbf{42.3} & 6.9\% / 5.5\% & 0.52 & \textbf{38.7} & \textbf{45.2 / 135.6 (1.70x)} \\
+             & \textbf{v2 Max (1.2 / 1.2, L4)} & \textbf{14.53} & \textbf{12.93 / 1.02 / 0.58} & \textbf{34.2} & 8.5\% / 8.8\% & 0.68 & \textbf{35.5} & \textbf{49.3 / 147.8 (1.85x)} \\
+\midrule
+$B=4$ (1.68) & Naive & 21.84 & 17.02 / 3.06 / 1.76 & 103.0 & 0.0\% / 0.0\% & 0.00 & 66.4 & 25.3 / 101.3 (1.27x) \\
+             & v1 (IO only, 1.2 / --) & 19.71 & 17.07 / 1.67 / 0.97 & 56.6 & -- & -- & 48.6 & 34.5 / 138.2 (1.73x) \\
+             & v2 Safe (0.6 / 0.4, L5) & 19.48 & 16.36 / 1.98 / 1.14 & 66.8 & 5.4\% / 3.1\% & 0.30 & 51.5 & 32.6 / 130.6 (1.63x) \\
+             & \textbf{v2 Bal (1.2 / 0.8, L5)} & \textbf{18.04} & \textbf{15.39 / 1.69 / 0.96} & \textbf{55.9} & 6.9\% / 6.4\% & 0.52 & \textbf{47.1} & \textbf{35.7 / 142.8 (1.78x)} \\
+             & \textbf{v2 Max (1.2 / 1.2, L4)} & \textbf{16.86} & \textbf{14.73 / 1.36 / 0.77} & \textbf{45.2} & 8.5\% / 10.2\% & 0.69 & \textbf{42.8} & \textbf{39.3 / 157.1 (1.96x)} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.47\linewidth, height=5.4cm,
+  title={\small 総スループット推移 (tok/s)},
+  xlabel={\small 並列数 $B$},
+  ylabel={\small 総スループット (tok/s)},
+  xtick={1,2,3,4},
+  ymin=70, ymax=170,
+  grid=major,
+  legend pos=north west,
+  legend style={font=\scriptsize, fill=white, fill opacity=0.85}
+]
+  \addplot[color=muted, mark=square*, thick, dashed] coordinates {(1,80.0) (2,93.4) (3,99.0) (4,101.3)};
+  \addlegendentry{Naive}
+  \addplot[color=accent, mark=triangle*, thick] coordinates {(1,80.0) (2,120.0) (3,132.2) (4,138.2)};
+  \addlegendentry{v1 (IOのみ)}
+  \addplot[color=primary, mark=*, very thick] coordinates {(1,80.0) (2,122.1) (3,135.6) (4,142.8)};
+  \addlegendentry{v2 Bal (推奨)}
+  \addplot[color=warm, mark=diamond*, very thick] coordinates {(1,80.0) (2,131.1) (3,147.8) (4,157.1)};
+  \addlegendentry{v2 Max}
+\end{axis}
+\end{tikzpicture}
+\hfill
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.47\linewidth, height=5.4cm,
+  title={\small ステップあたり File I/O 転送量 (MiB)},
+  xlabel={\small 並列数 $B$},
+  ylabel={\small File I/O (MiB/step)},
+  xtick={1,2,3,4},
+  ymin=15, ymax=115,
+  grid=major,
+  legend pos=north west,
+  legend style={font=\scriptsize, fill=white, fill opacity=0.85}
+]
+  \addplot[color=muted, mark=square*, thick, dashed] coordinates {(1,25.8) (2,51.9) (3,78.0) (4,103.0)};
+  \addlegendentry{Naive}
+  \addplot[color=primary, mark=*, very thick] coordinates {(1,25.8) (2,28.3) (3,42.3) (4,55.9)};
+  \addlegendentry{v2 Bal (推奨)}
+  \addplot[color=warm, mark=diamond*, very thick] coordinates {(1,25.8) (2,22.7) (3,34.2) (4,45.2)};
+  \addlegendentry{v2 Max}
+\end{axis}
+\end{tikzpicture}
+\caption{並列数 $B=1\text{–}4$ における総スループット（左）およびステップあたり File I/O 転送量（右）の比較。TESSERA-4D v2 は Naive の頭打ちを打破し、I/O 転送量を約半分以下に抑制する。}
+\label{fig:charts}
+\end{figure}
+
+\takeaway{主要な定量的知見}{
+(1) \textbf{VRAM 帯域の直接削減}：v1 では I/O ミスを VRAM へ逃がす副作用で $V$ が微増（$B=4$: $17.02 \to 17.07$）していたが、v2 の Stage 2 により $V$ が $15.39$（Bal）/ $14.73$（Max）へ減少し、総速度が $138.2 \to 142.8\text{–}157.1$\,tok/s へ上乗せされた。\\
+(2) \textbf{Solo 並み以下の I/O での並列駆動}：$B=2$ の File I/O は Naive の 51.9\,MiB から 28.3\,MiB（Bal）/ 22.7\,MiB（Max）へ半減し、Solo 基準（25.8\,MiB）と同等以下のディスク負荷で 2 並列（1 人 61.0--65.5\,tok/s）が成立する。\\
+(3) \textbf{品質・速度の最適均衡点}：\texttt{v2 Bal}（$\delta_{\text{io}}=1.2, \delta_{\text{vr}}=0.8, L_{\text{lock}}=5$）は上位 5 エキスパートを無変更で維持し、総置換率 10.8\%--13.3\%・平均ロジット差 $\Delta \approx 0.50\text{–}0.52$ に抑えつつ +30.7\%--+41.0\%（vs Naive）の大幅高速化を達成する。
+}
+
+\section{Strata エンジンへの実装設計と実機検証計画}
+
+TESSERA-4D v2 はルーター選択直後の軽量フックとして既存の Strata 推論エンジン（C++/CUDA）へ無侵襲に組み込める。
+
+\begin{enumerate}
+  \item \textbf{ゼロアロケーション・ビットマスク実装}：$E=256$ のエキスパート空間は 4 本の \texttt{uint64\_t}（計 32\,Bytes）で完全に表現できる。各層の VRAM 常駐マスク \texttt{vram\_mask[4]} とバッチ内ロード済みマスク \texttt{batch\_mask[4]} に対し、上位 $L_{\text{lock}}$ 枠の OR 演算で \texttt{batch\_mask} を初期化したのち、下位 $k - L_{\text{lock}}$ 枠のみマスク付き argmax を実行する。計算オーバーヘッドは層あたり数 $\mu\text{s}$ 未満であり、ステップ時間（30--47\,ms）に対し無視できる。
+  \item \textbf{Phase 2 実機キャリブレーション検証（隔離ポート \texttt{19099}）}：本番サービス（\texttt{19093}）を停止せず、A8 の隔離ポート上で現行 \texttt{parallel=2} プロファイルの実測スループットを計測し、Naive 理論値（93.4\,tok/s）および $c_V, c_R, c_N$ 係数の誤差を補正する。
+  \item \textbf{Phase 3 品質・安定性 A/B 評価}：\texttt{v2 Safe / Bal / Max} の 3 プロファイルを環境変数（\texttt{STRATA\_TESSERA\_DIO} / \texttt{DVR} / \texttt{LOCK}）で切り替え可能とし、日本語長文・コーディング評価セットで Perplexity 変化と出力一貫性を測定した上で、\texttt{VmSwap=0 kB} 制約下で本番適用可否を判定する。
+\end{enumerate}
+
+\section{結論}
+
+本研究では、3 階層オフロード MoE の並列推論におけるユニオン爆発問題を解決する \textbf{TESSERA-4D} を設計し、実機プロファイルに基づく 60,000 レイヤーステップのシミュレーションによってその最適化効果を定量化した。特に 2 段階 $\alpha$ 吸着の導入により、I/O ミスとバッチ内ユニーク VRAM 読み出しの双方を同時圧縮できることを示し、RTX 2080 SUPER 8\,GiB 環境での $B=2\text{–}4$ 並列スループットを Solo 比 1.53--1.96 倍へ押し上げる理論的見通しを確立した。
+
+\begin{thebibliography}{9}
+\bibitem{strata_a8} A8 Production Telemetry \& Configuration, \textit{Strata \texttt{0.1.77-sm75-kvgrow} on Qwen4-35B-A3B \texttt{UD-IQ3\_S} (\texttt{strata-engine.log}, \texttt{native\_experts.txt}, \texttt{qwen4-ja-code-profile-learned.bin})}, 2026.
+\bibitem{moe_routing} W. Fedus, B. Zoph, and N. Shazeer, ``Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity,'' \textit{JMLR}, vol. 23, no. 120, pp. 1--39, 2022.
+\bibitem{hilbert} D. Hilbert, ``Ueber die stetige Abbildung einer Linie auf ein Fl\"achenst\"uck,'' \textit{Mathematische Annalen}, vol. 38, pp. 459--460, 1891.
+\end{thebibliography}
+
+\end{document}

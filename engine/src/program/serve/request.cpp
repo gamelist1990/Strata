@@ -786,6 +786,9 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                 }
                 ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
                 if (ver_pp) ver_pp->set_slot_sampling(b, rd_sp);
+                if (batch_mtp && !batch_df2 && (size_t) b < slot_mtp.size() && slot_mtp[(size_t) b]) {
+                    slot_mtp[(size_t) b]->set_draft_sampling(rd_sp);
+                }
                 if (!ver.set_slot_logit_bias(b, req_bias, err) || (ver_pp && !ver_pp->set_slot_logit_bias(b, req_bias, err))) {   // and its own logit bias
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
@@ -2452,10 +2455,7 @@ int RequestLoop::request(bool bgen_rewritten, bool bgen_img, char* bgen_tail) {
                     if (i >= o.prompt_cache_root) root_at = i;
                     break;
                 }
-        static const bool merge_prefill_root = [] {
-            const char* e = std::getenv("STRATA_PREFILL_MERGE_ROOT");
-            return e != nullptr && std::atoi(e) != 0;
-        }();
+        constexpr bool merge_prefill_root = true;  // Standard prefill root merge
         if (merge_prefill_root && root_at >= 0 && n - root_at >= 16384) root_at = -1;
         static const bool message_checkpoint = [] {
             const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");

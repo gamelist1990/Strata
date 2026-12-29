@@ -29,6 +29,8 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/quant/dequant.hpp"
+#include "strata/quant/types.hpp"
 
 #include <fstream>
 #include <set>
@@ -62,19 +64,27 @@ namespace {
 constexpr int NT = 3, E = 7;
 int64_t H = 2560, FF = 640;   // Q4KQ_PARITY_EMBD / Q4KQ_PARITY_FF override them in main (Q4-KQ: expert widths 512 and 1024)
 
+const char* safe_type_name(int t) {
+    if (const auto* ti = strata::quant::type_info(t)) return ti->name;
+    return t >= 0 && t < (int) GGML_TYPE_COUNT ? ggml_type_name((ggml_type) t) : "unknown";
+}
+
+void safe_to_float(int t, const void* src, float* dst, int64_t n) {
+    if (strata::quant::dequant_row((strata::quant::Type) t, src, dst, n)) return;
+    ggml_get_type_traits((ggml_type) t)->to_float(src, dst, n);
+}
+
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                cudaStream_t s) {
     int failures = 0;
     // (a) the float reference
-    const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
-    const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
     for (int64_t r = 0; r < FF; ++r) {
-        tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        safe_to_float(f.gu_type, blob.data() + r * f.gu_row, G.data() + r * H, H);
+        safe_to_float(f.gu_type, blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
     }
-    for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+    for (int64_t r = 0; r < H; ++r) safe_to_float(f.d_type, blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
     const std::vector<float> G_raw(G), U_raw(U), D_raw(D);
     if (f.tail_off) {   // the blob's scales, as the engine applies them (gate and up as read, down on its output)
         float tail[4];
@@ -510,7 +520,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     const double gpu_limit = f.d_type == 6 ? 1.8e-2 : 3e-2;
     const bool ok = ec < 3e-2 && eg < gpu_limit && std::isfinite(ec) && std::isfinite(eg);
     std::printf("%-9s %-8s/%-7s blob %8zu  cpu rel %.2e  gpu rel %.2e  cpu-gpu %.2e  %s\n", label.c_str(),
-                ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), f.bytes, ec, eg, ecg,
+                safe_type_name(f.gu_type), safe_type_name(f.d_type), f.bytes, ec, eg, ecg,
                 ok ? "ok" : "FAIL");
     return failures + (ok ? 0 : 1);
 }
@@ -811,9 +821,9 @@ int check_gguf_ple(const char* path, int n) {
     const std::string shard = model.shard(at).path();
     const uint8_t* table = model.shard(at).tensor_data(*t);
     const int type = (int) t->type;
-    const size_t rb = ggml_row_size((ggml_type) type, 160);
+    const int64_t cols = (int64_t) t->shape[0];
+    const size_t rb = strata::quant::type_info(type) ? strata::quant::row_bytes(type, cols) : ggml_row_size((ggml_type) type, cols);
     const uint64_t rows = t->shape[1];
-    const auto* tr = ggml_get_type_traits((ggml_type) type);
     std::mt19937 rng(23);
     std::vector<uint32_t> r16((size_t) n * 16);
     for (auto& v : r16) v = (uint32_t) (rng() % rows);
@@ -825,15 +835,15 @@ int check_gguf_ple(const char* path, int n) {
         io.mode = mode;
         std::string err;
         if (!ple.open(shard, err, io)) { std::printf("PleTable open (%s): %s\n", mode == strata::kernels::PleIo::Direct ? "direct" : "mmap", err.c_str()); ++failures; continue; }
-        std::vector<float> got(r16.size() * 160), want(160);
+        std::vector<float> got(r16.size() * (size_t) cols), want((size_t) cols);
         if (!ple.gather_batch(r16.data(), (size_t) n, got.data(), err)) { std::printf("gather_batch: %s\n", err.c_str()); ++failures; continue; }
         size_t rows_differ = 0;
         for (size_t i = 0; i < r16.size(); ++i) {
-            tr->to_float(table + (size_t) r16[i] * rb, want.data(), 160);
-            rows_differ += std::memcmp(want.data(), got.data() + i * 160, 160 * 4) != 0;
+            safe_to_float(type, table + (size_t) r16[i] * rb, want.data(), cols);
+            rows_differ += std::memcmp(want.data(), got.data() + i * (size_t) cols, (size_t) cols * 4) != 0;
         }
-        std::printf("%s PLE table (%s via PleTable as %s, %s I/O): %zu random rows, %zu differ from ggml to_float\n",
-                    path, ggml_type_name((ggml_type) type), ple.format(),
+        std::printf("%s PLE table (%s via PleTable as %s, %s I/O): %zu random rows, %zu differ from reference to_float\n",
+                    path, safe_type_name(type), ple.format(),
                     mode == strata::kernels::PleIo::Direct ? "direct" : "mmap", r16.size(), rows_differ);
         if (rows_differ) ++failures;
     }
@@ -864,8 +874,8 @@ int check_load(const char* pack, const char* gguf) {
                  std::to_string(f.d_type));
     }
     std::printf("  experts: native_experts.txt v%d, %zu layers (%s/%s ...), %.2f GiB; hadamard block %d, %d layers folded\n",
-                lay.version, lay.fmt.size(), ggml_type_name((ggml_type) lay.fmt[0].gu_type),
-                ggml_type_name((ggml_type) lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
+                lay.version, lay.fmt.size(), safe_type_name(lay.fmt[0].gu_type),
+                safe_type_name(lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
     if (!strata::core::check_experts_gguf(gguf, lay, err)) fail("check_experts_gguf: " + err);
     else std::printf("  check_experts_gguf: ok\n");
     const std::vector<std::string> shards = strata::gguf_split_paths(gguf);
@@ -884,6 +894,15 @@ int check_load(const char* pack, const char* gguf) {
         ++from_gguf;
         size_t at = 0;
         const strata::TensorInfo* t = model.find(name, &at);
+        if (!t && name.rfind("blk.", 0) == 0) {
+            constexpr const char* kQkv = ".attn_qkv.weight";
+            constexpr const char* kGate = ".attn_gate.weight";
+            if (name.size() > std::strlen(kQkv) && name.compare(name.size() - std::strlen(kQkv), std::strlen(kQkv), kQkv) == 0) {
+                t = model.find(name.substr(0, name.size() - std::strlen(kQkv)) + ".attn_qkv_gate.weight", &at);
+            } else if (name.size() > std::strlen(kGate) && name.compare(name.size() - std::strlen(kGate), std::strlen(kGate), kGate) == 0) {
+                t = model.find(name.substr(0, name.size() - std::strlen(kGate)) + ".attn_qkv_gate.weight", &at);
+            }
+        }
         if (!t) { fail(name + ": not in the GGUF"); continue; }
         bool ok = served.count(name) > 0;
         if (name == "token_embd.weight") ok = strata::kernels::embed_type_supported((int) t->type);

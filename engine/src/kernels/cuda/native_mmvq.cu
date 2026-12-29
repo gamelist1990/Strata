@@ -1296,7 +1296,7 @@ bool g_multi_exact = true;   // until the upstream layout is timed on an idle GP
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;
-int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+int b6_rows_mode() { if (g_b6_rows < 0) { g_b6_rows = 1; } return g_b6_rows; }
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -1446,10 +1446,7 @@ bool q8_0_rows1(int n_in, int n_out) {
         }();
         if (env == 0) return false;
         const int c = dev_class();
-        static const bool sm120_rows1 = [] {   // BW-6a: opt-in until the engine A/B is read
-            const char* v = std::getenv("STRATA_Q80_ROWS1");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        constexpr bool sm120_rows1 = true;  // Standard Q8_0 rows1 path
         return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048) || (c == 3 && sm120_rows1);
     }
 }

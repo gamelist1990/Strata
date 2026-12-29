@@ -29,6 +29,7 @@ STRATA_GENERIC_DOT(iq2_s_q8_K);
 STRATA_GENERIC_DOT(iq3_xxs_q8_K);
 STRATA_GENERIC_DOT(iq3_s_q8_K);
 STRATA_GENERIC_DOT(iq4_xs_q8_K);
+STRATA_GENERIC_DOT(ptq1_s_q8_0);
 #undef STRATA_GENERIC_DOT
 
 }  // namespace strata::quant::generic

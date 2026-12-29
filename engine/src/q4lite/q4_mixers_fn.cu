@@ -134,8 +134,8 @@ public:
             if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), wd_[k])) { err = "attn worker decode buffers"; return false; }
         }
         int n_attn_seen = 0, np = 0;
-        if (ke_) {   // Q4-ELASTIC: 2..5 virtual pools (K, V [, scales] [, elastic ix_pooled]) per attention layer, the first kv_init_cells mapped now
-            KvPoolSpec sp[5];
+        if (ke_) {   // Q4-ELASTIC: 2..6 virtual pools (K, V [, scales] [, elastic ix_pooled] [, elastic ix_i8]) per attention layer, the first kv_init_cells mapped now
+            KvPoolSpec sp[6];
             np = attn_kv_pool_specs_ext(as_, max_ctx_, sp, elastic_ix_);
             std::vector<KvElastic::Pool> pools;
             for (int a = 0; a < n_a + x_a; ++a)   // the Loop's extra attention slots are elastic too
@@ -178,11 +178,11 @@ public:
                                                  radix_arena_.slot_page_table(0), a.st)) { err = "attn state (paged)"; return false; }
                     ++n_attn_radix0;
                 } else if (ke_) {
-                    uint8_t* pl[5];
+                    uint8_t* pl[6];
                     for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
                     const bool aok = elastic_ix_
                         ? attn_state_assign_ext_ix(as_, max_ctx_, take(attn_state_bytes_ext_ix(as_, max_ctx_)), pl, np, kv_init_eff, a.st)
-                        : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
+                        : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st, kv_init_eff);
                     if (!aok) { err = "attn state"; return false; }
                     ++n_attn_seen;
                 } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
@@ -208,11 +208,11 @@ public:
                 } else {
                     A& a = attn_[sl];
                     if (ke_) {
-                        uint8_t* pl[5];
+                        uint8_t* pl[6];
                         for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
                         const bool aok = elastic_ix_
                             ? attn_state_assign_ext_ix(as_, max_ctx_, take(attn_state_bytes_ext_ix(as_, max_ctx_)), pl, np, kv_init_eff, a.st)
-                            : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
+                            : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st, kv_init_eff);
                         if (!aok) { err = "attn state"; return false; }
                         ++n_attn_seen;
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
@@ -237,11 +237,11 @@ public:
                                                      radix_arena_.slot_page_table(k), a.st)) { err = "attn state (slot paged)"; return false; }
                         ++n_seen;
                     } else if (ke_) {
-                        uint8_t* pl[5];
+                        uint8_t* pl[6];
                         for (int j = 0; j < np; ++j) pl[j] = kes_[k]->pool(n_seen * np + j);
                         const bool aok = elastic_ix_
                             ? attn_state_assign_ext_ix(as_, max_ctx_, take(attn_state_bytes_ext_ix(as_, max_ctx_)), pl, np, kv_init_eff, a.st)
-                            : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
+                            : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st, kv_init_eff);
                         if (!aok) { err = "attn state (slot)"; return false; }
                         ++n_seen;
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }

@@ -1,3 +1,5 @@
+#include "strata/kernels/tessera_router.hpp"
+#include <unistd.h>
 // src/program/serve/serve_runtime.cpp - Persistent --serve runtime loop (C18).
 #include "serve_common_includes.hpp"
 #include "serve_conv_cache.hpp"
@@ -452,6 +454,25 @@ int ServeRunner::run() {
 #endif
         strata::core::kfd_settle::settle_before_ready();   // integrated gfx11 under Linux: until the kernel has stopped moving the registered arena (nothing elsewhere)
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
+        // Concise 1-line startup configuration summary (active TESSERA preset + non-default STRATA_* overrides)
+        {
+            const auto tcfg = strata::kernels::tessera_config_from_env();
+            std::string ov;
+            if (environ != nullptr) {
+                for (char** ep = environ; *ep != nullptr; ++ep) {
+                    if (std::strncmp(*ep, "STRATA_", 7) == 0 || std::strncmp(*ep, "OMP_NUM_THREADS=", 16) == 0) {
+                        if (!ov.empty()) ov += ' ';
+                        ov += *ep;
+                    }
+                }
+            }
+            if (ov.size() > 360) { ov.resize(357); ov += "..."; }
+            std::fprintf(stderr,
+                         "strata config: tessera=%s(en=%d,L=%d,la=%d,dio=%.2f,dvr=%.2f,dynk=%.2f/%d,tree=%d,pf=%d) overrides=[%s]\n",
+                         tcfg.preset ? tcfg.preset : "bal", tcfg.enable ? 1 : 0, tcfg.lock_top,
+                         tcfg.layer_adaptive ? 1 : 0, tcfg.dio, tcfg.dvr, tcfg.dynk_mass, tcfg.dynk_min,
+                         tcfg.tree_lock ? 1 : 0, tcfg.prefetch ? 1 : 0, ov.c_str());
+        }
         // ---- window warm-up (lane DRAFT-COSTS): the first run of a window width builds its graph / pipeline (srv118 CUDA: a capture; Metal: the first execution), so a
         // width that the policy first picks inside a long request pays it there (M5 Max, IQ3_S: +60 ms on the first five-row lookup round, in the timed code request in 5 of 8 launches
         // with a table, because the release and the live costs happen to pay it in request 1).  One dummy window per allowed width 1..S, once, before the first request is read; it
@@ -464,7 +485,8 @@ int ServeRunner::run() {
                 const float prior = strata::route_prior_resolve(std::getenv("STRATA_ROUTE_PRIOR"), false, false, 0.0);
                 return !strata::window_warm_on(std::getenv("STRATA_WINDOW_WARM"), prior);
             }();
-            if (!warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
+            // Guard: never run dummy window warm-up before elastic --kv-grow allocates KV cells (avoids Layer-7 QSA IMA)
+            if (!warm_off && !o.kv_grow && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
                 const Clock::time_point w0 = Clock::now();
                 const int warm_max_t = std::max(1, std::min(o.spec, ver.max_t()));
                 std::vector<int32_t> wtok((size_t) warm_max_t, 1), wout((size_t) warm_max_t + 1, 0);
@@ -606,7 +628,7 @@ int ServeRunner::run() {
         static const bool draft_log = std::getenv("STRATA_DRAFT_LOG") != nullptr;   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
         static const bool draft_keep_off = std::getenv("STRATA_DRAFT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DRAFT_KEEP")) == 0;   // diagnostic: do not keep the idle drafter current
         int64_t draft_req_count = 0;
-        const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+        constexpr bool spec_cost = true;  // Standard cost-aware MTP window (SPEC_COST=0 dead-end removed)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
@@ -963,7 +985,7 @@ int ServeRunner::run() {
             strata::spec::HybridChainBucketConfig::from_env(ver_batch_cap);
         const strata::spec::SpecThroughputConfig g_spec_tput_cfg =
             strata::spec::SpecThroughputConfig::from_env();
-        const bool batch_sfx_on = batch_df2 && (o.suffix_draft > 0 || g_pl_cfg.enabled || g_hsc_cfg.enabled) &&
+        const bool batch_sfx_on = (batch_df2 || batch_mtp) && (o.suffix_draft > 0 || g_pl_cfg.enabled || g_hsc_cfg.enabled) &&
                                   ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const int batch_df2_skip_min = [] {
             const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
@@ -998,6 +1020,10 @@ int ServeRunner::run() {
                 if (bi > 0) bstr += ',';
                 bstr += std::to_string(g_hsc_bucket_cfg.buckets[(size_t) bi]);
             }
+            if (batch_mtp && !batch_df2) {
+                std::fprintf(stderr, "strata batch: MTP+SUFFIX SPECULATIVE active (win_cap=%d, ver_max_t=%d, suffix=on, prompt_lookup=%d, shared_prefix=on)\n",
+                             ver_batch_cap, ver.max_t(), (int) g_pl_cfg.enabled);
+            } else
             std::fprintf(stderr, "strata batch: WIDE FUSED SPECULATIVE active (win_cap=%d, ver_max_t=%d, suffix=on, prompt_lookup=%d, hybrid_2tier=%d, max_t=%d, df2_steps=%d, shared_prefix=on, df2_skip=%d, snap=%d, graph_buckets=%d[%s], max_cap_b=%d, max_cap_tot=%d, tput_ctrl=%d)\n",
                          strata::program::wide_verify::resolve_startup_log_win_cap(
                              batch_wide_df2, ver_batch_cap, (int) strata::kernels::kVerifyNarrowT,
@@ -1215,15 +1241,49 @@ int ServeRunner::run() {
             }
             return ok;
         };
+        bool idle_reb_had_request = false;
         auto next_line_prioritized = [&](std::string& out) -> bool {
             const auto co_ready = build_co_ready_mask();
             bool prioritized = false;
             bool ok = false;
-            {
+            if (idle_reb_had_request) {
+                adapt_rt.adapt_ctl.on_request_complete();
+                idle_reb_had_request = false;
+            }
+            const double idle_trig_s = adapt_rt.adapt_ctl.idle_rebalance_trigger_s();
+            bool tried_idle_this_wait = false;
+            for (;;) {
                 std::unique_lock<std::mutex> lk(in_mu);
+                if (!in_lines.empty() || in_eof) {
+                    ok = strata::core::batch_coalesce::pop_next_prioritized_line(
+                        in_lines, co_ready, co_sched_cfg.prioritize_ready_followers, out, &prioritized);
+                    break;
+                }
+                if (idle_trig_s > 0.0 && !tried_idle_this_wait) {
+                    const auto wait_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(idle_trig_s));
+                    const bool woke = in_cv.wait_for(lk, wait_dur, [&] { return !in_lines.empty() || in_eof; });
+                    if (woke) {
+                        ok = strata::core::batch_coalesce::pop_next_prioritized_line(
+                            in_lines, co_ready, co_sched_cfg.prioritize_ready_followers, out, &prioritized);
+                        break;
+                    }
+                    tried_idle_this_wait = true;
+                    lk.unlock();
+                    (void) adapt_rt.adapt_ctl.run_idle_global_rebalance([&]() -> bool {
+                        std::lock_guard<std::mutex> qlk(in_mu);
+                        return !in_lines.empty() || in_eof;
+                    });
+                    continue;
+                }
                 in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
                 ok = strata::core::batch_coalesce::pop_next_prioritized_line(
                     in_lines, co_ready, co_sched_cfg.prioritize_ready_followers, out, &prioritized);
+                break;
+            }
+            if (ok && (out.rfind("GEN ", 0) == 0 || out.rfind("GENI ", 0) == 0 ||
+                       out.rfind("BGEN ", 0) == 0 || out.rfind("BGENI ", 0) == 0)) {
+                idle_reb_had_request = true;
             }
             if (ok && prioritized) {
                 const int pslot = strata::core::batch_coalesce::parse_bgen_slot_fast(out, (int) bs.size());
@@ -1278,10 +1338,7 @@ int ServeRunner::run() {
         // to N_budget (~8-12) so S*(B) = max(0, floor(N_budget / B) - 1) without starving single-request S=8.
         // W24-04: resolved via batch_wide_policy so stale legacy <=8 budgets do not clamp wide verifiers.
         const int batch_tok_budget = batch_wide_policy.effective_tok_budget;
-        const bool batch_solo_full_cap = [] {
-            const char* e = std::getenv("STRATA_BATCH_SOLO_FULL_CAP");
-            return e != nullptr && std::atoi(e) != 0;
-        }();
+        constexpr bool batch_solo_full_cap = true;  // Standard solo full cap in batch mode
         int solo_df2_win_cap = ver_batch_cap;
         strata::spec::DraftVerifyCost batch_verify_cost;
         const strata::program::AdaptiveSlotConfig adaptive_slot_cfg = strata::program::load_adaptive_slot_config();

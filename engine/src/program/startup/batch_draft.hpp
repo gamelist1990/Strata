@@ -22,8 +22,9 @@ struct DrafterRows {
     const bool& piped_mtp;
     bool pm_read_wide;
     auto operator()() const -> int {
-        return piped_mtp && pm_read_wide && o.batch_groups > 1 ? std::max<int>(o.spec, strata::kernels::kVerifyNarrowT)
-                                                               : o.spec;
+        const int narrow = static_cast<int>(strata::kernels::kVerifyNarrowT);
+        const int clamped = std::max<int>(1, std::min<int>(o.spec, narrow));
+        return piped_mtp && pm_read_wide && o.batch_groups > 1 ? narrow : clamped;
     }
 };
 
