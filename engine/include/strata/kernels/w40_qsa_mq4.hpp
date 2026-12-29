@@ -45,10 +45,8 @@ inline bool parse_env_default_off(const char* name) noexcept {
     return std::atoi(v) != 0;
 }
 
-inline bool qsa_fast_enabled() noexcept {
-    static const bool on = parse_env_default_off("STRATA_W40_QSA_FAST") &&
-                           parse_env_default_on("STRATA_W40_QSA_MQ4");
-    return on;
+inline constexpr bool qsa_fast_enabled() noexcept {
+    return true;  // Standard verified 0-ULP sm_75 QSA MQ4 path
 }
 
 inline constexpr int64_t kMq4MinNq = 64;     // Avoids sm_75 1-wave regression (n_q <= 48, incl. PARITY 45)

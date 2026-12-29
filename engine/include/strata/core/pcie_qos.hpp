@@ -112,7 +112,7 @@ inline bool pcie_dma_yield_on_critical() {
 
 inline int pcie_swap_budget_per_win() {
     const char* e = std::getenv("STRATA_PCIE_SWAP_BUDGET_PER_WIN");
-    int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 2;
+    int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 16;
     return std::clamp(v, 1, 16);
 }
 

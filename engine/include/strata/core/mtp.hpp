@@ -86,6 +86,10 @@ public:
     bool draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const;
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
+    static bool tree_draft_env();
+    int32_t gpu_top2(int j) const { return (h_top2_ && j >= 0 && j < max_t_) ? ((volatile int32_t*) h_top2_)[j] : -1; }
+    bool draft_alt_branch(int32_t root_tok, int n_cont, int32_t* out_toks, float* out_probs, float min_p, int& n_out, std::string& err);
+    float gpu_p2(int j) const { return (h_p2_ && j >= 0 && j < max_t_) ? ((volatile float*) h_p2_)[j] : 0.0f; }
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
@@ -147,6 +151,16 @@ public:
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
+
+    /// Async split of draft() for overlapping multiple batch slots' MTP streams (zero ABI layout change).
+    struct AsyncDraftState {
+        int max_steps = 0;
+        int32_t tok_a = -1;
+        bool active = false;
+    };
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, AsyncDraftState& st, std::string& err);
+    bool draft_finish(const AsyncDraftState& st, int32_t* drafts, std::string& err,
+                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
     /// --lookup-max-t: draft() for a window of up to kVerifyLongT rows (T may pass max_t()).  When the last accepted
     /// row is past max_t() rows, rows 0..a-1 are caught up as prefill() does and row a runs as a one-row round, so the
@@ -384,6 +398,8 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    int32_t *h_top2_ = nullptr, *m_top2_ = nullptr;
+    float *h_p2_ = nullptr, *m_p2_ = nullptr;
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
@@ -402,7 +418,8 @@ private:
     uint8_t* top_scratch_ = nullptr;
     // device
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
-    float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
+    float *Rin_ = nullptr, *R_ = nullptr, *alt_R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
+    int last_max_steps_ = 0;
     float *mixed_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *bo_ = nullptr;
     float* xn_ = nullptr;
     /// gr_read's scratch of the drafter's own (not the session's ss.block.gr: the last stage's verifier uses that one,

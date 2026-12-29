@@ -104,7 +104,8 @@ std::optional<int> setup_batch_draft(const DraftInputs& input, const DraftHooks&
         return stages.empty() || batch_groups_for(false).groups <= 1;
     }();
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
+    const bool batch_mtp_default = (o.batch >= 2 && !o.mtp.empty() && o.spec >= 2);
+    bool batch_mtp = o.batch_mtp || ((batch_mtp_env != nullptr && batch_mtp_env[0] != '\0') ? (batch_mtp_env[0] != '0') : batch_mtp_default) || batch_df2_wanted;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() && !batch_df2_wanted ? "it needs --mtp"

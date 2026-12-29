@@ -1106,13 +1106,7 @@ inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
-inline bool w100_lm_hc_upmix() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_W100_LM_HC_UPMIX");
-        return e == nullptr || (e[0] != '\0' && std::atoi(e) != 0);
-    }();
-    return v;
-}
+inline constexpr bool w100_lm_hc_upmix() { return true; }
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
 // apart, so short chunks keep the default pair
 inline int64_t hc_upmix_min_t() {
@@ -1827,10 +1821,7 @@ struct PrefillWarmer {
                     core::parse_cold_read_mode(std::getenv("STRATA_PREFILL_COLD_MODE"));
                 static const bool selective_on =
                     core::parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
-                static const bool disable_odirect = [] {
-                    const char* v = std::getenv("STRATA_W48_PREFILL_ODIRECT");
-                    return v != nullptr && *v != '\0' && std::atoi(v) == 0;
-                }();
+                constexpr bool disable_odirect = false;  // O_DIRECT prefill standard ON
                 const uint64_t avail_b = mem_snap.valid ? mem_snap.avail_mib * strata::core::ram_tuner::kMiB : 0;
                 const uint64_t free_b = mem_snap.valid ? mem_snap.free_mib * strata::core::ram_tuner::kMiB : 0;
                 const bool use_selective_odirect = strata::core::ram_tuner::w48_should_use_selective_odirect(
@@ -3136,7 +3127,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.i8_rec = nullptr;
             (void) cudaGetLastError();
         }
-        if (const char* kp = std::getenv("STRATA_KV_PREFETCH"); kp != nullptr && std::atoi(kp) != 0) {
+        if (const char* kp = std::getenv("STRATA_KV_PREFETCH"); kp == nullptr || std::atoi(kp) != 0) {
             if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
                 (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
                 (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess))
@@ -3491,7 +3482,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         return false;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
+        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
@@ -3544,7 +3536,8 @@ bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
     if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
         (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
+        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -4350,6 +4343,9 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     }
     f(T * N);
+    if (ple_compact_on()) {
+        o.take<uint8_t>(T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES, ok);
+    }
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
@@ -9386,8 +9382,8 @@ bool lm_force_env() {   // STRATA_PREFILL_LM_FORCE=1 (research): the layer-major
     return v;
 }
 
-bool lm_even_env() {   // even super-chunks (STRATA_PREFILL_LM_EVEN=0: the largest that fits, then the rest)
-    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_EVEN"); return !(e && e[0] == '0'); }();
+bool lm_even_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_EVEN"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
 
@@ -9620,11 +9616,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     static const int32_t pf_cold_skip_gate = [] {
         const char* v = std::getenv("STRATA_PF_COLD_SKIP_CNT");
-        return (v && v[0]) ? std::max(0, std::atoi(v)) : 0;
+        return (v && v[0]) ? std::max(0, std::atoi(v)) : 48;
     }();
     static const int64_t lm_min_tok_env = [] {
         const char* v = std::getenv("STRATA_PREFILL_LM_MIN_TOKENS");
-        return (v && v[0]) ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 0;
+        return (v && v[0]) ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 1024;
     }();
     int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (pf_cold_skip_gate > 0 ? 64 : (lm_tokens_env() > 0 ? m.T : 2 * m.T));   // (lm_force_: run_multi - several prompts, however short)
     if (lm_min_tok_env > 0 && min_s > lm_min_tok_env) min_s = lm_min_tok_env;
@@ -9660,10 +9656,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const char* v = std::getenv("STRATA_LM_R_BF16");
         return !(v != nullptr && v[0] == '0');
     }();
-    static const bool want_r_host_q8 = [] {
-        const char* v = std::getenv("STRATA_LM_R_HOST_Q8");
-        return v != nullptr && v[0] == '1';
-    }();
+    constexpr bool want_r_host_q8 = true;  // Standard host Q8 R-buffer
     static const bool want_r_host_bf16 = [] {
         return strata::prefill::lm_r_host_bf16_default_on(std::getenv("STRATA_LM_R_HOST_BF16"));
     }();
@@ -9734,10 +9727,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         return s >= min_s ? s : (int64_t) 0;
     };
     // a stage after the first: its rows arrive in R_host (the previous stage writes them there), so they stay there
-    static const bool w67_lm_r_host_large = [] {
-        const char* v = std::getenv("STRATA_W67_LM_R_HOST_LARGE");
-        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
-    }();
+    constexpr bool w67_lm_r_host_large = true;
     const int mode = stage_lb_ > 0 ? 2 : lm_r_env();
     bool r_dev = false;
     int64_t s_use = 0;
@@ -10781,10 +10771,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool fp16_l = !mmq_plan().layer[(size_t) l] && !fz_l;
         const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || group_lm;
-        static const bool w109_fp16_predma = [] {
-            const char* v = std::getenv("STRATA_W109_FP16_PREDMA");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
+        constexpr bool w109_fp16_predma = true;
         const int eff_stage_grp = m.nstage > 0 ? std::min(stage_grp(), m.nstage) : stage_grp();
         const bool use_big_stage = need_grp || (w109_fp16_predma && fp16_l && eff_stage_grp >= 24);
         const int stage_n = use_big_stage ? eff_stage_grp : (m.nstage > 0 ? std::min(STAGE, m.nstage) : STAGE);
@@ -11197,7 +11184,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 // Combo v10+: Coupled 3-way RTX-first calibration (T_helper_tot <= target_frac * T_rtx) with fast warmup.
                 static const double target_frac = [] {
                     const char* v = std::getenv("STRATA_LM_COMBO_TARGET");
-                    return (v && v[0]) ? std::clamp(std::atof(v), 0.50, 0.95) : 0.72;
+                    return (v && v[0]) ? std::clamp(std::atof(v), 0.50, 0.95) : 0.88;
                 }();
                 const double rtx_d = (double) rtx_gpu_ms;
                 const double h2d_ret_ms = ((double) combo_prev_ntr * (double) N * 2.0) / 3.0e6;
@@ -11322,11 +11309,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }();
         static const int32_t pf_cold_skip_min_keep = [] {
             const char* v = std::getenv("STRATA_PF_MIN_KEEP");
-            return (v && v[0]) ? std::clamp(std::atoi(v), 1, 8) : 4;
+            return (v && v[0]) ? std::clamp(std::atoi(v), 1, 8) : 5;
         }();
         static const int64_t pf_cold_skip_max_s = [] {
             const char* v = std::getenv("STRATA_PF_COLD_SKIP_MAX_S");
-            return (v && v[0]) ? std::max<int64_t>(0, std::atoll(v)) : 0;
+            return (v && v[0]) ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 16384;
         }();
         if (pf_cold_skip_cnt > 0 && (pf_cold_skip_max_s == 0 || Sn <= pf_cold_skip_max_s) && m.host_res && m.cache) {
             std::vector<uint8_t> keep_e((size_t) NEr, 0);
@@ -13127,10 +13114,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
         } qsa_steps_2slot_guard{&qsa_steps_2slot, qsa_step_ev, qsa_step_ev_pending};
         LmPreDmaState predma_state;
-        static const bool w97_attn_predma_on = [] {
-            const char* v = std::getenv("STRATA_W97_ATTN_PREDMA");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
+        constexpr bool w97_attn_predma_on = true;
         static const bool lm_group_env_att = [] {
             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
             return v == nullptr || std::atoi(v) != 0;
@@ -13145,10 +13129,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const bool fp16_l_att = (l < LE) && !mmq_plan().layer[(size_t) l] && !fz_l_att;
             const bool group_lm_att = (l < LE) && lm_group_env_att && !fz_l_att && !fp16_l_att && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
             const bool need_grp_att = fz_l_att || group_lm_att;
-            static const bool w109_fp16_predma_att = [] {
-                const char* v = std::getenv("STRATA_W109_FP16_PREDMA");
-                return v == nullptr || std::atoi(v) != 0;
-            }();
+            constexpr bool w109_fp16_predma_att = true;
             const int eff_stage_grp_att = m.nstage > 0 ? std::min(stage_grp(), m.nstage) : stage_grp();
             const bool use_big_stage_att = need_grp_att || (w109_fp16_predma_att && fp16_l_att && eff_stage_grp_att >= 24);
             const int stage_n_att = use_big_stage_att ? eff_stage_grp_att : (m.nstage > 0 ? std::min(STAGE, m.nstage) : STAGE);
@@ -13856,7 +13837,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
                         static const float pf_eps = [] {
                             const char* e = std::getenv("STRATA_QSA_PF_EPS");
-                            return e ? std::strtof(e, nullptr) : 0.0f;
+                            return e ? std::strtof(e, nullptr) : 0.0001f;
                         }();
                         static const int pf_min_topk = [] {
                             const char* e = std::getenv("STRATA_QSA_PF_MIN_TOPK");

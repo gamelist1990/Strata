@@ -36,6 +36,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -268,7 +269,7 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top2_, h_p2_, h_force_, h_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -595,13 +596,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              mapped(T * 4 + 64, (void**) &h_top2_, (void**) &m_top2_) &&
+              mapped(T * 4 + 64, (void**) &h_p2_, (void**) &m_p2_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
-        Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
+        Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N); alt_R_ = b.take<float>(HC * N);
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
         hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -752,6 +755,11 @@ bool full_head_env() {
 
 bool MtpDrafter::top2_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
+    return on;
+}
+
+bool MtpDrafter::tree_draft_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TREE"); return v && v[0] == '1'; }();
     return on;
 }
 
@@ -1648,6 +1656,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
+        if (T == 1 && select_j_ >= 0 && tree_draft_env() && m_top2_ != nullptr && m_p2_ != nullptr) {
+            strata::kernels::mtp_top2_extract(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
+                                              m_top2_ + select_j_, m_p2_ + select_j_, cs);
+        }
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -1775,6 +1787,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     }
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     fused_select_done_ = false;
+    if (ok && tree_draft_env() && alt_R_ != nullptr) {
+        cudaMemcpyAsync(alt_R_, Rin_, (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+    }
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
@@ -2065,6 +2080,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    last_max_steps_ = max_steps;
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
     const Clock::time_point t0 = Clock::now();
@@ -2109,7 +2125,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     int n = 0;
     const bool halo_pipe_minp = strata::core::halo_q4_active() && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
-    if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
+    if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0 && !top2_env()) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -2183,6 +2199,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         tl = Clock::now();
         wait_step(0);
         if (dt) g_dt.wait0_ms += hms(tl);
+        if (top2_env()) { cudaStreamSynchronize(cs_); record_top2(0); }
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
@@ -2201,6 +2218,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             tl = Clock::now();
             wait_step(j);
             if (dt) g_dt.waitj_ms += hms(tl);
+            if (top2_env()) { cudaStreamSynchronize(cs_); record_top2(j); }
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             pj = ((volatile float*) h_prob_)[j];
             if (probs) probs[j] = pj;
@@ -2238,6 +2256,180 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, AsyncDraftState& st, std::string& err) {
+    st = {};
+    if (!decode_ready(err)) return false;
+#if defined(STRATA_GPU_METAL)
+    (void) T; (void) tokens; (void) p; (void) a;
+    err = "mtp: draft_launch not supported on Metal";
+    return false;
+#else
+    const OnDevice on_device(device_);
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    if (!mtp_catchup_all()) T = a + 1;
+    const bool cp = coupled_active_;
+    if (!capture_round(T, cp, err)) return false;
+    const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    for (int j = 1; j < max_steps; ++j)
+        if (!capture_step(j, cp, err)) return false;
+    const int64_t NH = g_->n_head;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        put(t, p + t);
+    }
+    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));
+    for (int j = 1; j < max_steps; ++j)
+        put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
+    for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!stage_source_R(T, err)) return false;
+    if (max_steps > 0) {
+        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+            err = std::string("mtp draft_launch: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        for (int j = 1; j < max_steps; ++j) {
+            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+                err = std::string("mtp draft_launch step: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        (void) cudaStreamQuery(cs_);
+        // Overlap anchor token PLE O_DIRECT prefetch with GPU MTP execution.
+        SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+        if (pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr && tokens[a] >= 0) {
+            int32_t ple_prev[2] = {pss->ple_prev[0], pss->ple_prev[1]};
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            const int32_t ta = tokens[a];
+            strata::kernels::ngram_rows(&ta, ple_prev, 1, pss->ple.consts, rows16);
+            pss->ple.table->prefetch_rows(rows16);
+        }
+    }
+    st.max_steps = max_steps;
+    st.tok_a = tokens[a];
+    st.active = true;
+    return true;
+#endif
+}
+
+bool MtpDrafter::draft_finish(const AsyncDraftState& st, int32_t* drafts, std::string& err,
+                              float* probs, float min_p, int* n_drafts) {
+    if (n_drafts) *n_drafts = 0;
+#if defined(STRATA_GPU_METAL)
+    (void) st; (void) drafts; (void) probs; (void) min_p;
+    err = "mtp: draft_finish not supported on Metal";
+    return false;
+#else
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    const int max_steps = st.max_steps;
+    int n = 0;
+    if (max_steps > 0) {
+        SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+        const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+        int32_t ple_prev[2] = {
+            do_ple ? (st.tok_a >= 0 ? pss->ple_prev[1] : pss->ple_prev[0]) : 0,
+            do_ple ? (st.tok_a >= 0 ? st.tok_a : pss->ple_prev[1]) : 0
+        };
+        auto prefetch_ple = [&](int32_t tok) {
+            if (!do_ple || tok < 0) return;
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(&tok, ple_prev, 1, pss->ple.consts, rows16);
+            ple_prev[0] = ple_prev[1];
+            ple_prev[1] = tok;
+            pss->ple.table->prefetch_rows(rows16);
+        };
+        for (int j = 0; j < max_steps; ++j) {
+            uint32_t spins = 0;
+            while (((volatile int32_t*) h_out_)[j] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+                strata_cpu_pause();
+#endif
+                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+            }
+            strata_load_fence();
+            const int32_t dj = ((volatile int32_t*) h_out_)[j];
+            const float pj = ((volatile float*) h_prob_)[j];
+            drafts[j] = dj;
+            if (probs) probs[j] = pj;
+            n = j + 1;
+            prefetch_ple(dj);
+            if (min_p > 0.0f && pj < min_p) break;
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("mtp draft_finish: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+    if (n_drafts) *n_drafts = n;
+    ms_draft += ms_since(t0);
+    ++rounds;
+    return true;
+#endif
+}
+
+bool MtpDrafter::draft_alt_branch(int32_t root_tok, int n_cont, int32_t* out_toks, float* out_probs, float min_p, int& n_out, std::string& err) {
+    n_out = 0;
+#if defined(STRATA_GPU_METAL)
+    (void) root_tok; (void) n_cont; (void) out_toks; (void) out_probs; (void) min_p; (void) err;
+    return true;
+#else
+    if (!alt_R_ || n_cont <= 0 || root_tok < 0 || !decode_ready(err)) return true;
+    const int lim = std::min({n_cont, last_max_steps_ - 1, max_t_ - 2});
+    if (lim <= 0) return true;
+    const OnDevice on_device(device_);
+    for (int j = 1; j <= lim; ++j)
+        if (!capture_step(j, false, err)) return false;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    if (cudaMemcpyAsync(Rin_, alt_R_, (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+        cudaMemcpyAsync(tok_, &root_tok, sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = std::string("mtp alt branch setup: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int j = 1; j <= lim; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (int j = 1; j <= lim; ++j) {
+        if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess) {
+            err = std::string("mtp alt branch step: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        (void) cudaStreamQuery(cs_);
+        uint32_t spins = 0;
+        while (((volatile int32_t*) h_out_)[j] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+            strata_cpu_pause();
+#endif
+            if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        strata_load_fence();
+        const int32_t dj = ((volatile int32_t*) h_out_)[j];
+        const float pj = ((volatile float*) h_prob_)[j];
+        if (dj < 0) break;
+        out_toks[n_out] = dj;
+        if (out_probs) out_probs[n_out] = pj;
+        ++n_out;
+        if (pj < min_p) break;
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp alt branch sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,

@@ -56,15 +56,8 @@ inline bool parse_env_default_on(const char* name) noexcept {
     return !(v[0] == '0' && v[1] == '\0');
 }
 
-/// Master switch: STRATA_W42_DFLASH2_BOOST (default ON; set 0 for exact W40 baseline).
-inline bool boost_enabled() noexcept {
-    return parse_env_default_on("STRATA_W42_DFLASH2_BOOST");
-}
-
-/// Wave 71 kill-switch: STRATA_W71_SPEC_BOOST (default ON; set 0 to revert W71 spec thresholds).
-inline bool w71_spec_boost_enabled() noexcept {
-    return parse_env_default_on("STRATA_W71_SPEC_BOOST");
-}
+inline constexpr bool boost_enabled() noexcept { return true; }
+inline constexpr bool w71_spec_boost_enabled() noexcept { return true; }
 
 inline constexpr double kW71AdaptMinPCap        = 0.28;   // W71: was 0.40
 inline constexpr double kW71AntiStarveMinP0     = 0.22;   // W71: was 0.42

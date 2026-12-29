@@ -974,4 +974,66 @@ void tap_tree_compact(float* tap_dev, int64_t row_floats, const int32_t* d_tree_
 }
 
 
+__global__ void __launch_bounds__(256) mtp_top2_extract_kernel(
+    const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ dvocab,
+    int32_t* __restrict__ out_top2_id, float* __restrict__ out_top2_prob) {
+    const int tid = (int) threadIdx.x;
+    float v1 = -1e30f, v2 = -1e30f;
+    int32_t i1 = -1, i2 = -1;
+    for (int i = tid; i < n_vocab; i += 256) {
+        const float v = logits[i];
+        if (v > v1) { v2 = v1; i2 = i1; v1 = v; i1 = i; }
+        else if (v > v2) { v2 = v; i2 = i; }
+    }
+    __shared__ float sv1[256], sv2[256];
+    __shared__ int32_t si1[256], si2[256];
+    sv1[tid] = v1; si1[tid] = i1;
+    sv2[tid] = v2; si2[tid] = i2;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float av1 = sv1[tid], av2 = sv2[tid];
+            int32_t ai1 = si1[tid], ai2 = si2[tid];
+            const float bv1 = sv1[tid + s], bv2 = sv2[tid + s];
+            const int32_t bi1 = si1[tid + s], bi2 = si2[tid + s];
+            if (bv1 > av1) {
+                av2 = av1; ai2 = ai1;
+                av1 = bv1; ai1 = bi1;
+                if (bv2 > av2) { av2 = bv2; ai2 = bi2; }
+            } else if (bv1 > av2) {
+                av2 = bv1; ai2 = bi1;
+            }
+            sv1[tid] = av1; si1[tid] = ai1;
+            sv2[tid] = av2; si2[tid] = ai2;
+        }
+        __syncthreads();
+    }
+    const float max_v = sv1[0];
+    const float sec_v = sv2[0];
+    const int32_t sec_i = si2[0];
+    float sum = 0.0f;
+    for (int i = tid; i < n_vocab; i += 256) {
+        sum += expf(logits[i] - max_v);
+    }
+    sv1[tid] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sv1[tid] += sv1[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float denom = sv1[0];
+        if (out_top2_id) *out_top2_id = (sec_i < 0) ? -1 : (dvocab != nullptr ? dvocab[sec_i] : sec_i);
+        if (out_top2_prob) *out_top2_prob = (sec_i < 0 || denom <= 0.0f) ? 0.0f : (expf(sec_v - max_v) / denom);
+    }
+}
+
+void mtp_top2_extract(const float* logits, int n_vocab, const int32_t* dvocab,
+                      int32_t* out_top2_id, float* out_top2_prob, void* stream) {
+    if (n_vocab <= 1 || logits == nullptr) return;
+    mtp_top2_extract_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, dvocab, out_top2_id, out_top2_prob);
+    check("mtp_top2_extract");
+}
+
 }  // namespace strata::kernels

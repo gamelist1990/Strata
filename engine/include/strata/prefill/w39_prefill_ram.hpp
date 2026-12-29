@@ -68,9 +68,9 @@ struct W39PrefillRamConfig {
 
     static W39PrefillRamConfig from_env() noexcept {
         W39PrefillRamConfig c{};
-        c.pf_ram_lend = parse_env_bool_default_off("STRATA_W39_PF_RAM_LEND");
-        c.trim_idle_only = parse_env_bool_default_on("STRATA_W39_TRIM_IDLE_ONLY");
-        c.ple_smart_io = parse_env_bool_default_on("STRATA_W39_PLE_SMART_IO");
+        c.pf_ram_lend = false;   // Permanently OFF (superseded by zero-RSS prefill)
+        c.trim_idle_only = true; // Standard active-window cold-trim guard
+        c.ple_smart_io = false;  // Permanently OFF (--ple-io direct is standard)
         c.pf_ram_safety_floor_mib = parse_env_u64_default("STRATA_W39_PF_RAM_FLOOR_MIB", 2048, 512, 16384);
         c.pf_ram_cache_cap_mib = parse_env_u64_default("STRATA_W39_PF_RAM_CACHE_MIB", 1536, 128, 16384);
         c.trim_emergency_mib = parse_env_u64_default("STRATA_W39_TRIM_EMERG_MIB", 1200, 512, 4096);

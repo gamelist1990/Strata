@@ -8,6 +8,7 @@
 #include "strata/core/markov_expert_pred.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/session.hpp"
+#include "strata/spec/ubtree.hpp"
 #include "strata/core/kv_slab_compaction.hpp"
 #include "strata/core/gdn_vmm_policy.hpp"
 #include "strata/core/pcie_qos.hpp"
@@ -226,7 +227,33 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
     // client was sent.  Research switch, on by default; STRATA_SERVE_STOP_SKIP=0 turns it off (serve_stop_bound.hpp)
     static const bool stop_skip = strata::core::serve_stop_skip_on(std::getenv("STRATA_SERVE_STOP_SKIP"));
     int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
-    int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
+    int64_t t2_rej[8] = {}, t2_hit[8] = {};
+    int64_t mtp_tree_rounds = 0, mtp_tree_branches = 0, mtp_tree_hits = 0, mtp_tree_hit_toks = 0;
+    const bool mtp_tree_on = strata::core::MtpDrafter::tree_draft_env();
+    static const int mtp_tree_cont = [] {
+        const char* s = std::getenv("STRATA_MTP_TREE_CONT");
+        return s ? std::clamp(std::atoi(s), 0, 3) : 0;
+    }();
+    static const float mtp_tree_cont_min_p = [] {
+        const char* s = std::getenv("STRATA_MTP_TREE_CONT_MIN_P");
+        return s ? std::clamp((float) std::atof(s), 0.0f, 1.0f) : 0.25f;
+    }();
+    int32_t alt_cont_root = -1;
+    int alt_cont_n = 0;
+    int32_t alt_cont_toks[4] = {};
+    float alt_cont_probs[4] = {};
+    static const int mtp_tree_max_depth = [] {
+        const char* v = std::getenv("STRATA_MTP_TREE_DEPTH");
+        return v ? std::clamp(std::atoi(v), 1, 6) : 2;
+    }();
+    static const int mtp_tree_max_b = [] {
+        const char* v = std::getenv("STRATA_MTP_TREE_MAX_B");
+        return v ? std::clamp(std::atoi(v), 1, 6) : 2;
+    }();
+    static const float mtp_tree_min_p2 = [] {
+        const char* v = std::getenv("STRATA_MTP_TREE_MIN_P2");
+        return v ? std::clamp((float) std::atof(v), 0.0f, 0.5f) : 0.08f;
+    }();   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
     int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
     std::vector<int32_t> cbuf((size_t) S, 0), ctail;
     strata::spec::PromptLookupSource lookup_src(sfx);
@@ -814,37 +841,112 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
         }
         asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
         dt_adapt_wait += asw_wait_ms;
+        bool round_is_tree = false;
+        strata::spec::TreePlan cur_tree{};
+        int T_run = T;
+        if (mtp_tree_on && use_mtp && !req_df2 && !from_sfx && !first_window && !merged && !gated_proposal &&
+            req_logprobs < 0 && !(use_mtp && mtp.prob()) && T >= 2) {
+            const int tree_cap = std::min({14, ver.max_t(), strata::spec::TreePlan::kMaxT});
+            if (T < tree_cap) {
+                cur_tree.T = T;
+                cur_tree.tok[0] = window[0];
+                cur_tree.parent[0] = -1;
+                cur_tree.depth[0] = 0;
+                cur_tree.anc_mask[0] = 0;
+                for (int u = 1; u < T; ++u) {
+                    cur_tree.tok[u] = window[(size_t) u];
+                    cur_tree.parent[u] = u - 1;
+                    cur_tree.depth[u] = u;
+                    cur_tree.anc_mask[u] = (uint16_t) ((1u << u) - 1u);
+                }
+                int b_added = 0;
+                for (int d = 0; d < mtp_tree_max_depth && d < T_mtp - 1 && b_added < mtp_tree_max_b && cur_tree.T < tree_cap; ++d) {
+                    const int32_t t2 = mtp.gpu_top2(d);
+                    const float p2 = mtp.gpu_p2(d);
+                    if (t2 >= 0 && t2 != window[(size_t) (d + 1)] && p2 >= mtp_tree_min_p2) {
+                        const int v = cur_tree.T++;
+                        cur_tree.tok[v] = t2;
+                        cur_tree.parent[v] = d;
+                        cur_tree.depth[v] = d + 1;
+                        cur_tree.anc_mask[v] = (uint16_t) (cur_tree.anc_mask[d] | (1u << d));
+                        ++b_added;
+                        if (d == 0 && mtp_tree_cont > 0 && alt_cont_n > 0 && alt_cont_root == t2) {
+                            int prev_v = v;
+                            for (int c = 0; c < alt_cont_n && cur_tree.T < tree_cap; ++c) {
+                                const int cv = cur_tree.T++;
+                                cur_tree.tok[cv] = alt_cont_toks[c];
+                                cur_tree.parent[cv] = prev_v;
+                                cur_tree.depth[cv] = 2 + c;
+                                cur_tree.anc_mask[cv] = (uint16_t) (cur_tree.anc_mask[prev_v] | (1u << prev_v));
+                                prev_v = cv;
+                                ++b_added;
+                            }
+                        }
+                    }
+                }
+                if (b_added > 0) {
+                    round_is_tree = true;
+                    T_run = cur_tree.T;
+                    if ((int) outv.size() < T_run) outv.resize((size_t) T_run);
+                    mtp_tree_branches += b_added;
+                }
+            }
+        }
         if (hist_n > 0) {
-            // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
-            // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
-            // before that row - what plain decode would have counted there.  (Until 0.1.19 only row 0
-            // was staged, and the drafted rows read unwritten slots.)
+            if ((int) hist_stage.size() < T_run * hist_n) hist_stage.resize((size_t) T_run * (size_t) hist_n);
             strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                           hist_n, hist_stage.data());
+            if (round_is_tree) {
+                std::vector<int32_t> br_win, br_hist;
+                for (int v = T; v < T_run; ++v) {
+                    const int par = cur_tree.parent[v];
+                    if (par < T) {
+                        std::memcpy(hist_stage.data() + (size_t) v * (size_t) hist_n,
+                                    hist_stage.data() + (size_t) (par + 1) * (size_t) hist_n,
+                                    (size_t) hist_n * sizeof(int32_t));
+                    } else {
+                        br_win.clear();
+                        for (int cur = v; cur >= 0; cur = cur_tree.parent[cur]) br_win.push_back(cur_tree.tok[cur]);
+                        std::reverse(br_win.begin(), br_win.end());
+                        const int bn = (int) br_win.size();
+                        br_hist.resize((size_t) bn * (size_t) hist_n);
+                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0),
+                                                      br_win.data(), bn, hist_n, br_hist.data());
+                        std::memcpy(hist_stage.data() + (size_t) v * (size_t) hist_n,
+                                    br_hist.data() + (size_t) (bn - 1) * (size_t) hist_n,
+                                    (size_t) hist_n * sizeof(int32_t));
+                    }
+                }
+            }
             const strata::core::OnDevice on_h(hist_dev);
-            cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+            cudaMemcpy(d_hist, hist_stage.data(), (size_t) T_run * (size_t) hist_n * sizeof(int32_t),
                        cudaMemcpyHostToDevice);
         }
         // the elastic K/V: the window's cells and the drafter's beyond them
-        if (kvg.on && p + T + 64 > (o.batch > 0 ? strata::core::session_kv_elastic_cells(ss) : kvg.cells) &&
-            !kvg_ensure(p + T + 64, adapt_quiesce)) {
+        if (kvg.on && p + T_run + 64 > (o.batch > 0 ? strata::core::session_kv_elastic_cells(ss) : kvg.cells) &&
+            !kvg_ensure(p + T_run + 64, adapt_quiesce)) {
             std::printf("ERR the K/V cannot grow: no VRAM is left\n");
             return 1;
         }
-        tr("window", p, T);
+        tr("window", p, T_run);
         const double pool_before = ver.ms_pool;
         const int64_t hits_before = batch_context.dispatch.cache_hits;
         const int64_t misses_before = batch_context.dispatch.multi_entries + batch_context.dispatch.offload_entries;
         const Clock::time_point tw0 = Clock::now();
         dec_fault_tracker.begin_window();
-        // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
-        // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
-        // (never on a first window: a merged one holds prompt tokens, not drafts)
         if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-        else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+        else if (!round_is_tree && strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
         const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
-        exit_if_gpu_fatal("");   // (the test hook counts windows here)
-        bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+        exit_if_gpu_fatal("");
+        bool run_ok = round_is_tree
+            ? ver.run_tree(T_run, cur_tree, p, decode_pool_fn, win_pool_user, outv.data(), err)
+            : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+        if (!run_ok && round_is_tree && !batch_context.dispatch.failed && err.find("out of memory") != std::string::npos) {
+            err.clear();
+            round_is_tree = false;
+            T_run = T;
+            run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+        }
         while (!run_ok && !batch_context.dispatch.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                err.find("out of memory") != std::string::npos) {
             --T;
@@ -915,7 +1017,19 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
             }
         }
         int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
-        while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+        int32_t tree_path[strata::spec::TreePlan::kMaxT] = {};
+        if (round_is_tree) {
+            int32_t tree_emitted[strata::spec::TreePlan::kMaxT] = {};
+            a = strata::spec::walk_tree_greedy(cur_tree, T_run, outv.data(), tree_path, tree_emitted);
+            for (int i = 0; i <= a; ++i) {
+                window[(size_t) i] = cur_tree.tok[tree_path[i]];
+                outv[(size_t) i] = tree_emitted[i];
+            }
+            ++mtp_tree_rounds;
+            if (a > 0 && tree_path[a] != a) { ++mtp_tree_hits; mtp_tree_hit_toks += a; }
+        } else {
+            while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+        }
         if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
             std::vector<int32_t> fol_tg((size_t) a + 1, -1);
             for (int i = 0; i <= a; ++i) {
@@ -956,7 +1070,7 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
             auto usnap = snapshot_usage();
             adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
         }
-        if (!ver.commit(a + 1, err)) {
+        if (!(round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err))) {
             exit_if_gpu_fatal(err);
             if (adapt_thr.joinable()) adapt_thr.join();
             std::printf("ERR %s\n", err.c_str());
@@ -1045,8 +1159,19 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
 #endif
         const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
         const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                             (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                             (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(round_is_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                        nullptr, gated_proposal ? &generation : nullptr));
+        alt_cont_n = 0; alt_cont_root = -1;
+        if (drafted && mtp_tree_on && mtp_tree_cont > 0 && use_mtp && !req_df2 && draft_on && !eos && produced_n < cap_now() && !(use_mtp && mtp.prob())) {
+            const int32_t t2 = mtp.gpu_top2(0);
+            const float p2 = mtp.gpu_p2(0);
+            if (t2 >= 0 && t2 != drafts[0] && p2 >= mtp_tree_min_p2) {
+                std::string berr;
+                if (mtp.draft_alt_branch(t2, mtp_tree_cont, alt_cont_toks, alt_cont_probs, mtp_tree_cont_min_p, alt_cont_n, berr)) {
+                    alt_cont_root = t2;
+                }
+            }
+        }
         {
             const Clock::time_point tw3 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -1542,6 +1667,9 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
             }
             ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
             if (ver_pp) ver_pp->set_slot_sampling(admit_slot, req_sp);
+            if (batch_mtp && !batch_df2 && (size_t) admit_slot < slot_mtp.size() && slot_mtp[(size_t) admit_slot]) {
+                slot_mtp[(size_t) admit_slot]->set_draft_sampling(req_sp);
+            }
             if (!ver.set_slot_logit_bias(admit_slot, req_bias, err) || (ver_pp && !ver_pp->set_slot_logit_bias(admit_slot, req_bias, err))) {   // and its own logit bias
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -1590,9 +1718,14 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
             } else
 #endif
             if (batch_mtp) {
+                if (slot_mtp[(size_t) admit_slot]->coupled() && sl.pen_n > 0) {
+                    const int64_t from = std::max<int64_t>(sl.reply0, (int64_t) sl.ids.size() - sl.pen_n);
+                    slot_mtp[(size_t) admit_slot]->set_draft_history(
+                        sl.ids.data() + from, (int64_t) sl.ids.size() - from, sl.x);
+                }
                 int nd = 1;   // (STRATA_PIPED_MTP: up to its proposals per window, as --spec-min-p allows)
                 if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
-                                                                sl.p - 1, sl.draft.data(), err, nullptr,
+                                                                sl.p - 1, sl.draft.data(), err, sl.dprob.data(),
                                                                 piped_mtp ? (float) o.spec_min_p : 0.0f, &nd)) {
                     std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
                                  admit_slot, err.c_str());
@@ -1917,6 +2050,13 @@ int RequestLoop::finish_request(DecodeRequest& tail) {
                      (long long) dp_ok[0], (long long) dp_tested[0], (long long) dp_ok[1], (long long) dp_tested[1],
                      (long long) dp_ok[2], (long long) dp_tested[2], (long long) dp_ok[3], (long long) dp_tested[3],
                      (long long) dp_ok[4], (long long) dp_tested[4]);
+    if (mtp_tree_on)
+        std::fprintf(stderr, "strata serve: mtp tree: rounds=%lld/%lld branches=%lld hits=%lld (%.1f%% of tree rounds, hit_toks=%lld avg=%.2f)\n",
+                     (long long) mtp_tree_rounds, (long long) dec_windows, (long long) mtp_tree_branches,
+                     (long long) mtp_tree_hits,
+                     mtp_tree_rounds > 0 ? 100.0 * (double) mtp_tree_hits / (double) mtp_tree_rounds : 0.0,
+                     (long long) mtp_tree_hit_toks,
+                     mtp_tree_hits > 0 ? (double) mtp_tree_hit_toks / (double) mtp_tree_hits : 0.0);
     if (strata::core::MtpDrafter::top2_env())
         std::fprintf(stderr, "strata serve: mtp top2: rejected/runner-up by depth %lld/%lld %lld/%lld %lld/%lld %lld/%lld "
                              "of %lld windows\n", (long long) t2_rej[0], (long long) t2_hit[0], (long long) t2_rej[1],

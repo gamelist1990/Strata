@@ -241,6 +241,15 @@ public:
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
     int64_t spec_windows = 0;
 
+    /// Batch probabilistic speculative rejection sampling (STRATA_SPEC_PROB=1) per contiguous slot span.
+    struct BatchSlotSpecQ {
+        int row0 = 0;
+        int n_rows = 0;
+        const int32_t* q = nullptr;
+        int n_q = 0;
+    };
+    void set_batch_spec_q(const BatchSlotSpecQ* items, int n_items);
+
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
@@ -896,6 +905,7 @@ private:
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
+    unsigned long long* tessera_stats_ = nullptr;   ///< STRATA_TESSERA_ENABLE=1 counters on device_; null: off
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every

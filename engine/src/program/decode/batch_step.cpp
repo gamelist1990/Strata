@@ -1634,21 +1634,80 @@ retry_batch_df2:
         }
     }
     if (!hsc_bucketed_packed) {
+        static const int w145_batch_mtp_steps = [] {
+            const char* e = std::getenv("STRATA_BATCH_MTP_STEPS");
+            return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(7, std::atoi(e))) : 1;
+        }();
+        static const bool batch_mtp_lookup_on = [] {
+            const char* e = std::getenv("STRATA_BATCH_MTP_LOOKUP");
+            return e == nullptr || e[0] == '\0' || e[0] != '0';
+        }();
+        static const int batch_mtp_lookup_min_match = [] {
+            const char* e = std::getenv("STRATA_BATCH_MTP_LOOKUP_MIN_MATCH");
+            return (e != nullptr && e[0] != '\0') ? std::max(3, std::min(16, std::atoi(e))) : 5;
+        }();
+        static const int batch_mtp_lookup_max_extra = [] {
+            const char* e = std::getenv("STRATA_BATCH_MTP_LOOKUP_MAX_EXTRA");
+            return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(7, std::atoi(e))) : 5;
+        }();
+        int rem_act_mtp = 0;
+        if (batch_mtp && !batch_df2) {
+            for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++rem_act_mtp;
+        }
         for (size_t offset = 0; offset < bs.size(); ++offset) {
             const int b = (int) ((start_slot + offset) % bs.size());
             if (!bs[(size_t) b].active) continue;
-            static const int w145_batch_mtp_steps = [] {
-                const char* e = std::getenv("STRATA_BATCH_MTP_STEPS");
-                return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(7, std::atoi(e))) : 1;
-            }();
-            const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
-                                        : batch_mtp ? std::min(w145_batch_mtp_steps, std::max(0, std::min<int>(bs[(size_t) b].n_drafts, win_cap - S - 1))) : 0;
-            if (S + 1 + extra > win_cap) break;
+            if (rem_act_mtp > 0) --rem_act_mtp;
             BSlot& q = bs[(size_t) b];
             if (batch_mtp && !q.draft_ready && !batch_df2) {
                 err = "batch MTP: a live slot has no draft";
                 return false;
             }
+            int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                                  : batch_mtp ? std::min(w145_batch_mtp_steps, std::max(0, std::min<int>(q.n_drafts, win_cap - S - 1))) : 0;
+            int32_t slot_draft_tok[16] = {};
+            if (batch_mtp && !batch_df2) {
+                for (int j = 0; j < extra && j < 16; ++j) slot_draft_tok[j] = q.draft[(size_t) j];
+                if (batch_sfx_on && batch_mtp_lookup_on && (size_t) b < slot_mtp.size() && slot_mtp[(size_t) b]) {
+                    const int room_cap = (int) std::min<int64_t>(
+                        std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
+                        std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                    const int reserve_other = rem_act_mtp * (1 + w145_batch_mtp_steps);
+                    const int avail_win = std::max(0, win_cap - S - 1 - reserve_other);
+                    const int mtp_cap = std::max(1, slot_mtp[(size_t) b]->max_t() - 1);
+                    const int max_lk = std::min({batch_mtp_lookup_max_extra, mtp_cap, 16, room_cap, avail_win});
+                    if (max_lk > extra) {
+                        auto& sx = sync_batch_sfx(b);
+                        int32_t dir_buf[16] = {};
+                        const int dir_n = sx.propose(max_lk, dir_buf);
+                        const int dir_m = dir_n > 0 ? sx.last_match() : 0;
+                        if (dir_n > extra && dir_m >= batch_mtp_lookup_min_match &&
+                            (extra == 0 || dir_buf[0] == q.draft[0])) {
+                            for (int j = 0; j < dir_n; ++j) slot_draft_tok[j] = dir_buf[j];
+                            if (b < 64) {
+                                pl_df2_pref[b] = extra;
+                                pl_tail[b] = dir_n - extra;
+                                used_sfx[b] = true;
+                            }
+                            extra = dir_n;
+                        } else if (extra > 0) {
+                            int32_t ext_buf[16] = {};
+                            const int ext_n = sx.propose_after(q.draft.data(), extra, max_lk - extra, ext_buf);
+                            const int ext_m = ext_n > 0 ? sx.last_match() : 0;
+                            if (ext_n > 0 && ext_m >= batch_mtp_lookup_min_match) {
+                                for (int j = 0; j < ext_n; ++j) slot_draft_tok[extra + j] = ext_buf[j];
+                                if (b < 64) {
+                                    pl_df2_pref[b] = extra;
+                                    pl_tail[b] = ext_n;
+                                    used_sfx[b] = true;
+                                }
+                                extra += ext_n;
+                            }
+                        }
+                    }
+                }
+            }
+            if (S + 1 + extra > win_cap) break;
             first[A] = S;
             nrow[A] = 1 + extra;
             valid_nrow[A] = 1 + extra;
@@ -1662,7 +1721,9 @@ retry_batch_df2:
             ++S;
             for (int j = 0; j < extra; ++j) {
                 rows[S] = b;
-                tok[S] = b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) j] : q.draft[(size_t) j];
+                tok[S] = (batch_mtp && !batch_df2)
+                    ? slot_draft_tok[j]
+                    : (b < 64 && used_ptr[b] ? q.ptr_draft[(size_t) j] : q.draft[(size_t) j]);
                 pos[S] = q.p + 1 + j;
                 w130_par[S] = j;
                 w130_anc[S] = (j + 1 < 31) ? ((1u << (j + 2)) - 1u) : ~0u;
@@ -1671,7 +1732,10 @@ retry_batch_df2:
             }
         }
     }
-    if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+    int total_active_now = 0;
+    for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++total_active_now;
+    if (A >= total_active_now && total_active_now > 0) next_slot = 0;
+    else if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
     if (S == 0) return true;
     bool fixed = fixed_graph && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                  bs.size() <= (size_t) ver_batch_cap;
@@ -1907,7 +1971,7 @@ retry_batch_df2:
     };
     // JoinGuard declared AFTER zb_task_body so RAII join always completes while zb_task_body is live.
     strata::core::verify_tail::PersistentZbTrieWorker<strata::kernels::kVerifyMaxT, 64>::JoinGuard zb_prep{zb_worker, false};
-    if (df2_zero_bubble && batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer && !fixed && A > 0) {
+    if (batch_df2 && df2_zero_bubble && batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer && !fixed && A > 0) {
         int max_b_zb = 0;
         for (int a = 0; a < A; ++a) {
             if (active[a] >= 0 && active[a] < 64) max_b_zb = std::max(max_b_zb, active[a] + 1);
@@ -1958,6 +2022,27 @@ retry_batch_df2:
         const uint64_t mask1 = (pp_rows0 < 64) ? (head_active_mask >> pp_rows0) : ~0ull;
         ver.set_head_active_mask(mask0 != 0ull ? mask0 : ~0ull);
         ver_pp->set_head_active_mask(mask1 != 0ull ? mask1 : ~0ull);
+        if (batch_mtp && !batch_df2) {
+            strata::core::Verifier::BatchSlotSpecQ b0[64], b1[64];
+            int n0 = 0, n1 = 0;
+            for (int a = 0; a < A; ++a) {
+                const int b = active[a];
+                if (b < 0 || (size_t) b >= slot_mtp.size() || !slot_mtp[(size_t) b] || !slot_mtp[(size_t) b]->prob()) continue;
+                const int vn = valid_nrow[a];
+                if (vn < 2) continue;
+                const int nq = (b < 64 && used_sfx[b])
+                    ? std::min(pl_df2_pref[b], vn - 1)
+                    : std::min(bs[(size_t) b].n_drafts, vn - 1);
+                if (nq <= 0 || slot_mtp[(size_t) b]->spec_q() == nullptr) continue;
+                if (a < pp_split && n0 < 64) b0[n0++] = {first[a], vn, slot_mtp[(size_t) b]->spec_q(), nq};
+                else if (a >= pp_split && n1 < 64) b1[n1++] = {first[a] - pp_rows0, vn, slot_mtp[(size_t) b]->spec_q(), nq};
+            }
+            ver.set_batch_spec_q(n0 > 0 ? b0 : nullptr, n0);
+            ver_pp->set_batch_spec_q(n1 > 0 ? b1 : nullptr, n1);
+        } else {
+            ver.set_batch_spec_q(nullptr, 0);
+            ver_pp->set_batch_spec_q(nullptr, 0);
+        }
         if (w130_tree_on) {
             bool br0 = false, br1 = false;
             for (int a = 0; a < pp_split; ++a) if (active[a] < 64 && w130_slot_branched[active[a]]) br0 = true;
@@ -2182,6 +2267,25 @@ retry_batch_df2:
             bool br_all = false;
             for (int a = 0; a < A; ++a) if (active[a] < 64 && w130_slot_branched[active[a]]) br_all = true;
             ver.batch_set_slot_trees(w130_par, w130_anc, w130_dep, S, br_all);
+        }
+        if (batch_mtp && !batch_df2) {
+            strata::core::Verifier::BatchSlotSpecQ bsq_items[64];
+            int n_bsq = 0;
+            for (int a = 0; a < A && n_bsq < 64; ++a) {
+                const int b = active[a];
+                if (b < 0 || (size_t) b >= slot_mtp.size() || !slot_mtp[(size_t) b] || !slot_mtp[(size_t) b]->prob()) continue;
+                const int vn = valid_nrow[a];
+                if (vn < 2) continue;
+                const int nq = (b < 64 && used_sfx[b])
+                    ? std::min(pl_df2_pref[b], vn - 1)
+                    : std::min(bs[(size_t) b].n_drafts, vn - 1);
+                if (nq > 0 && slot_mtp[(size_t) b]->spec_q() != nullptr) {
+                    bsq_items[n_bsq++] = {first[a], vn, slot_mtp[(size_t) b]->spec_q(), nq};
+                }
+            }
+            ver.set_batch_spec_q(n_bsq > 0 ? bsq_items : nullptr, n_bsq);
+        } else {
+            ver.set_batch_spec_q(nullptr, 0);
         }
         win_ok = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
     }
@@ -2575,6 +2679,19 @@ retry_batch_df2:
         return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
     strata::core::verify_tail::SmallBuf<PendingSlotMtp, 64> pending_mtp;
+    struct LaunchedSlotMtp {
+        int b = -1;
+        strata::core::MtpDrafter::AsyncDraftState st{};
+    };
+    strata::core::verify_tail::SmallBuf<LaunchedSlotMtp, 64> par_mtp_slots;
+    static const bool batch_mtp_par = [] {
+        const char* e = std::getenv("STRATA_BATCH_MTP_PAR");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    static const float w147_batch_mtp_min_p = [] {
+        const char* e = std::getenv("STRATA_BATCH_MTP_MIN_P");
+        return (e != nullptr && e[0] != '\0') ? std::max(0.0f, std::min(0.95f, (float) std::atof(e))) : 0.0f;
+    }();
     static const bool emit_profile = [] {
         const char* e = std::getenv("STRATA_EMIT_PROFILE");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -2895,33 +3012,53 @@ retry_batch_df2:
             if (try_fused_mtp) {
                 pending_mtp.push_back({b, first[t], vrow0, keep[b], &slot_ver});
             } else {
-                // The slot's two residual rows (the final residuals of the last stage: slot_ver.final_R_all() follows the
-                // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
-                // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
+                // The slot's residual rows (final_R_all on last stage GPU). Queued on the drafter's own stream.
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                 const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                 const int mtp_T = std::max(1, std::min<int>(valid_nrow[t], slot_mtp[(size_t) b]->max_t()));
+                if (slot_mtp[(size_t) b]->coupled() && sl.pen_n > 0) {
+                    const int64_t from = std::max<int64_t>(sl.reply0, (int64_t) sl.ids.size() - sl.pen_n);
+                    slot_mtp[(size_t) b]->set_draft_history(
+                        sl.ids.data() + from, (int64_t) sl.ids.size() - from, sl.x);
+                }
                 if (cudaMemcpyAsync(mtp_rows((size_t) b),
                                     slot_ver.final_R_all() + (size_t) vrow0 * stride,
                                     (size_t) mtp_T * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                    slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                    !([&]() {
-                        static const float w147_min_p = [] {
-                            const char* e = std::getenv("STRATA_BATCH_MTP_MIN_P");
-                            return (e != nullptr && e[0] != '\0') ? std::max(0.0f, std::min(0.95f, (float) std::atof(e))) : 0.0f;
-                        }();
-                        int nd = 0;
-                        if (!slot_mtp[(size_t) b]->draft(mtp_T, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                         sl.draft.data(), err, nullptr, w147_min_p, &nd)) return false;
-                        sl.n_drafts = std::max(0, std::min<int>(nd, (int) sl.draft.size()));
-                        return true;
-                    })()) {
-                    std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                                    slot_mtp[(size_t) b]->stream()) != cudaSuccess) {
+                    std::printf("ERR batch MTP slot %d: residual copy failed\n", b);
                     return false;
                 }
-                sl.draft_ready = true;
+                if (batch_mtp_par && A >= 2) {
+                    strata::core::MtpDrafter::AsyncDraftState ast{};
+                    if (!slot_mtp[(size_t) b]->draft_launch(mtp_T, outb + first[t], pos[first[t]], keep[b] - 1, ast, err)) {
+                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
+                    par_mtp_slots.push_back({b, ast});
+                } else {
+                    int nd = 0;
+                    if (!slot_mtp[(size_t) b]->draft(mtp_T, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                     sl.draft.data(), err, sl.dprob.data(), w147_batch_mtp_min_p, &nd)) {
+                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
+                    sl.n_drafts = std::max(0, std::min<int>(nd, (int) sl.draft.size()));
+                    sl.draft_ready = true;
+                }
             }
         }
+    }
+    for (size_t mi = 0; mi < par_mtp_slots.size(); ++mi) {
+        const int b = par_mtp_slots[mi].b;
+        BSlot& sl = bs[(size_t) b];
+        int nd = 0;
+        if (!slot_mtp[(size_t) b]->draft_finish(par_mtp_slots[mi].st, sl.draft.data(), err,
+                                                sl.dprob.data(), w147_batch_mtp_min_p, &nd)) {
+            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+            return false;
+        }
+        sl.n_drafts = std::max(0, std::min<int>(nd, (int) sl.draft.size()));
+        sl.draft_ready = true;
     }
     // async_emit.notify() already fired right after Pass A token commits.
     const Clock::time_point t_emit_d2h0 = emit_profile ? Clock::now() : Clock::time_point{};

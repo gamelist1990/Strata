@@ -1374,8 +1374,8 @@ struct W48ZeroSwapEarlyConfig {
             if (mib <= 0) return 0;
             return (uint64_t) std::clamp<long long>(mib, (long long) lo, (long long) hi) * kMiB;
         };
-        c.memfree_trigger_bytes = parse_mib("STRATA_W48_ZEROSWAP_MEMFREE_MIB", 512ull, 128ull, 1024ull);
-        c.memavail_ceiling_bytes = parse_mib("STRATA_W48_ZEROSWAP_AVAIL_CEIL_MIB", 5632ull, 1024ull, 8192ull);
+        c.memfree_trigger_bytes = parse_mib("STRATA_W48_ZEROSWAP_MEMFREE_MIB", 192ull, 0ull, 1024ull);
+        c.memavail_ceiling_bytes = parse_mib("STRATA_W48_ZEROSWAP_AVAIL_CEIL_MIB", 2560ull, 1024ull, 8192ull);
         c.trim_budget_bytes = parse_mib("STRATA_W48_ZEROSWAP_TRIM_CAP_MIB", 256ull, 64ull, 1024ull);
         return c;
     }
@@ -1484,8 +1484,8 @@ struct W51DecodePrefetchConfig {
             if (v == nullptr || *v == '\0') return def;
             return v[0] != '0';
         };
-        c.async_lookahead_io = env_bool("STRATA_W51_DECODE_LOOKAHEAD_IO", false);
-        c.odirect_uncached_cold = env_bool("STRATA_W51_DECODE_ODIRECT", false);
+        c.async_lookahead_io = false;     // Permanently OFF (QLC saturation trap)
+        c.odirect_uncached_cold = false;  // Permanently OFF (uncoalesced n=1 O_DIRECT regression)
         if (const char* v = std::getenv("STRATA_COPY_FILES_PREAD"); v != nullptr && v[0] != '\0') {
             c.copy_files_pread = v[0] != '0';
         } else {

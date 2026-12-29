@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/kernels/tessera_router.hpp"
 #include "strata/core/frontier_ocsr.hpp"
 #include "strata/prefill/w42_pf_experts.hpp"
 #include "strata/core/startup_load_opt.hpp"
@@ -1118,11 +1119,7 @@ void advise_mapped_experts(void* view, size_t bytes, const std::string& path) {
                      path.c_str(), rc == 0 ? "" : " (madvise failed: the default read-ahead stays)");
         return;
     }
-    static const bool rand_on = [] {
-        const char* v = std::getenv("STRATA_W105_MADV_RANDOM");
-        return v == nullptr || v[0] == '\0' || v[0] != '0';
-    }();
-    if (rand_on) {
+    {  // Standard MADV_RANDOM for expert file views
         const int rc = madvise(view, bytes, MADV_RANDOM);
         static std::atomic<int> s_w105_logged{0};
         if (s_w105_logged.fetch_add(1, std::memory_order_relaxed) < 2) {
@@ -3730,10 +3727,7 @@ void FileExpertSource::configure_decode_hot_plan(DecodeHotPlan plan) {
     wait_prefill_handoff();
     hot_plan_ = std::move(plan);
 #if defined(__linux__)
-    static const bool disable_odirect = [] {
-        const char* v = std::getenv("STRATA_W48_PREFILL_ODIRECT");
-        return v != nullptr && *v != '\0' && std::atoi(v) == 0;
-    }();
+    constexpr bool disable_odirect = false;
     if (!disable_odirect && direct_.empty() && pdirect_.empty() && !hot_plan_.hot_mask.empty()) {
         const ColdReadMode mode = parse_cold_read_mode(std::getenv("STRATA_PREFILL_COLD_MODE"));
         const bool selective_on = parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
@@ -4362,10 +4356,7 @@ bool FileExpertSource::enforce_zeroswap_guard_v2(bool force_check, const char* c
         const bool after_low_free =
             after.valid && after.mem_free_bytes > 0 && after.mem_free_bytes < w48_early_cfg.memfree_trigger_bytes;
         const bool low_file_reclaim = released < (dec.trim_budget_bytes / 2);
-        static const bool w65_no_shed_high_avail = []() -> bool {
-            const char* e = std::getenv("STRATA_W65_NO_SHED_HIGH_AVAIL");
-            return e == nullptr || *e == '\0' || e[0] != '0';
-        }();
+        constexpr bool w65_no_shed_high_avail = true;
         const bool avail_allows_shed = !w65_no_shed_high_avail || !after.valid ||
             after.mem_available_bytes < w48_early_cfg.memavail_ceiling_bytes;
         if (avail_allows_shed && (after_low_free || w49_pswpout_delta > 0 || low_file_reclaim)) {
@@ -5043,10 +5034,12 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
         const uint64_t prev_decode_willneed =
             last_decode_entry_willneed_bytes_.load(std::memory_order_acquire);
         const uint64_t kW107RewarmMinMemFreeBytes =
-            (cold_evicted == 0) ? (1024ull << 20) : (768ull << 20);
+            (cold_evicted == 0) ? (192ull << 20) : (160ull << 20);
+        const uint64_t kW107RewarmMinMemAvailBytes =
+            (cold_evicted == 0) ? (2560ull << 20) : (2048ull << 20);
         constexpr uint64_t kW107MemFreeCheckStrideBytes = 32ull << 20; // ~32 MiB
         uint64_t tight_rewarm_cap =
-            (base_mem.valid_meminfo && base_mem.mem_free_bytes < (768ull << 20))
+            (base_mem.valid_meminfo && base_mem.mem_available_bytes < (3072ull << 20))
                 ? std::min<uint64_t>(kW107RewarmMaxBytes, 128ull << 20)
                 : kW107RewarmMaxBytes;
         if (cold_evicted == 0) {
@@ -5059,7 +5052,9 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
             eff_rewarm_budget = tight_rewarm_cap;
         }
         bool aborted_swap = false;
-        if (base_mem.valid_meminfo && base_mem.mem_free_bytes < kW107RewarmMinMemFreeBytes) {
+        if (base_mem.valid_meminfo &&
+            (base_mem.mem_free_bytes < kW107RewarmMinMemFreeBytes ||
+             base_mem.mem_available_bytes < kW107RewarmMinMemAvailBytes)) {
             eff_rewarm_budget = 0;
             aborted_swap = true;
         }
@@ -5078,7 +5073,9 @@ void FileExpertSource::start_post_prefill_rewarm_async(const char* context, bool
             if (w31_cfg.enabled || (idx & 3u) == 0 || need_mf_check) {
                 const pc_lock::SystemMemorySample cur = pc_lock::sample_system_memory();
                 last_mf_check_bytes = bytes_issued;
-                if ((cur.valid_meminfo && cur.mem_free_bytes < kW107RewarmMinMemFreeBytes) ||
+                if ((cur.valid_meminfo &&
+                     (cur.mem_free_bytes < kW107RewarmMinMemFreeBytes ||
+                      cur.mem_available_bytes < kW107RewarmMinMemAvailBytes)) ||
                     !gate.allow_continue(cur)) {
                     aborted_swap = true;
                     break;
@@ -5814,12 +5811,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     sc.req.clear();
     uint64_t total = 0;
     int last_file = -1;
-    static const uint64_t kGap = []() -> uint64_t {
-        const char* e = std::getenv("STRATA_W65_ODIRECT_GAP_KIB");
-        if (e == nullptr || *e == '\0') return 512ull << 10;
-        const long long v = std::atoll(e);
-        return v > 0 ? (uint64_t) v * 1024ull : 0ull;
-    }();
+    constexpr uint64_t kGap = 512ull << 10;  // Standard 512 KiB O_DIRECT coalesce gap
     for (size_t w : sc.order) {
         Window& x = sc.win[w];
         if (!sc.req.empty() && x.file == last_file) {
@@ -6293,8 +6285,22 @@ void RouterLookahead::run() {
                 pmask_[(size_t) (layer * 3 * words_ + i)].store(sm[(size_t) i], std::memory_order_relaxed);
             pstamp_[(size_t) layer].store(sgen + 1, std::memory_order_release);
         }
-        if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
-        else src_->warm(layer, want.data(), (int64_t) want.size());
+        auto& tess_pf = strata::kernels::global_tessera_prefetch_gate();
+        if (tess_pf.enabled()) {
+            if (dj == 0) {
+                std::vector<int64_t> gated_e;
+                std::vector<float> gated_c;
+                const int32_t* lres = host_res != nullptr ? (host_res + (size_t) ((layer - layer0) * n_expert_)) : nullptr;
+                const int n_admit = tess_pf.filter_next_layer(layer, logits.data(), (int) nt, (int) n_expert_, lres, gated_e, gated_c);
+                if (n_admit > 0) {
+                    if (scored) src_->warm_scored(layer, gated_e.data(), gated_c.data(), (int64_t) n_admit, 1);
+                    else src_->warm(layer, gated_e.data(), (int64_t) n_admit);
+                }
+            }
+        } else {
+            if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
+            else src_->warm(layer, want.data(), (int64_t) want.size());
+        }
         if (fs != nullptr && dj == 0 && !want.empty()) {
             // Rank next-layer predictions by expected hit value (rank confidence * multi-token consensus)
             // so the highest-value experts claim PCIe Gen3 x4 budget and priority-queue slots first.
@@ -6320,6 +6326,10 @@ void RouterLookahead::run() {
 
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
     zs_v2_active_layer_.store(layer, std::memory_order_relaxed);
+    auto& tess_pf = strata::kernels::global_tessera_prefetch_gate();
+    if (tess_pf.enabled() && ids != nullptr && k > 0) {
+        tess_pf.record_actual(layer, ids, (int) k);
+    }
     if (cold_pipe_ && cold_pipe_->ready()) {
         cold_pipe_->set_current_layer(layer);
     }
@@ -6416,10 +6426,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
 #if defined(__linux__)
     static const ColdReadMode cold_mode = parse_cold_read_mode(std::getenv("STRATA_PREFILL_COLD_MODE"));
     static const bool selective_on = parse_selective_protect_enabled(std::getenv("STRATA_PREFILL_SELECTIVE_PROTECT"));
-    static const bool disable_odirect = [] {
-        const char* v = std::getenv("STRATA_W48_PREFILL_ODIRECT");
-        return v != nullptr && *v != '\0' && std::atoi(v) == 0;
-    }();
+    constexpr bool disable_odirect = false;
     uint64_t avail_b = 0;
     uint64_t free_b = 0;
     if (selective_on && cold_mode == ColdReadMode::SelectiveFadvise && !pdirect_.empty() && !disable_odirect) {
@@ -6495,11 +6502,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
 #endif
 #if defined(__linux__)
     if (direct_.empty() && !use_selective_odirect && n > 1) {
-        static const bool coalesce_preadv_on = [] {
-            const char* v = std::getenv("STRATA_W43_PF_COALESCE_PREADV");
-            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-        }();
-        if (coalesce_preadv_on) {
+        {  // Standard coalesced preadv
             auto preadv_full = [](int fd, struct iovec* iov, int iovcnt, off_t off, uint64_t expected) -> bool {
                 uint64_t rem = expected;
                 int idx = 0;
@@ -6526,10 +6529,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
                 }
                 return rem == 0;
             };
-            static const int64_t max_preadv_gap = [] {
-                const char* v = std::getenv("STRATA_W44_PF_PREADV_GAP");
-                return (v && v[0]) ? std::clamp<int64_t>(std::atoi(v), 0, 4) : 0;
-            }();
+            constexpr int64_t max_preadv_gap = 4;  // Standard preadv coalesce gap
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t bytes = 0;
             constexpr size_t kMaxIov = 256;
@@ -10232,10 +10232,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::fputc(10, route_dump);
         }
         // STRATA_WATERFILL_MISS=1 (opt-in): batch multiplicity-sorted 3-tier water-filling (isolated m_e=1 to CPU pool, shared m_e>=2 to PCIe->GPU)
-        static const bool waterfill_on = [] {
-            const char* v = std::getenv("STRATA_WATERFILL_MISS");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        constexpr bool waterfill_on = false;  // Permanently OFF
         static const bool waterfill_solve = [] {
             const char* v = std::getenv("STRATA_WATERFILL_SOLVE");
             return v == nullptr || v[0] == '\0' || v[0] != '0';
@@ -10662,10 +10659,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 cold_r_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
                 d.ms_cold_wait += cold_r_ms;
             } else if (npend > 0) {
-                static const bool ocsr_dec_on = [] {
-                    const char* v = std::getenv("STRATA_FRONTIER_OCSR");
-                    return v != nullptr && v[0] == '1';
-                }();
+                constexpr bool ocsr_dec_on = true;  // Standard Frontier OCSR
                 if (ocsr_dec_on) {
                     static thread_local std::vector<strata::core::OcsrExpert> ocsr_ex;
                     static thread_local std::vector<uint8_t> ocsr_cut;
@@ -11325,10 +11319,7 @@ BatchGroupStats expert_pool_dispatch_multi_slots(
     using namespace strata::kernels::cpu;
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
-    const bool group_on = [] {
-        const char* v = std::getenv("STRATA_BATCH_EXPERT_GROUP");
-        return v == nullptr || v[0] != '0';
-    }();
+    constexpr bool group_on = true;  // Standard batch expert grouping
     const bool layer_ok = native && d.layers >= 0 && (size_t) d.layers < lay.fmt.size() &&
                           !q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type) &&
                           !q2_native_kernels(lay.fmt[(size_t) d.layers].d_type);

@@ -36,23 +36,9 @@ inline int32_t parse_env_i32_default(const char* name, int32_t def_val, int32_t 
     return std::clamp<int32_t>(x, min_val, max_val);
 }
 
-inline bool enabled() noexcept {
-    static const bool on = parse_env_bool_default_on("STRATA_W40_PF_PIPE");
-    return on;
-}
-
-inline bool pipe_48_enabled() noexcept {
-    static const bool on = parse_env_bool_default_on("STRATA_W44_PF_PIPE_48");
-    return on;
-}
-
-inline bool pipe_64_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_W44_PF_PIPE_64");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-    }();
-    return on;
-}
+inline constexpr bool enabled() noexcept { return true; }
+inline constexpr bool pipe_48_enabled() noexcept { return true; }
+inline constexpr bool pipe_64_enabled() noexcept { return true; }
 
 inline int stage_grp_size(bool pipe48 = pipe_48_enabled(), bool pipe64 = pipe_64_enabled()) noexcept {
     return pipe64 ? kStageGrp64 : (pipe48 ? kStageGrp48 : kStageGrpBase);

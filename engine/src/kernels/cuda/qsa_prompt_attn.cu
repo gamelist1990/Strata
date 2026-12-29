@@ -4206,8 +4206,7 @@ bool launch_q4_mq4_sm75(const float* q, const QsaAttnPools& pools, const int32_t
                         const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
                         const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0) {
     if constexpr (G > 12) return false;
-    static const bool w44_2cta = strata::kernels::w40_qsa_mq4::parse_env_default_on("STRATA_W44_QSA_2CTA");
-    if (w44_2cta && launch_q4_mq4_2cta_sm75<GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16)) return true;
+    if (launch_q4_mq4_2cta_sm75<GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16)) return true;
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
@@ -6109,10 +6108,7 @@ bool qsa_prompt_attn_matrix_cores_gfx12() {
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 
-[[maybe_unused]] inline bool w45_qsa_g12_fuse_enabled() {
-    static const bool on = strata::kernels::w40_qsa_mq4::parse_env_default_on("STRATA_W45_QSA_G12_FUSE");
-    return on;
-}
+[[maybe_unused]] inline constexpr bool w45_qsa_g12_fuse_enabled() { return true; }
 
 template <bool GATE>
 bool qsa_prompt_attn_batch_cuda(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -6242,13 +6238,7 @@ bool qsa_prompt_attn_batch_cuda(const float* q, const QsaAttnPools& pools, const
         static const bool q4_w34_mq2 = strata::prefill::w34_03::qsa_mq2_enabled() ||
                                        strata::prefill::w37_pf3k::qsa_wmma_enabled();
         static const int q4_mq_w = strata::core::w33_03::effective_qsa_mq_width(strata::prefill::w32_05_qsa_mq_width());
-        static const bool w43_mq4 = [] {
-            const char* v43 = std::getenv("STRATA_W43_QSA_MQ4");
-            if (v43 != nullptr && v43[0] != '\0') return std::atoi(v43) != 0;
-            const char* v40 = std::getenv("STRATA_W40_QSA_MQ4");
-            if (v40 != nullptr && v40[0] != '\0') return std::atoi(v40) != 0;
-            return true;
-        }();
+        constexpr bool w43_mq4 = true;  // Standard sm_75 QSA MQ4
         if (t75 && strata::sm75_series() && q4_smem_reuse) {
             if (strata::kernels::w40_qsa_mq4::should_use_mq4(n_q, cap, w43_mq4, true) &&
                 q4_w34_mq2 && launch_q4_mq4_sm75<GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16))

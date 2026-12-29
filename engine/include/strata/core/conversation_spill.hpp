@@ -475,7 +475,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!(ns_.persistent() && same_live(entries_[i], image_live)) &&
+                superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -506,6 +507,15 @@ private:
         for (size_t i = 1; i < entries_.size(); ++i)
             if (entries_[i].used < entries_[b].used) b = i;
         return b;
+    }
+    /// `e` holds the exact same live snapshot (same length, tokens, pictures, steering, and loop key): not extended (#11200).
+    template <class Image>
+    static bool same_live(const Entry& e, const Image& image) {
+        return e.cvec == image.cvec
+#ifdef STRATA_WITH_LOOP
+               && e.loop_key == image.loop_key
+#endif
+               && e.live.ids == image.live.ids && e.live.imgs == image.live.imgs;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     template <class Image>

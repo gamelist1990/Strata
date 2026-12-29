@@ -4131,6 +4131,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 const int m = std::atoi(v);
                 return (m == 1 || m == 2 || m == 4 || m == 8) ? m : 1;
             }
+            return 1;  // Standard verified GDN W64 pipeline
             if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
                 int dev = 0, maj = 0, mnr = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&

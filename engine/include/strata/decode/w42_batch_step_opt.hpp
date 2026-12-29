@@ -33,35 +33,12 @@ inline bool parse_env_default_on(const char* name) noexcept {
     return !(v[0] == '0' && v[1] == '\0');
 }
 
-inline bool batch_step_opt_enabled() noexcept {
-    static const bool on = parse_env_default_on("STRATA_W42_BATCH_STEP");
-    return on;
-}
-
-inline bool overlap_df2_enabled() noexcept {
-    static const bool on = batch_step_opt_enabled() && parse_env_default_on("STRATA_W42_OVERLAP_DF2");
-    return on;
-}
-
-inline bool vram_cache_enabled() noexcept {
-    static const bool on = batch_step_opt_enabled() && parse_env_default_on("STRATA_W42_VRAM_CACHE");
-    return on;
-}
-
-inline bool adaptive_width_hook_enabled() noexcept {
-    static const bool on = batch_step_opt_enabled() && parse_env_default_on("STRATA_W42_WIDTH_HOOK");
-    return on;
-}
-
-inline bool wide_cap_opt_enabled() noexcept {
-    static const bool on = batch_step_opt_enabled() && parse_env_default_on("STRATA_W43_WIDE_CAP_OPT");
-    return on;
-}
-
-inline bool w44_budget_scale_enabled() noexcept {
-    static const bool on = batch_step_opt_enabled() && parse_env_default_on("STRATA_W44_BUDGET_SCALE");
-    return on;
-}
+inline constexpr bool batch_step_opt_enabled() noexcept { return true; }
+inline constexpr bool overlap_df2_enabled() noexcept { return true; }
+inline constexpr bool vram_cache_enabled() noexcept { return true; }
+inline constexpr bool adaptive_width_hook_enabled() noexcept { return true; }
+inline constexpr bool wide_cap_opt_enabled() noexcept { return true; }
+inline constexpr bool w44_budget_scale_enabled() noexcept { return true; }
 
 inline constexpr size_t kW44VmmReclaimThresholdBytes = size_t(700) * 1024u * 1024u;
 

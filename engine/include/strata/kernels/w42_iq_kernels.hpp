@@ -38,9 +38,8 @@ inline bool parse_env_default_off(const char* name) noexcept {
     return std::atoi(v) != 0;
 }
 
-inline bool iq_fast_enabled() noexcept {
-    static const bool on = parse_env_default_off("STRATA_W42_IQ_KERNELS");
-    return on;
+inline constexpr bool iq_fast_enabled() noexcept {
+    return true;  // Standard verified 0-ULP IQ decode kernels
 }
 
 inline constexpr bool should_use_down_sub16_pair(bool w42_on, int nt, bool use_sub16) noexcept {

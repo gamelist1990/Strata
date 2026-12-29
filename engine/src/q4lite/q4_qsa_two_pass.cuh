@@ -654,8 +654,8 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
         for (int j = t; j < n_kv; j += 256) out[j] = j;
         return;
     }
-    const int tail = n_kv & 3;
-    const int target_blocks = (width - tail) >> 2;   // 512 complete blocks = 2,048 cells
+    const int tail = n_kv - n_bid * 4;
+    const int need_cells = width - tail;             // exact cells needed from completed blocks (2048..2051 for width=2051)
     const float* fs = fine_scores + static_cast<size_t>(qi) * fine_cap;
     const int32_t* fb = fine_bids + static_cast<size_t>(qi) * fine_cap;
     const int per = (fine_cap + 255) / 256;
@@ -679,13 +679,13 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
         for (int i = 0; i < cnt; ++i) {
             if (bids[i] < 0) continue;
             const uint32_t k = keys[i];
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 4);
         }
         __syncthreads();
         if (t == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
-                if (cum + hist[d] >= target_blocks) break;
+                if (cum + hist[d] >= need_cells) break;
                 cum += hist[d];
             }
             s_digit = d;
@@ -697,15 +697,15 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
         __syncthreads();
     }
     const uint32_t thr = prefix;
-    const int eq_budget = target_blocks - above;
-    int gt = 0, eq = 0;
+    const int eq_budget = need_cells - above;
+    int gt_cells = 0, eq_cells = 0;
     for (int i = 0; i < cnt; ++i) {
         if (bids[i] < 0) continue;
-        if (keys[i] > thr) ++gt;
-        else if (keys[i] == thr) ++eq;
+        if (keys[i] > thr) gt_cells += 4;
+        else if (keys[i] == thr) eq_cells += 4;
     }
-    s_a[t] = gt;
-    s_b[t] = eq;
+    s_a[t] = gt_cells;
+    s_b[t] = eq_cells;
     __syncthreads();
     if (t == 0) {
         int ag = 0, ae = 0;
@@ -716,18 +716,18 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
         }
     }
     __syncthreads();
-    int my_eq = max(0, min(eq, eq_budget - s_b[t]));
-    const int sel = gt + my_eq;
+    const int my_eq_cells = max(0, min(eq_cells, eq_budget - s_b[t]));
+    const int sel_cells = gt_cells + my_eq_cells;
     __syncthreads();
-    s_a[t] = sel;
+    s_a[t] = sel_cells;
     __syncthreads();
     if (t == 0) {
         int a = 0;
         for (int i = 0; i < 256; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
     }
     __syncthreads();
-    int wpos = s_a[t] * 4;
-    int eq_left = my_eq;
+    int wpos = s_a[t];
+    int eq_left = my_eq_cells;
     for (int i = 0; i < cnt; ++i) {
         const int32_t bid = bids[i];
         if (bid < 0) continue;
@@ -738,15 +738,13 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass2_topk_vgpr(const float* _
             out[wpos + 3] = bid * 4 + 3;
             wpos += 4;
         } else if (keys[i] == thr && eq_left > 0) {
-            out[wpos + 0] = bid * 4 + 0;
-            out[wpos + 1] = bid * 4 + 1;
-            out[wpos + 2] = bid * 4 + 2;
-            out[wpos + 3] = bid * 4 + 3;
-            wpos += 4;
-            --eq_left;
+            const int take = eq_left < 4 ? eq_left : 4;
+            for (int c = 0; c < take; ++c) out[wpos + c] = bid * 4 + c;
+            wpos += take;
+            eq_left -= take;
         }
     }
-    if (t < tail) out[target_blocks * 4 + t] = n_bid * 4 + t;
+    if (t < tail) out[need_cells + t] = n_bid * 4 + t;
 }
 
 inline void halo_ix_update_range(const float* ix_pooled, int pos0, int N, HaloIxBlockI8* ix_i8, HaloIxSuperEnvI8* ix_env,
@@ -830,12 +828,13 @@ inline bool halo_qsa_two_pass_select_fp32_p2(const float* ix_pooled, const HaloI
 inline bool halo_qsa_two_pass_select_dev_fp32_p2(const float* ix_pooled, const HaloIxSuperEnvI8* ix_env,
                                                  const float* qi_f32, const int32_t* steps, int nb,
                                                  int cap, int k_sb, int min_blocks, TwoPassScratch& tp,
-                                                 int32_t* sel_ids, cudaStream_t stream) {
+                                                 int32_t* sel_ids, cudaStream_t stream, int env_nsb = 0) {
     if (!ix_pooled || !ix_env || !tp.q_i8 || nb <= 0) return false;
     if (k_sb < 64) k_sb = 64;
     if (k_sb > kCandSbMax) k_sb = kCandSbMax;
     if (min_blocks > 0 && min_blocks < k_sb * kSbBlocks) min_blocks = k_sb * kSbBlocks;
-    const int n_sb = tp.max_sb < kMaxSbSupported ? tp.max_sb : kMaxSbSupported;
+    int n_sb = tp.max_sb < kMaxSbSupported ? tp.max_sb : kMaxSbSupported;
+    if (env_nsb > 0 && env_nsb < n_sb) n_sb = env_nsb;
     if (n_sb <= k_sb || tp.max_sb > kMaxSbSupported + 1) return false;
     const int fine_cap = k_sb * kSbBlocks;
     k_halo_qsa_quant_q<<<static_cast<unsigned>(nb), 128, 0, stream>>>(qi_f32, nb, tp.q_i8, tp.q_scale, steps, min_blocks);

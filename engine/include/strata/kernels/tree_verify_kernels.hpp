@@ -90,4 +90,9 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
                                   float* query_norm, float* gated, float* gate,
                                   int T, const int32_t* d_parent, float* snap, void* stream);
 
+/// Extract runner-up (top-2) token id and softmax probability from single-row logits[0..n_vocab-1]
+/// directly into mapped/device outputs (zero host memcpy).
+void mtp_top2_extract(const float* logits, int n_vocab, const int32_t* dvocab,
+                      int32_t* out_top2_id, float* out_top2_prob, void* stream);
+
 }  // namespace strata::kernels

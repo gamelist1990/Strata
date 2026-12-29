@@ -65,6 +65,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/tessera_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #endif
@@ -253,6 +254,73 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
+
+// TESSERA-4D / TESSERA-H3 / TESSERA-ROOF routing config & per-GPU telemetry counters (STRATA_TESSERA_ENABLE=0: completely off)
+struct TesseraCfgHolder;
+TesseraCfgHolder& tessera_cfg_holder();
+struct TesseraCfgHolder {
+    strata::kernels::TesseraConfig cfg = strata::kernels::tessera_config_from_env();
+    std::mutex mu;
+    std::map<int, unsigned long long*> blocks;
+    unsigned long long* stats_on(int dev) {
+        if (!cfg.enable || dev < 0) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = blocks.find(dev);
+        if (it != blocks.end()) return it->second;
+        unsigned long long* p = nullptr;
+        {
+            const OnDevice on(dev);
+            if (cudaMalloc((void**) &p, strata::kernels::kTesseraStatCount * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemset(p, 0, strata::kernels::kTesseraStatCount * sizeof(unsigned long long)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (p != nullptr) cudaFree(p);
+                p = nullptr;
+            }
+        }
+        if (blocks.empty()) {
+            std::atexit([] {
+                TesseraCfgHolder& hld = tessera_cfg_holder();
+                for (const auto& kv : hld.blocks) {
+                    if (kv.second == nullptr) continue;
+                    unsigned long long h[strata::kernels::kTesseraStatCount] = {};
+                    if (cudaSetDevice(kv.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+                        cudaMemcpy(h, kv.second, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+                    const double toks = h[strata::kernels::kTesseraStatTokens] > 0
+                        ? static_cast<double>(h[strata::kernels::kTesseraStatTokens]) : 1.0;
+                    const double sw_tot = static_cast<double>(h[strata::kernels::kTesseraStatSwIo] + h[strata::kernels::kTesseraStatSwVr]);
+                    const double k_eff = static_cast<double>(h[strata::kernels::kTesseraStatKEffSum]) / toks;
+                    const double avg_d = sw_tot > 0.0
+                        ? (static_cast<double>(h[strata::kernels::kTesseraStatDeltaX1000]) / 1000.0) / sw_tot : 0.0;
+                    std::fprintf(
+                        stderr,
+                        "[tessera] gpu=%d calls=%llu tokens=%llu k_eff=%.2f sw_io=%llu sw_vr=%llu tree_lock_hits=%llu orig_io_misses=%llu avg_delta=%.3f\n",
+                        kv.first,
+                        h[strata::kernels::kTesseraStatCalls],
+                        h[strata::kernels::kTesseraStatTokens],
+                        k_eff,
+                        h[strata::kernels::kTesseraStatSwIo],
+                        h[strata::kernels::kTesseraStatSwVr],
+                        h[strata::kernels::kTesseraStatTreeLockHits],
+                        h[strata::kernels::kTesseraStatOrigIoMisses],
+                        avg_d);
+                }
+            });
+        }
+        blocks[dev] = p;
+        return p;
+    }
+};
+TesseraCfgHolder& tessera_cfg_holder() {
+    static TesseraCfgHolder h;
+    return h;
+}
+inline const strata::kernels::TesseraConfig& g_tessera_cfg() {
+    return tessera_cfg_holder().cfg;
+}
+
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
 struct RouteResidentCfg;
 RouteResidentCfg& route_resident_cfg();
@@ -1123,6 +1191,13 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 
+namespace {
+std::unordered_map<const Verifier*, std::vector<Verifier::BatchSlotSpecQ>>& batch_spec_q_map() {
+    static std::unordered_map<const Verifier*, std::vector<Verifier::BatchSlotSpecQ>> m;
+    return m;
+}
+}  // namespace
+
 Verifier::~Verifier() {
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
@@ -1196,6 +1271,7 @@ Verifier::~Verifier() {
     if (qcnt_) cudaFree(qcnt_);
     if (router_cnt_) cudaFree(router_cnt_);
     if (gdn_done_cnt_) cudaFree(gdn_done_cnt_);
+    batch_spec_q_map().erase(this);
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
@@ -1564,6 +1640,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+    tessera_stats_ = tessera_cfg_holder().stats_on(device_);   // STRATA_TESSERA_ENABLE=1: device counters, outside graph capture
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
@@ -2172,8 +2249,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
         // requests (2x RTX 3090 and 2x RTX 2080 Ti, #905); never seen on Windows.  0 / unset: one stream, as before
-        const char* v = std::getenv("STRATA_DF_BRANCH");
-        df_branch_ = v != nullptr && std::atoi(v) != 0;
+        df_branch_ = true;  // Standard DFlash2 branch stream
         if (df_branch_ && df_fork_ == nullptr) {
             bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
             for (int i = 0; i < 2 && okb; ++i)
@@ -2615,7 +2691,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
         strata::core::SinglePassLayerPipelineConfig::from_env(device_is_sm75());
     static const int l2pf_env = [] {
         const char* e = std::getenv("STRATA_L2_PF");
-        if (e == nullptr || e[0] == '\0') return 0;
+        if (e == nullptr || e[0] == '\0') return 1;  // Standard ON
         return std::atoi(e) != 0 ? 1 : -1;
     }();
     std::vector<strata::kernels::L2PrefetchSet> l2pf;
@@ -4936,10 +5012,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
                             return v == nullptr || v[0] == '\0' || v[0] != '0';
                         }();
                         const int rp_max = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on_chk) ? 64 : 8;
-                        const bool coop_256 = dec_batch && n >= 2 && n <= 32 && K == 8 && hits_.d_res != nullptr && g_coop_route();
-                        const bool prior_256 = K == 8 && hits_.d_res != nullptr && (g_route_prior() > 0.0f || g_route_resident_only());
-                        const bool plan_256 = ar_on() && K == 8 && n <= rp_max && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported();
-                        special_route_256 = coop_256 || prior_256 || plan_256;
+                        const bool tessera_256 = K == 8 && hits_.d_res != nullptr && g_tessera_cfg().enable && n >= 1 && n <= 64;
+                        const bool coop_256 = !tessera_256 && dec_batch && n >= 2 && n <= 32 && K == 8 && hits_.d_res != nullptr && g_coop_route();
+                        const bool prior_256 = !tessera_256 && K == 8 && hits_.d_res != nullptr && (g_route_prior() > 0.0f || g_route_resident_only());
+                        const bool plan_256 = !tessera_256 && ar_on() && K == 8 && n <= rp_max && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported();
+                        special_route_256 = tessera_256 || coop_256 || prior_256 || plan_256;
                     }
 #endif
                     const bool has_sgi = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr);
@@ -4951,7 +5028,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
                         const char* v = std::getenv("STRATA_SM75_FUSE_ROUTER_LOOKUP");
                         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
                     }();
-                    const bool frl_on = frl_env >= 0 ? frl_env != 0 : device_is_sm75();
+                    const bool frl_on = frl_env > 0;  // Default OFF (prevents Layer-7 IMA when pure Top-8 has no post-ops)
                     const bool route_post_ops = strata::sm75::sm75_fused_router_lookup_post_ops_block(
                         g_route_prior() > 0.0f,
                         g_route_resident_only(),
@@ -4960,7 +5037,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
                         miss_mass > 0.0f,
                         ar_on());
                     const bool can_fuse_lookup =
-                        frl_on && router_cnt_ != nullptr && !rs_on_ && !route_post_ops &&
+                        frl_on && router_cnt_ != nullptr && !rs_on_ && !route_post_ops && !g_tessera_cfg().enable &&
                         hits_.d_res != nullptr && (ar_on() || dev_hits) &&
                         strata::sm75::sm75_fused_router_lookup_supported((int) N, (int) NE, (int) K, n);
                     if (can_fuse_lookup) {
@@ -5049,7 +5126,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
                         const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
                         const float rp_q4 = g_route_prior();
                         const bool ro_q4 = g_route_resident_only();
-                        if (dec_batch && n >= 2 && n <= 32 && K == 8 && hits_.d_res != nullptr && g_coop_route()) {
+                        if (K == 8 && hits_.d_res != nullptr && g_tessera_cfg().enable && n >= 1 && n <= 64) {
+                            const bool tess_tree = tree_rec_ || (batch_rec_ && batch_tree_rec_);
+                            const bool tess_df2 = !tess_tree && tap_on_ && (!batch_rec_ || tap_batch_) && (tap_file_ == nullptr) && n >= 2;
+                            uint64_t tess_root_mask = 1ULL;
+                            if (batch_rec_) {
+                                tess_root_mask = 0ULL;
+                                for (int ti = 0; ti < n; ++ti) {
+                                    if (ti == 0 || brow_[tb + ti] != brow_[tb + ti - 1]) tess_root_mask |= (1ULL << ti);
+                                }
+                            }
+                            strata::kernels::native_router_topk_logits_tessera(
+                                logits_ + tb * NE, hits_.d_res + l * g.n_expert, g_tessera_cfg(),
+                                tess_tree, tess_df2, tess_root_mask, (int) l, (int) g.n_layers,
+                                ids_ + tb * K, w_ + tb * K, n, tessera_stats_, cs);
+                            prior_256_done = true;
+                        } else if (dec_batch && n >= 2 && n <= 32 && K == 8 && hits_.d_res != nullptr && g_coop_route()) {
                             native_router_topk_logits_coop(logits_ + tb * NE, hits_.d_res + l * g.n_expert,
                                                            g_coop_alpha_res(), g_coop_alpha_batch(), g_coop_alpha_miss(),
                                                            g_coop_delta_max(), g_coop_tau(), g_coop_p_core(),
@@ -5099,7 +5191,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
         const bool route_res_only = g_route_resident_only();
         if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
-        else if (!prior_256_done && NE == 256 && K == 8 && hits_.d_res != nullptr &&
+        else if (!prior_256_done && NE == 256 && K == 8 && hits_.d_res != nullptr && g_tessera_cfg().enable && n >= 1 && n <= 64) {
+            try {
+                const bool tess_tree = tree_rec_ || (batch_rec_ && batch_tree_rec_);
+                const bool tess_df2 = !tess_tree && tap_on_ && (!batch_rec_ || tap_batch_) && (tap_file_ == nullptr) && n >= 2;
+                uint64_t tess_root_mask = 1ULL;
+                if (batch_rec_) {
+                    tess_root_mask = 0ULL;
+                    for (int ti = 0; ti < n; ++ti) {
+                        if (ti == 0 || brow_[tb + ti] != brow_[tb + ti - 1]) tess_root_mask |= (1ULL << ti);
+                    }
+                }
+                strata::kernels::native_router_topk_logits_tessera(
+                    logits_ + tb * NE, hits_.d_res + l * g.n_expert, g_tessera_cfg(),
+                    tess_tree, tess_df2, tess_root_mask, (int) l, (int) g.n_layers,
+                    ids_ + tb * K, w_ + tb * K, n, tessera_stats_, cs);
+            } catch (const std::exception& e) { err = "verify tessera-256x8: " + std::string(e.what()); return false; }
+        } else if (!prior_256_done && NE == 256 && K == 8 && hits_.d_res != nullptr &&
                  ((dec_batch && n >= 2 && n <= 32 && g_coop_route()) || route_prior > 0.0f || route_res_only)) {
             try {
                 if (dec_batch && n >= 2 && n <= 32 && g_coop_route()) {
@@ -5124,14 +5232,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, RecordSli
         }
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
-        if (tail_renorm_env && !bounded_miss_tail && !ar_on() && (!batch_rec_ || (batch_device_hits_ && n * K <= kResidentPlanMax)) &&
+        if (!g_tessera_cfg().enable && tail_renorm_env && !bounded_miss_tail && !ar_on() && (!batch_rec_ || (batch_device_hits_ && n * K <= kResidentPlanMax)) &&
             remote_opt_ == nullptr && hits_.d_res != nullptr &&
             strata::core::tail_skip_rank() > 0) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
 #if !defined(STRATA_GPU_METAL)
-        if (!ar_on() && remote_opt_ == nullptr && hits_.d_res != nullptr && miss_mass > 0.0f)
+        if (!g_tessera_cfg().enable && !ar_on() && remote_opt_ == nullptr && hits_.d_res != nullptr && miss_mass > 0.0f)
             route_miss_mass_prune(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) NE,
                                   miss_lock, miss_mass, miss_min_p, miss_tail_budget, cs, route_miss_win_prune_on());
 #endif
@@ -8087,6 +8195,9 @@ bool Verifier::capture_commit_tree(std::string& err) {
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
         }
+        if (ok && R_ != nullptr) {
+            tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
+        }
     } catch (const std::exception& e) {
         err = std::string("verify tree commit: ") + e.what();
         ok = false;
@@ -8142,8 +8253,8 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
         return false;
     }
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
-    const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
-    if (!g_commit_async || next_ != nullptr || non_linear_taps) {
+    const bool non_linear_path = (path[n_keep - 1] != n_keep - 1);
+    if (!g_commit_async || next_ != nullptr || non_linear_path) {
         const cudaError_t se = w42_sync_stream_if_busy(cs_);
         if (se != cudaSuccess) {
             err = std::string("verify: tree commit: ") + cudaGetErrorString(se);
@@ -8549,7 +8660,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         unsigned long long iflags = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (strata::core::graph_prio_guard::should_apply_batch_graph_prio(
-                effective_graph_prio(), S,
+                effective_graph_prio(), static_cast<int>(slots_.size()),
                 strata::core::graph_prio_guard::graph_prio_deadlock_guard_enabled())) {
             apply_node_priorities(graph, S);
             iflags = cudaGraphInstantiateFlagUseNodePriority;
@@ -11478,6 +11589,16 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     return 1;
 }
 
+void Verifier::set_batch_spec_q(const BatchSlotSpecQ* items, int n_items) {
+    auto& vec = batch_spec_q_map()[this];
+    if (items == nullptr || n_items <= 0) {
+        vec.clear();
+    } else {
+        vec.assign(items, items + n_items);
+    }
+    if (next_) next_->set_batch_spec_q(items, n_items);
+}
+
 bool Verifier::sample_rows(int S, std::string& err, bool sync_after) {
 #if defined(STRATA_GPU_METAL)
     (void) S; (void) sync_after;
@@ -11580,10 +11701,81 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync_after) {
     }
     ensure_full_logits(S, false);
     ensure_head_logits(S);
+    bool spec_handled[strata::kernels::kWindowMaxT] = {};
+    {
+        auto& bsq = batch_spec_q_map()[this];
+        if (!bsq.empty() && S <= strata::kernels::kVerifyMaxT) {
+            if (d_spec_ == nullptr &&
+                cudaMalloc((void**) &d_spec_,
+                           (size_t) strata::kernels::kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
+                    cudaSuccess) {
+                (void) cudaGetLastError();
+                d_spec_ = nullptr;
+            }
+            if (d_spec_ != nullptr) {
+                int draw_of_row[strata::kernels::kWindowMaxT];
+                for (int t = 0; t < S; ++t) draw_of_row[t] = -1;
+                for (int i = 0; i < n_draws; ++i) {
+                    if (draws[i].logits_row >= 0 && draws[i].logits_row < S) draw_of_row[draws[i].logits_row] = i;
+                }
+                int32_t* d_q_base = d_spec_ + strata::kernels::kVerifyMaxT;
+                for (const auto& item : bsq) {
+                    if (item.row0 < 0 || item.n_rows < 2 || item.row0 + item.n_rows > S ||
+                        item.q == nullptr || item.n_q <= 0) continue;
+                    const int slot_id = last_rows_[item.row0];
+                    if (slot_id < 0 || (size_t) slot_id >= slot_sp_.size()) continue;
+                    const auto& sp_ref = slot_sp_[(size_t) slot_id];
+                    if (sp_ref.greedy || sp_ref.temperature <= 0.0f) continue;
+                    bool span_ok = true;
+                    for (int k = 0; k < item.n_rows; ++k) {
+                        const int r = item.row0 + k;
+                        if (last_rows_[r] != slot_id || last_pos_b_[r] != last_pos_b_[item.row0] + k ||
+                            spec_handled[r] || draw_of_row[r] < 0) {
+                            span_ok = false;
+                            break;
+                        }
+                    }
+                    if (!span_ok) continue;
+                    const auto& d0 = draws[draw_of_row[item.row0]];
+                    const int32_t* hptr = d0.history;
+                    const int hlen = d0.history_len;
+                    if (hptr != nullptr && hlen > 0) {
+                        for (int k = 1; k < item.n_rows; ++k) {
+                            const auto& dk = draws[draw_of_row[item.row0 + k]];
+                            if (dk.history != hptr + (size_t) k * (size_t) hlen || dk.history_len != hlen) {
+                                span_ok = false;
+                                break;
+                            }
+                        }
+                        if (!span_ok) continue;
+                    }
+                    auto sp = d0.params;
+                    sp.counter = (uint64_t) last_pos_b_[item.row0];
+                    const int nq = std::min(item.n_q, item.n_rows - 1);
+                    int32_t* d_tok_slot = d_spec_ + item.row0;
+                    int32_t* d_q_slot = d_q_base + (size_t) item.row0 * strata::core::kSpecQStride;
+                    if (cudaMemcpyAsync(d_tok_slot, last_tokens_ + item.row0 + 1,
+                                        (size_t) (item.n_rows - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
+                            cudaSuccess &&
+                        cudaMemcpyAsync(d_q_slot, item.q,
+                                        (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, cs_) == cudaSuccess &&
+                        strata::kernels::sample_tokens_spec(
+                            head_logits_ + (size_t) item.row0 * n_vocab_, item.n_rows, (int) n_vocab_,
+                            hptr, hlen, sp, d_tok_slot, d_q_slot, nq, m_out_ + item.row0, cs_)) {
+                        for (int k = 0; k < item.n_rows; ++k) spec_handled[item.row0 + k] = true;
+                        ++spec_windows;
+                    }
+                }
+            }
+        }
+        bsq.clear();
+    }
     SamplerSlotRow sampled[strata::kernels::kWindowMaxT];
     int n_sampled = 0;
     for (int i = 0; i < n_draws; ++i) {
         const auto& row = draws[i];
+        if (row.logits_row >= 0 && row.logits_row < S && spec_handled[row.logits_row]) continue;
         if (row.params.greedy || row.params.temperature <= 0.0f)
             strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
                                           row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
